@@ -193,12 +193,81 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(self.rt._last_seen_jsonl_size, path.stat().st_size)  # watermark advanced
         self.assertFalse(self.rt.is_stale())
 
+    def test_cli_2_1_332_rows_between_turns_are_not_a_foreign_write(self):
+        # A real pair, 2026-11-28: between two turns its background coder's
+        # API responses appended these exact shapes (ids shortened), and the
+        # v0.23.1 type list respawned the runtime, killing two sub-agents.
+        sid = self.spec.session_id
+        appended = [
+            {"type": "data-flow-records", "v": 1, "sessionId": sid,
+             "records": [{"response_id": "msg_b", "listed": ["msg_a"]}]},
+            {"type": "data-flow-records", "v": 1, "sessionId": sid, "snapshot": True,
+             "records": [{"tool_name": "ModLoaded", "event_id": "event_1", "plugin_id": "unknown"}]},
+            {"type": "tools-used", "tools": ["Bash", "Read", "SendMessage"], "sessionId": sid},
+            {"type": "derived-from", "v": 1, "sessionId": sid,
+             "sessions": [{"type": "claude_code_session", "id": "other", "via": "subprocess"}]},
+            {"type": "data-flow-incomplete", "v": 1, "sessionId": sid, "codes": [17]},
+        ]
+        path = self._plant_jsonl([{"type": "user", "uuid": "u1", "message": {"content": "hi"}}])
+        self._append(path, "".join(json.dumps(r) + "\n" for r in appended))
+        self.assertFalse(self.rt.is_stale())
+        self.assertEqual(self.rt._last_seen_jsonl_size, path.stat().st_size)
+
+    def _adapter_send_after(self, appended_row, *, background=None, stale_bg=False):
+        """Run ClaudeAdapter.send's warm path up to the runtime's send, with
+        the session file changed by ``appended_row`` since the watermark."""
+        path = self._plant_jsonl([{"type": "user", "uuid": "u1", "message": {"content": "hi"}}])
+        self._append(path, json.dumps(appended_row) + "\n")
+        self.rt._current_scope = None
+        if background:
+            self.rt._bg_tasks[background] = {"kind": "local_agent", "description": "coder",
+                                              **({"stale": True} if stale_bg else {})}
+        fresh = SimpleNamespace(send=Mock(return_value={}))
+        self.rt.send = Mock(return_value={})
+        reg = Mock()
+        reg.get_or_start.side_effect = [self.rt, fresh]
+        adapter = ClaudeAdapter()
+        with patch.object(RT, "registry", return_value=reg), \
+                patch.object(adapter, "session_exists", return_value=True), \
+                patch.object(adapter, "_build_send_result", side_effect=lambda spec, r: r):
+            adapter.send(self.spec, "next")
+        return reg, fresh
+
+    def test_stale_check_never_respawns_over_live_background_work(self):
+        foreign = {"type": "user", "uuid": "u9", "parentUuid": "u1", "message": {"content": "x"}}
+        reg, fresh = self._adapter_send_after(foreign, background="a" * 17)
+        reg.evict.assert_not_called()
+        self.rt.send.assert_called_once()
+        fresh.send.assert_not_called()
+        self.assertIn("SESSION FILE CHANGED WHILE BACKGROUND WORK RUNS (local_agent aaaaaaaaaaaa)",
+                      self.rt.main_log_path.read_text(encoding="utf-8"))
+
+    def test_stale_check_respawns_without_live_background_work(self):
+        foreign = {"type": "user", "uuid": "u9", "parentUuid": "u1", "message": {"content": "x"}}
+        for label, kwargs in {"no background": {},
+                              # past 24 h, foreign sends may go ahead: not proof
+                              "only 24 h-stale background": {"background": "b" * 17, "stale_bg": True},
+                              }.items():
+            with self.subTest(label=label):
+                self.rt._bg_tasks.clear()
+                reg, fresh = self._adapter_send_after(foreign, **kwargs)
+                reg.evict.assert_called_once()
+                fresh.send.assert_called_once()
+                self.rt.send.assert_not_called()
+
     def test_conversation_rows_still_mean_another_writer(self):
         cases = {
             "user": json.dumps({"type": "user", "message": {"content": "x"}}) + "\n",
             "mixed": json.dumps({"type": "tools-used", "tools": []}) + "\n"
                      + json.dumps({"type": "queue-operation", "operation": "enqueue"}) + "\n",
-            "unknown-type": json.dumps({"type": "brand-new-row"}) + "\n",
+            # A new row type that carries the history chain is conversation.
+            "unknown-type-with-chain": json.dumps({"type": "brand-new-row", "uuid": "u2",
+                                                   "parentUuid": "u1"}) + "\n",
+            "unknown-type-with-message": json.dumps({"type": "brand-new-row",
+                                                     "message": {"content": "x"}}) + "\n",
+            # Rows a turn writes without chain fields (CLI 2.1.332).
+            "api-request": json.dumps({"type": "api-request", "id": "r1"}) + "\n",
+            "untyped": json.dumps({"records": []}) + "\n",
             "partial": '{"type": "tools-used", "too',
             "not-json": "garbage\n",
             # A rewind checkpoint from another session changes history.

@@ -211,6 +211,31 @@ class StaleResumeResultTests(V016Case):
         self.assertEqual(log.count("=== TURN "), 1)  # no phantom turn marker for pair_poll
         self.assertIsNone(rt._implicit_scope)
 
+    def test_each_stopped_notice_absorbs_its_own_phantom(self):
+        # A real pair, 2026-11-28 (CLI 2.1.332): two background agents were
+        # killed; the resume printed both notices, then init + an empty result
+        # for EACH. A single slot absorbed one and the send took the other
+        # (27 ms, empty) as its reply; the real reply ran as "self-woken".
+        rt = self.runtime()
+        self.open_solicited(rt)
+        second = dict(STALE_NOTICE, task_id="ac7199dd9ad96b18c",
+                      summary='Background agent "Item 3" didn\'t finish before the previous session ended')
+        self.drive_reader(rt, [STALE_NOTICE, second, STALE_INIT, STALE_RESULT,
+                               STALE_INIT, dict(STALE_RESULT, duration_ms=27),
+                               {"type": "system", "subtype": "init"}, assistant("ITEMS-ADDED"),
+                               result("ITEMS-ADDED")])
+        queued = []
+        while not rt._stdout_q.empty():
+            queued.append(json.loads(rt._stdout_q.get_nowait()))
+        self.assertEqual([e["result"] for e in queued if e.get("type") == "result"], ["ITEMS-ADDED"])
+        log = self.main_log(rt)
+        self.assertEqual(log.count("STALE RESUME NOTICE"), 2)
+        self.assertIn("(b3133hf8g)", log)
+        self.assertIn("(ac7199dd9ad9)", log)
+        self.assertEqual(log.count("=== TURN "), 1)
+        self.assertIsNone(rt._implicit_scope)
+        self.assertEqual(rt._stale_notices, [])
+
     def test_phantom_without_a_send_leaves_no_turn_or_wake(self):
         rt = self.runtime()
         self.drive_reader(rt, [STALE_NOTICE, STALE_INIT, STALE_RESULT])
@@ -248,7 +273,7 @@ class WiringTests(V016Case):
         self.assertEqual(self.snap()["background"], [])
         self.assertIn("(foreground)", self.main_log(rt))
         self.feed(rt, task_done("fg"))
-        self.assertIsNone(rt._stale_notice)  # a known task, not a stale resume notice
+        self.assertEqual(rt._stale_notices, [])  # a known task, not a stale resume notice
         self.feed(rt, task_started("legacy", backgrounded=None))  # pre-2.1.280: counts
         self.assertEqual([b["task_id"] for b in rt.pending_background_tasks()], ["legacy"])
 
@@ -837,7 +862,7 @@ class ReviewFixTests(ReviewHelpers):
         # Only a "stopped" notification arms it.
         rt._current_scope = None
         self.feed(rt, dict(STALE_NOTICE, status="completed", task_id="other"))
-        self.assertIsNone(rt._stale_notice)
+        self.assertEqual(rt._stale_notices, [])
 
     # -- HIGH 6: the triage wait revalidates --
 

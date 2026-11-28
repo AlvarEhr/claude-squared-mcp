@@ -47,10 +47,25 @@ CLI 2.1.322, Haiku): the pair's own CLI appends a `tools-used` row each time a
 sub-agent uses a tool the session hasn't used yet, with no turn open. In the probe,
 a sub-agent that only reused known tools wrote nothing, which is why the
 2026-09 measurement missed it. `PairRuntime.is_stale` now reads the bytes
-appended since its watermark and keeps the runtime when every row is a
-bookkeeping type (`runtime.JSONL_BOOKKEEPING_TYPES`), advancing its watermark
-only to the stat it inspected. `last-prompt` is excluded: the CLI also writes
-it as a rewind checkpoint (`leafUuid`, `rewound: true`). The fallback reply
+appended since its watermark and keeps the runtime when every row is
+bookkeeping, advancing its watermark only to the stat it inspected.
+`last-prompt` never counts as bookkeeping: the CLI also writes it as a rewind
+checkpoint (`leafUuid`, `rewound: true`).
+
+The 0.23.1 check used a fixed list of bookkeeping types. CLI 2.1.332 added
+`data-flow-records`, written after every background sub-agent API response
+(the same probe, 2026-11-28: one row with no turn open), plus `derived-from`
+and `data-flow-incomplete`. Three pairs lost background agents to it on
+2026-11-27/28. Since 0.23.4 `runtime.is_bookkeeping_row` decides by structure:
+turn rows carry `uuid` / `parentUuid` / `leafUuid` or a `message`, and the
+turn-only types without them (`queue-operation`, `api-request*`,
+`file-history-*`, `last-prompt`) are listed in `runtime.JSONL_TURN_TYPES`.
+`ClaudeAdapter.send` also skips the respawn while the runtime has live
+background work or a wake-up pending (`PairRuntime.live_background_work`):
+another MCP process's send waits for that work and then fails, so it can't
+have written the file. Stale (24 h) background and expired wake-ups don't
+count, because foreign sends go ahead after a grace there. The kept runtime
+logs `SESSION FILE CHANGED WHILE BACKGROUND WORK RUNS`. The fallback reply
 names the reason (`Not steered: …`). `main.log` labels sub-agent events
 `[sub-agent #N]`: unlabelled, a background agent's tool calls looked like
 the pair still busy in the foreground.

@@ -929,12 +929,21 @@ class ClaudeAdapter(PairAdapter):
             # respawns it here. Between turns, background sub-agents can make
             # the CLI append bookkeeping rows (``tools-used``); is_stale absorbs
             # those, since a respawn would kill that same work (v0.23.1).
+            # v0.23.4: CLI 2.1.332 added row types the old list didn't know
+            # and the respawn killed sub-agents again, so while this runtime
+            # has background work out the check never respawns: no other MCP
+            # process can send then (live_background_work), so the change is
+            # this pair's own CLI.
             pre_wait_s = rt.wait_for_implicit_idle(timeout_seconds, should_stop)
             if rt.is_stale():
-                reg.evict(spec.name, "the pair's session file was changed outside this "
-                                     "runtime (another session or MCP server wrote to it); "
-                                     "the runtime was restarted to reload it")
-                rt = reg.get_or_start(spec, self)
+                live = rt.live_background_work()
+                if live:
+                    rt.note_kept_on_stale(live)
+                else:
+                    reg.evict(spec.name, "the pair's session file was changed outside this "
+                                         "runtime (another session or MCP server wrote to it); "
+                                         "the runtime was restarted to reload it")
+                    rt = reg.get_or_start(spec, self)
             result_json = rt.send(message, timeout_seconds=timeout_seconds,
                                   on_event=on_event, should_stop=should_stop, task_id=task_id)
             if pre_wait_s:

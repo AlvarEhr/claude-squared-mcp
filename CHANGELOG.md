@@ -4,6 +4,27 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.4] — 2026-11-28
+
+### Fixed
+
+- A send to a pair that was idle with background sub-agents running could
+  restart the pair's runtime and kill those sub-agents again ("BACKGROUND
+  LOST … the pair's session file was changed outside this runtime"). Claude
+  CLI 2.1.332 writes new row types to the session file whenever a
+  background sub-agent gets an API response (`data-flow-records`, also
+  `derived-from` and `data-flow-incomplete`), and the stale check only knew
+  the 0.23.1 list. It now tells another process's turn by structure: turn
+  rows carry the history chain (`uuid` / `parentUuid` / `leafUuid`) or a
+  `message`, and bookkeeping rows carry neither. The check also no longer
+  restarts the runtime while the pair has background work out, since no
+  other MCP process can send to it then.
+- After a restart that killed several background agents, the send's reply
+  could come back empty and the real reply show up as a self-woken turn.
+  The CLI answers each "didn't finish before the previous session ended"
+  notice with its own empty result, and only the first was recognised. Each
+  notice now absorbs its own.
+
 ## [0.23.3] — 2026-11-22
 
 ### Fixed
