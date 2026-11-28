@@ -933,7 +933,10 @@ class ClaudeAdapter(PairAdapter):
             # and the respawn killed sub-agents again. is_stale now decides by
             # structure; as a second line, while this runtime has background
             # work out, an append with no conversation row (no turn by anyone)
-            # keeps the runtime. Any turn written by another process — another
+            # keeps the runtime. A deliberate hedge: today that only covers
+            # turn-side rows without chain fields (``api-request*``,
+            # ``file-history-*``), which a future CLI might start writing
+            # between turns as 2.1.332 did with ``data-flow-records``. Any turn written by another process — another
             # MCP server, an override send's one-shot from this one, a manual
             # resume — still respawns: history must not fork.
             pre_wait_s = rt.wait_for_implicit_idle(timeout_seconds, should_stop)
