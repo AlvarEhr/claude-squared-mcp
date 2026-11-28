@@ -97,9 +97,28 @@ def is_bookkeeping_row(row: object) -> bool:
     if not isinstance(kind, str) or not kind or kind in JSONL_TURN_TYPES:
         return False
     return not any(field in row for field in _JSONL_CONVERSATION_FIELDS)
-# Larger appends are not inspected (treated as foreign): bookkeeping rows are
-# a few hundred bytes each.
-_BOOKKEEPING_SCAN_LIMIT = 256 * 1024
+
+
+# Rows only a turn writes, never the pair's own CLI between turns: a top-level
+# message, the queue a message passes through, a rewind checkpoint.
+_JSONL_CONVERSATION_TYPES = frozenset({
+    "user", "assistant", "system", "attachment", "summary", "queue-operation", "last-prompt",
+})
+
+
+def is_conversation_row(row: object) -> bool:
+    """v0.23.4: a row that proves a turn was written: a conversation type or
+    any history-chain field. Sub-agent rows never reach the parent file."""
+    if not isinstance(row, dict):
+        return True
+    return (row.get("type") in _JSONL_CONVERSATION_TYPES
+            or any(field in row for field in _JSONL_CONVERSATION_FIELDS))
+
+
+# Larger appends are not inspected (treated as foreign). Bookkeeping rows are
+# a few hundred bytes each, but background sub-agents write one per API
+# response (CLI 2.1.332), so hours of them between two sends add up.
+_BOOKKEEPING_SCAN_LIMIT = 8 * 1024 * 1024
 
 
 def _claude_executable() -> str:
@@ -718,13 +737,11 @@ class PairRuntime:
         return items
 
     def live_background_work(self) -> list[str]:
-        """v0.23.4: work a respawn would kill that no other MCP process can
-        have written past. While this runtime has background tasks out (not
-        24 h-stale) or a wake-up within its bound, another process's send
-        waits for it and then fails (server._foreign_activity_blocker), so a
-        session-file change seen now came from this pair's own CLI. Stale or
-        expired work is left out: after a short grace, foreign sends go ahead
-        (server._foreign_unresolved). Short descriptions, for main.log."""
+        """v0.23.4: background work a respawn would kill: background tasks out
+        (not 24 h-stale) or a wake-up within its bound. The adapter keeps the
+        runtime over a stale check only while this is non-empty AND the
+        append holds no conversation row (appended_conversation). Short
+        descriptions, for main.log."""
         with self._scope_lock:
             out = [f"{v.get('kind') or 'task'} {k[:12]}" for k, v in self._bg_tasks.items()
                    if not v.get("stale")]
@@ -737,8 +754,8 @@ class PairRuntime:
         ts = datetime.now().strftime("%H:%M:%S")
         self._append_main_log_line(
             f"[{ts}] === SESSION FILE CHANGED WHILE BACKGROUND WORK RUNS ({', '.join(work)}): "
-            f"rows this check doesn't recognize, and no other MCP process can send meanwhile; "
-            f"runtime kept, since a restart would kill that work ===")
+            f"rows of a type this check doesn't know, but no conversation rows, so no other "
+            f"turn was written; runtime kept, since a restart would kill that work ===")
 
     def _wake_live_locked(self) -> bool:
         """Caller holds _scope_lock. A wake within its waiting bound: sends
@@ -883,30 +900,48 @@ class PairRuntime:
         """True when every row in bytes [size watermark, ``end``) is a
         non-conversation CLI bookkeeping row (see is_bookkeeping_row).
         Anything unreadable, partial, shrunk or unknown counts as foreign."""
+        rows = self._appended_rows(end)
+        return bool(rows) and all(is_bookkeeping_row(row) for row in rows)
+
+    def _appended_rows(self, end: int) -> list | None:
+        """The rows in bytes [size watermark, ``end``), parsed; None when they
+        can't all be read: no size watermark, shrunk, too large, a row still
+        being written, or a line that isn't JSON."""
         start = self._last_seen_jsonl_size
         if start is None or end <= start or end - start > _BOOKKEEPING_SCAN_LIMIT:
-            return False
+            return None
         try:
             with open(self._jsonl_path, "rb") as f:
                 f.seek(start)
                 added = f.read(end - start)
         except OSError:
-            return False
+            return None
         if len(added) != end - start:
-            return False  # shrank since the stat
+            return None  # shrank since the stat
         if not added.endswith(b"\n"):
-            return False  # a writer is mid-row: not provably ours
-        rows = [ln for ln in added.split(b"\n") if ln.strip()]
-        if not rows:
-            return False
-        for ln in rows:
+            return None  # a writer is mid-row: not provably ours
+        rows = []
+        for ln in added.split(b"\n"):
+            if not ln.strip():
+                continue
             try:
-                row = json.loads(ln)
+                rows.append(json.loads(ln))
             except ValueError:
-                return False
-            if not is_bookkeeping_row(row):
-                return False
-        return True
+                return None
+        return rows
+
+    def appended_conversation(self) -> bool:
+        """v0.23.4: True when what was appended since the watermark holds a
+        turn (is_conversation_row) or can't be read in full. A turn written
+        by ANY other process (another MCP server, an override send's one-shot
+        ``--resume`` from this same one, a manual resume) appends
+        conversation rows; the pair's own CLI writes none between turns."""
+        try:
+            end = self._jsonl_path.stat().st_size
+        except OSError:
+            return True
+        rows = self._appended_rows(end)
+        return rows is None or any(is_conversation_row(row) for row in rows)
 
     # ---- lifecycle ----
 
@@ -920,6 +955,7 @@ class PairRuntime:
         env = self.adapter._spawn_env(self.spec)  # noqa: SLF001
         self._init_event = None
         self._steer_supported = False
+        self._stale_notices.clear()  # a previous process's notices are not this one's
         # v0.23.3: --resume restores the session's running cost (the last
         # cost-state row); start the per-turn step from it, or the first turn
         # after every respawn re-books the whole session (Alvar's ~4x on the API).

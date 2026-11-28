@@ -930,14 +930,16 @@ class ClaudeAdapter(PairAdapter):
             # the CLI append bookkeeping rows (``tools-used``); is_stale absorbs
             # those, since a respawn would kill that same work (v0.23.1).
             # v0.23.4: CLI 2.1.332 added row types the old list didn't know
-            # and the respawn killed sub-agents again, so while this runtime
-            # has background work out the check never respawns: no other MCP
-            # process can send then (live_background_work), so the change is
-            # this pair's own CLI.
+            # and the respawn killed sub-agents again. is_stale now decides by
+            # structure; as a second line, while this runtime has background
+            # work out, an append with no conversation row (no turn by anyone)
+            # keeps the runtime. Any turn written by another process — another
+            # MCP server, an override send's one-shot from this one, a manual
+            # resume — still respawns: history must not fork.
             pre_wait_s = rt.wait_for_implicit_idle(timeout_seconds, should_stop)
             if rt.is_stale():
                 live = rt.live_background_work()
-                if live:
+                if live and not rt.appended_conversation():
                     rt.note_kept_on_stale(live)
                 else:
                     reg.evict(spec.name, "the pair's session file was changed outside this "

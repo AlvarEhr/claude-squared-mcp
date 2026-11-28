@@ -61,11 +61,15 @@ turn rows carry `uuid` / `parentUuid` / `leafUuid` or a `message`, and the
 turn-only types without them (`queue-operation`, `api-request*`,
 `file-history-*`, `last-prompt`) are listed in `runtime.JSONL_TURN_TYPES`.
 `ClaudeAdapter.send` also skips the respawn while the runtime has live
-background work or a wake-up pending (`PairRuntime.live_background_work`):
-another MCP process's send waits for that work and then fails, so it can't
-have written the file. Stale (24 h) background and expired wake-ups don't
-count, because foreign sends go ahead after a grace there. The kept runtime
-logs `SESSION FILE CHANGED WHILE BACKGROUND WORK RUNS`. The fallback reply
+background work or a wake-up pending (`PairRuntime.live_background_work`)
+and the append holds no conversation row (`PairRuntime.appended_conversation`:
+a top-level message type, `queue-operation`, `last-prompt`, or any chain
+field). A real turn by anyone else still respawns, background or not: an
+override send from the same MCP process runs its own one-shot `--resume`
+that no cross-process guard covers (0.23.4 review), and keeping the runtime
+over it would fork the history. Stale (24 h) background and expired
+wake-ups don't count. The kept runtime logs `SESSION FILE CHANGED WHILE
+BACKGROUND WORK RUNS`. The fallback reply
 names the reason (`Not steered: …`). `main.log` labels sub-agent events
 `[sub-agent #N]`: unlabelled, a background agent's tool calls looked like
 the pair still busy in the foreground.

@@ -233,27 +233,47 @@ class SteerTests(unittest.TestCase):
             adapter.send(self.spec, "next")
         return reg, fresh
 
-    def test_stale_check_never_respawns_over_live_background_work(self):
-        foreign = {"type": "user", "uuid": "u9", "parentUuid": "u1", "message": {"content": "x"}}
-        reg, fresh = self._adapter_send_after(foreign, background="a" * 17)
+    def test_stale_check_keeps_live_background_work_when_no_turn_was_written(self):
+        # A row is_stale doesn't absorb (a turn-only type with no chain
+        # fields) but no conversation row: nobody wrote a turn, and a restart
+        # would kill the background coder.
+        unknown = {"type": "api-request", "id": "r1"}
+        reg, fresh = self._adapter_send_after(unknown, background="a" * 17)
         reg.evict.assert_not_called()
         self.rt.send.assert_called_once()
         fresh.send.assert_not_called()
         self.assertIn("SESSION FILE CHANGED WHILE BACKGROUND WORK RUNS (local_agent aaaaaaaaaaaa)",
                       self.rt.main_log_path.read_text(encoding="utf-8"))
 
-    def test_stale_check_respawns_without_live_background_work(self):
-        foreign = {"type": "user", "uuid": "u9", "parentUuid": "u1", "message": {"content": "x"}}
-        for label, kwargs in {"no background": {},
-                              # past 24 h, foreign sends may go ahead: not proof
-                              "only 24 h-stale background": {"background": "b" * 17, "stale_bg": True},
-                              }.items():
+    def test_another_turn_respawns_even_over_live_background_work(self):
+        # Review of 0.23.4: an override send from this same MCP process runs a
+        # one-shot --resume that writes a real turn while the warm runtime's
+        # coder is out (no cross-process guard covers it). Keeping the runtime
+        # would fork the history; losing the background work is the lesser harm.
+        turn = {"type": "user", "uuid": "u9", "parentUuid": "u1", "message": {"content": "x"}}
+        unknown = {"type": "api-request", "id": "r1"}
+        for label, kwargs in {
+                "turn, live background": dict(appended_row=turn, background="a" * 17),
+                "turn, no background": dict(appended_row=turn),
+                "unknown row, no background": dict(appended_row=unknown),
+                # past 24 h, foreign sends may go ahead: not proof
+                "unknown row, only 24 h-stale background": dict(
+                    appended_row=unknown, background="b" * 17, stale_bg=True),
+        }.items():
             with self.subTest(label=label):
                 self.rt._bg_tasks.clear()
-                reg, fresh = self._adapter_send_after(foreign, **kwargs)
+                reg, fresh = self._adapter_send_after(**kwargs)
                 reg.evict.assert_called_once()
                 fresh.send.assert_called_once()
                 self.rt.send.assert_not_called()
+
+    def test_live_background_work_counts_a_live_wake_only(self):
+        self.rt._current_scope = None
+        self.assertEqual(self.rt.live_background_work(), [])
+        self.rt._wake_at = time.monotonic()
+        self.assertEqual(self.rt.live_background_work(), ["wake-up"])
+        self.rt._wake_at = time.monotonic() - A.WAKE_PENDING_SECONDS - 1   # expired: unconfirmed
+        self.assertEqual(self.rt.live_background_work(), [])
 
     def test_conversation_rows_still_mean_another_writer(self):
         cases = {

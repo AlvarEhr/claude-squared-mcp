@@ -236,6 +236,16 @@ class StaleResumeResultTests(V016Case):
         self.assertIsNone(rt._implicit_scope)
         self.assertEqual(rt._stale_notices, [])
 
+    def test_leftover_notices_never_outlive_a_real_result(self):
+        # If the CLI ever sends fewer empty results than notices, the rest
+        # must not swallow a later fast, empty reply.
+        rt = self.runtime()
+        self.open_solicited(rt)
+        second = dict(STALE_NOTICE, task_id="other")
+        self.drive_reader(rt, [STALE_NOTICE, second, STALE_INIT, STALE_RESULT,
+                               {"type": "system", "subtype": "init"}, assistant("OK"), result("OK")])
+        self.assertEqual(rt._stale_notices, [])
+
     def test_phantom_without_a_send_leaves_no_turn_or_wake(self):
         rt = self.runtime()
         self.drive_reader(rt, [STALE_NOTICE, STALE_INIT, STALE_RESULT])

@@ -16,9 +16,10 @@ All notable changes to this project are documented here. Format follows
   `derived-from` and `data-flow-incomplete`), and the stale check only knew
   the 0.23.1 list. It now tells another process's turn by structure: turn
   rows carry the history chain (`uuid` / `parentUuid` / `leafUuid`) or a
-  `message`, and bookkeeping rows carry neither. The check also no longer
-  restarts the runtime while the pair has background work out, since no
-  other MCP process can send to it then.
+  `message`, and bookkeeping rows carry neither. As a second line, while
+  the pair has background work out, an appended row the check doesn't know
+  no longer restarts the runtime unless a turn was written (a conversation
+  row from another process, an override send or a manual resume).
 - After a restart that killed several background agents, the send's reply
   could come back empty and the real reply show up as a self-woken turn.
   The CLI answers each "didn't finish before the previous session ended"
