@@ -37,7 +37,7 @@ def main() -> int:
     args = [cli, "--print", "--verbose", "--model", "haiku", "--effort", "low",
             "--input-format", "stream-json", "--output-format", "stream-json",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-            "--allowed-tools", "Bash(sleep *)", "Agent"]
+            "--allowedTools", "Bash(sleep *)", "Agent"]
     events: queue.Queue = queue.Queue()
     t0 = time.monotonic()
     out = (work / "probe.jsonl").open("w", encoding="utf-8")
@@ -113,8 +113,10 @@ def main() -> int:
                         except ValueError:
                             kinds.append("partial")
                             continue
+                        # v0.23.4: is_stale tells conversation rows by these fields.
+                        chain = "".join(f" {k}" for k in ("uuid", "parentUuid", "leafUuid") if k in row)
                         kinds.append(f"{row.get('type')}/{row.get('operation') or row.get('subtype') or ''}"
-                                     f"{' side' if row.get('isSidechain') else ''}")
+                                     f"{' side' if row.get('isSidechain') else ''}{chain}")
                     rec(mtime_moved=round(st.st_mtime - last_mtime, 3), size_delta=st.st_size - last_size,
                         appended=kinds)
                     last_mtime, last_size = st.st_mtime, st.st_size

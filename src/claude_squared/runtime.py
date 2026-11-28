@@ -68,20 +68,57 @@ BACKGROUND_EVICT_CEILING_SECONDS = 24 * 3600
 # self-contained. Any change must be made in all three places in sync.
 CRASHED_ERROR_PREFIX = "CRASHED: "
 
-# v0.23.1: session-JSONL row types the Claude CLI writes as bookkeeping, never
-# as conversation (inspected on CLI 2.1.322 transcripts). A pair's own CLI
-# appends ``tools-used`` between turns while background sub-agents run, so an
-# append made only of these rows does not mean another process took a turn.
-# Unknown types are NOT listed: anything new counts as a foreign write.
-# ``last-prompt`` is deliberately absent: CLI 2.1.322 also writes it as a
-# rewind checkpoint (``leafUuid``, ``rewound: true``), which changes history.
-JSONL_BOOKKEEPING_TYPES = frozenset({
-    "tools-used", "mode", "session-owner", "atis-latch",
-    "cost-state", "custom-title", "ai-title",
+# Which session-JSONL rows a foreign turn writes. A pair's own CLI appends
+# bookkeeping rows between turns while background sub-agents run: ``tools-used``
+# (CLI 2.1.322) and, from 2.1.332, ``data-flow-records`` after each sub-agent API
+# response, plus ``derived-from`` and ``data-flow-incomplete``. v0.23.1 absorbed
+# only a fixed list of bookkeeping types, so 2.1.332's new ones respawned the
+# runtime and killed the sub-agents again (three pairs, 2026-11-27/28).
+# v0.23.4 tells them apart by structure instead: a turn always writes
+# conversation rows, and those carry the history chain (``uuid`` /
+# ``parentUuid``, a rewind checkpoint's ``leafUuid``) or a ``message``. None of
+# the bookkeeping types on 2.1.332 has any of these fields.
+_JSONL_CONVERSATION_FIELDS = ("uuid", "parentUuid", "leafUuid", "message")
+# Rows a turn writes WITHOUT those fields (2.1.332): never absorbed.
+# ``last-prompt`` is here too: it is also a rewind checkpoint (``leafUuid``,
+# ``rewound: true``), which changes history.
+JSONL_TURN_TYPES = frozenset({
+    "user", "assistant", "system", "attachment", "summary", "queue-operation",
+    "file-history-snapshot", "file-history-delta", "last-prompt",
+    "api-request", "api-request-blob", "api-request-shape",
 })
-# Larger appends are not inspected (treated as foreign): bookkeeping rows are
-# a few hundred bytes each.
-_BOOKKEEPING_SCAN_LIMIT = 256 * 1024
+
+
+def is_bookkeeping_row(row: object) -> bool:
+    """True for a session-JSONL row that is not part of a turn (see above)."""
+    if not isinstance(row, dict):
+        return False
+    kind = row.get("type")
+    if not isinstance(kind, str) or not kind or kind in JSONL_TURN_TYPES:
+        return False
+    return not any(field in row for field in _JSONL_CONVERSATION_FIELDS)
+
+
+# Rows only a turn writes, never the pair's own CLI between turns: a top-level
+# message, the queue a message passes through, a rewind checkpoint.
+_JSONL_CONVERSATION_TYPES = frozenset({
+    "user", "assistant", "system", "attachment", "summary", "queue-operation", "last-prompt",
+})
+
+
+def is_conversation_row(row: object) -> bool:
+    """v0.23.4: a row that proves a turn was written: a conversation type or
+    any history-chain field. Sub-agent rows never reach the parent file."""
+    if not isinstance(row, dict):
+        return True
+    return (row.get("type") in _JSONL_CONVERSATION_TYPES
+            or any(field in row for field in _JSONL_CONVERSATION_FIELDS))
+
+
+# Larger appends are not inspected (treated as foreign). Bookkeeping rows are
+# a few hundred bytes each, but background sub-agents write one per API
+# response (CLI 2.1.332), so hours of them between two sends add up.
+_BOOKKEEPING_SCAN_LIMIT = 8 * 1024 * 1024
 
 
 def _claude_executable() -> str:
@@ -626,7 +663,11 @@ class PairRuntime:
         # sub-agent number) and the "[sub-agent #N]" label its lines carry.
         self._task_tool_use_ids: dict[str, str] = {}
         self._task_labels: dict[str, str] = {}
-        self._stale_notice: str | None = None
+        # v0.23.4: one entry per "stopped" resume notice, in order. The CLI
+        # answers EACH with its own empty result (two killed agents gave two
+        # on 2026-11-28); a single slot absorbed the first and the send took
+        # the second as its reply.
+        self._stale_notices: list[str] = []
         self._assistant_since_result = False
         # v0.16.0: monotonic time of the latest sign that a self-woken turn is
         # starting with no scope open yet — a background completion, or a
@@ -694,6 +735,27 @@ class PairRuntime:
                     else f"announced {time.monotonic() - self._wake_at:.0f}s ago and not started "
                          f"yet — unconfirmed; the pair may still resume")})
         return items
+
+    def live_background_work(self) -> list[str]:
+        """v0.23.4: background work a respawn would kill: background tasks out
+        (not 24 h-stale) or a wake-up within its bound. The adapter keeps the
+        runtime over a stale check only while this is non-empty AND the
+        append holds no conversation row (appended_conversation). Short
+        descriptions, for main.log."""
+        with self._scope_lock:
+            out = [f"{v.get('kind') or 'task'} {k[:12]}" for k, v in self._bg_tasks.items()
+                   if not v.get("stale")]
+            if self._implicit_scope is None and self._wake_live_locked():
+                out.append("wake-up")
+        return out
+
+    def note_kept_on_stale(self, work: list[str]) -> None:
+        """Log that a stale check was overruled to keep background work alive."""
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._append_main_log_line(
+            f"[{ts}] === SESSION FILE CHANGED WHILE BACKGROUND WORK RUNS ({', '.join(work)}): "
+            f"rows of a type this check doesn't know, but no conversation rows, so no other "
+            f"turn was written; runtime kept, since a restart would kill that work ===")
 
     def _wake_live_locked(self) -> bool:
         """Caller holds _scope_lock. A wake within its waiting bound: sends
@@ -809,13 +871,14 @@ class PairRuntime:
                 and self._last_seen_jsonl_size in (None, st.st_size)):
             return False
         # v0.23.1: our own CLI appends bookkeeping rows between turns while
-        # background sub-agents run — a ``tools-used`` row each time a
-        # sub-agent uses a tool the session hasn't used yet (CLI 2.1.322; two
-        # real pdm-partner losses, 2026-11-10). Treating that as a foreign
-        # write respawned the runtime and killed the very work that wrote it.
-        # A foreign turn always appends conversation rows (user/assistant/
-        # queue-operation/...), so only an append made ENTIRELY of
-        # bookkeeping rows is ours to absorb.
+        # background sub-agents run (``tools-used`` on 2.1.322, also
+        # ``data-flow-records`` per sub-agent API response on 2.1.332).
+        # Treating that as a foreign write respawned the runtime and killed
+        # the very work that wrote it. A foreign turn always appends
+        # conversation rows, so only an append made ENTIRELY of bookkeeping
+        # rows is ours to absorb (is_bookkeeping_row; by structure since
+        # v0.23.4). The adapter also never respawns while this runtime has
+        # background work out (ClaudeAdapter.send).
         # Advance only to the snapshot inspected: bytes appended after this
         # stat are checked next time, never absorbed unseen (quench review).
         if self._appended_only_bookkeeping(st.st_size):
@@ -835,32 +898,50 @@ class PairRuntime:
 
     def _appended_only_bookkeeping(self, end: int) -> bool:
         """True when every row in bytes [size watermark, ``end``) is a
-        non-conversation CLI bookkeeping row (see JSONL_BOOKKEEPING_TYPES).
+        non-conversation CLI bookkeeping row (see is_bookkeeping_row).
         Anything unreadable, partial, shrunk or unknown counts as foreign."""
+        rows = self._appended_rows(end)
+        return bool(rows) and all(is_bookkeeping_row(row) for row in rows)
+
+    def _appended_rows(self, end: int) -> list | None:
+        """The rows in bytes [size watermark, ``end``), parsed; None when they
+        can't all be read: no size watermark, shrunk, too large, a row still
+        being written, or a line that isn't JSON."""
         start = self._last_seen_jsonl_size
         if start is None or end <= start or end - start > _BOOKKEEPING_SCAN_LIMIT:
-            return False
+            return None
         try:
             with open(self._jsonl_path, "rb") as f:
                 f.seek(start)
                 added = f.read(end - start)
         except OSError:
-            return False
+            return None
         if len(added) != end - start:
-            return False  # shrank since the stat
+            return None  # shrank since the stat
         if not added.endswith(b"\n"):
-            return False  # a writer is mid-row: not provably ours
-        rows = [ln for ln in added.split(b"\n") if ln.strip()]
-        if not rows:
-            return False
-        for ln in rows:
+            return None  # a writer is mid-row: not provably ours
+        rows = []
+        for ln in added.split(b"\n"):
+            if not ln.strip():
+                continue
             try:
-                row = json.loads(ln)
+                rows.append(json.loads(ln))
             except ValueError:
-                return False
-            if not isinstance(row, dict) or row.get("type") not in JSONL_BOOKKEEPING_TYPES:
-                return False
-        return True
+                return None
+        return rows
+
+    def appended_conversation(self) -> bool:
+        """v0.23.4: True when what was appended since the watermark holds a
+        turn (is_conversation_row) or can't be read in full. A turn written
+        by ANY other process (another MCP server, an override send's one-shot
+        ``--resume`` from this same one, a manual resume) appends
+        conversation rows; the pair's own CLI writes none between turns."""
+        try:
+            end = self._jsonl_path.stat().st_size
+        except OSError:
+            return True
+        rows = self._appended_rows(end)
+        return rows is None or any(is_conversation_row(row) for row in rows)
 
     # ---- lifecycle ----
 
@@ -874,6 +955,7 @@ class PairRuntime:
         env = self.adapter._spawn_env(self.spec)  # noqa: SLF001
         self._init_event = None
         self._steer_supported = False
+        self._stale_notices.clear()  # a previous process's notices are not this one's
         # v0.23.3: --resume restores the session's running cost (the last
         # cost-state row); start the per-turn step from it, or the first turn
         # after every respawn re-books the whole session (Alvar's ~4x on the API).
@@ -1350,7 +1432,7 @@ class PairRuntime:
             # task_notification just before) and anything before this
             # runtime's first result (a fresh runtime has no work of its own
             # that could wake it).
-            if self._stale_notice is None and self._result_seq > 0 and self._note_wake():
+            if not self._stale_notices and self._result_seq > 0 and self._note_wake():
                 self._activity.expect_wake(gen=self._gen)
         elif top_level and ev_type not in ("assistant", "user", "result"):
             # Anything else the CLI says while a wake is pending (e.g.
@@ -1394,8 +1476,7 @@ class PairRuntime:
             # turns on those, and this is no turn.
             self._append_main_log_line(
                 f"[{ts}] === STALE RESUME NOTICE: the CLI reported background work of a "
-                f"previous runtime ({self._stale_notice[:12]}) as unfinished; not a reply ===")
-            self._stale_notice = None
+                f"previous runtime ({self._stale_notices.pop(0)[:12]}) as unfinished; not a reply ===")
             self._assistant_since_result = False
             # Only ever a wake — a send's turn may be open right now, and
             # this result is not its end (anvil review, 2026-09-25).
@@ -1639,7 +1720,7 @@ class PairRuntime:
                 # resume report ("didn't finish before the previous session
                 # ended", status "stopped" — the only shape measured). Arms
                 # the stale-result guard.
-                self._stale_notice = full_tid
+                self._stale_notices.append(full_tid)
         summary = str(ev.get("summary") or "")[:160].replace("\n", " ")
         # No "the pair will now resume" claim here: this fires for blocking
         # sub-agents too. A self-woken turn announces itself with its own
@@ -1704,7 +1785,7 @@ class PairRuntime:
         terminal_reason (real turns report "completed", "aborted_tools",
         ...), and exactly the measured shape — subtype success, not
         is_error, empty result text, under 2 s (measured: 52 ms)."""
-        if self._stale_notice is None or self._assistant_since_result:
+        if not self._stale_notices or self._assistant_since_result:
             return False
         if ev.get("terminal_reason") or ev.get("is_error") or ev.get("subtype") != "success":
             return False
@@ -1869,7 +1950,7 @@ class PairRuntime:
         if self.spec.mcp_whitelist:
             ev["_mcp_servers"] = (self._init_event or {}).get("mcp_servers")
         self._result_seq += 1
-        self._stale_notice = None
+        self._stale_notices.clear()
         self._assistant_since_result = False
         self._note_reported_window(ev)
         # v0.18.0: total_cost_usd counts every turn since this process started
