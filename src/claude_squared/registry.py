@@ -228,13 +228,16 @@ def _save_unlocked(reg: Registry) -> None:
 # registry, a virus scan. Registry writes failed that way 6 times in the
 # logs, 2026-10-11 → 11-30 (pair_update, pair_send_async, pair_billing),
 # and an interrupted pair_clear left its registry.tmp. Readers hold the file
-# for milliseconds and a scan for longer, so retry for ~2.5 s (the caller
-# holds the registry lock, which only blocks other writers).
+# for milliseconds and a scan for longer, so retry for up to ~2.5 s. The
+# caller holds the registry lock, so reads through load() (timeout 10 s) wait
+# that long too in the worst case. Elsewhere a PermissionError is a real
+# permissions error: no retry.
 _REPLACE_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.6, 0.7)
+_RETRY_REPLACE = os.name == "nt"
 
 
 def _replace_retrying(tmp: Path, path: Path) -> None:
-    for delay in _REPLACE_DELAYS:
+    for delay in _REPLACE_DELAYS if _RETRY_REPLACE else ():
         try:
             os.replace(tmp, path)
             return

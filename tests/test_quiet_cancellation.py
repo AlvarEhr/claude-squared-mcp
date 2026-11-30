@@ -101,8 +101,12 @@ SERVER_WITH_SLOW_TOOL = textwrap.dedent("""
     from claude_squared import server as S
 
     @S.mcp.tool()
-    def slow_probe(seconds: float = 1.5) -> str:
-        time.sleep(seconds)  # a sync tool, run in a worker thread like pair_clear
+    def slow_probe(gate: str) -> str:
+        # A sync tool, run in a worker thread like pair_clear: it returns only
+        # after the test opens the gate, i.e. after the cancel was sent.
+        end = time.monotonic() + 60
+        while not os.path.exists(gate) and time.monotonic() < end:
+            time.sleep(0.05)
         return "slow done"
 
     S.run()
@@ -124,8 +128,17 @@ class CancelledSyncToolEndToEndTests(unittest.TestCase):
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         lines: queue.Queue = queue.Queue()
-        threading.Thread(target=lambda: [lines.put(json.loads(ln)) for ln in proc.stdout if ln.strip()],
-                         daemon=True).start()
+        gate = home / "gate"
+        gate.unlink(missing_ok=True)
+
+        def read_stdout():
+            for ln in proc.stdout:
+                try:
+                    lines.put(json.loads(ln))
+                except ValueError:
+                    pass  # not a JSON-RPC line
+
+        threading.Thread(target=read_stdout, daemon=True).start()
         err: list = []
         threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True).start()
         seen: list = []
@@ -153,11 +166,13 @@ class CancelledSyncToolEndToEndTests(unittest.TestCase):
             self.assertIsNotNone(reply(1, 60), "server never initialized")
             send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                  "params": {"name": "slow_probe", "arguments": {"seconds": 1.5}}})
-            time.sleep(0.4)
+                  "params": {"name": "slow_probe", "arguments": {"gate": str(gate)}}})
+            time.sleep(0.3)
             send({"jsonrpc": "2.0", "method": "notifications/cancelled",
                   "params": {"requestId": 2, "reason": "user interrupt"}})
-            time.sleep(2.0)  # the tool finishes after the cancel
+            time.sleep(1.0)  # let the server take the cancel, then let the tool finish
+            gate.write_text("open", encoding="utf-8")
+            time.sleep(0.5)
             send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                   "params": {"name": "pair_list", "arguments": {}}})
             answer = reply(3, 30)
@@ -178,6 +193,20 @@ class CancelledSyncToolEndToEndTests(unittest.TestCase):
 
 class RegistryReplaceRetryTests(unittest.TestCase):
     """Windows refuses os.replace while another process has the target open."""
+
+    def setUp(self):
+        retry = patch.object(R, "_RETRY_REPLACE", True)  # Windows behaviour on every CI OS
+        retry.start()
+        self.addCleanup(retry.stop)
+
+    def test_no_retry_off_windows(self):
+        with patch.object(R, "_RETRY_REPLACE", False), \
+                patch.object(R.os, "replace", side_effect=PermissionError(13, "denied")) as rep, \
+                patch.object(R.time, "sleep") as slept:
+            with self.assertRaises(PermissionError):
+                R._replace_retrying(Path(HOME.name) / "x.tmp", Path(HOME.name) / "x.json")
+        self.assertEqual(rep.call_count, 1)
+        slept.assert_not_called()
 
     def test_retries_until_the_reader_lets_go(self):
         real = os.replace
