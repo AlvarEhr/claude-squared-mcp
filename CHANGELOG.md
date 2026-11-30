@@ -4,6 +4,24 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Interrupting a pair tool call while it was still running (Esc during
+  `pair_clear`, `pair_update`, a blocking send …) crashed the MCP server at
+  the next call. Most pair tools run in a worker thread that a cancel can't
+  stop; when the tool finished, the mcp SDK tried to answer the cancelled
+  request and failed an assertion, which took the server down. A cancelled
+  request now gets no answer, however late its tool finishes. Busy pairs
+  survived the crash (their runtimes carry on after the server exits), but
+  the session lost its pair tools until the reconnect.
+- Writing the pair registry could fail on Windows with "[WinError 5] Access
+  is denied" while another process had `registry.json` open (a watcher,
+  another MCP server, a virus scan), failing the tool that wrote it
+  (`pair_update`, `pair_send_async`, `pair_clear`, `pair_billing`). The
+  write now retries for about 2.5 s.
+
 ## [0.23.4] — 2026-11-28
 
 ### Fixed

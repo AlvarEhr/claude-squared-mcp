@@ -78,6 +78,15 @@ def _quiet_cancellation() -> None:
     discarded as a protocol error and drops the whole stdio connection, so one
     Esc during a pair tool call disconnected the MCP for that session
     (2026-10-30). Cancel the handler and mark it done without sending.
+
+    v0.23.5: a cancelled tool that keeps running must not answer either.
+    fastmcp runs sync tools (most pair tools) in a worker thread that a
+    cancel can't interrupt, so the handler returns normally afterwards and
+    the SDK calls ``respond()``, which asserts the request is not completed.
+    That AssertionError failed the server's task group, and the process
+    exited at the next line the client sent (an Esc during ``pair_clear``,
+    2026-11-30). ``respond()`` now drops the late answer for a request the
+    client cancelled.
     """
     try:
         from mcp.shared.session import RequestResponder
@@ -93,9 +102,18 @@ def _quiet_cancellation() -> None:
             raise RuntimeError("No active cancel scope")
         self._cancel_scope.cancel()
         self._completed = True
+        self._claude_squared_cancelled = True
+
+    original_respond = RequestResponder.respond
+
+    async def respond(self, response) -> None:
+        if getattr(self, "_claude_squared_cancelled", False):
+            return  # the client dropped this request; it gets no answer
+        await original_respond(self, response)
 
     cancel._claude_squared_quiet = True  # type: ignore[attr-defined]
     RequestResponder.cancel = cancel  # type: ignore[method-assign]
+    RequestResponder.respond = respond  # type: ignore[method-assign]
 
 
 _quiet_cancellation()
