@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -218,7 +219,28 @@ def _save_unlocked(reg: Registry) -> None:
     for key, (raw, _why) in _QUARANTINE.get(str(path), {}).items():
         data["pairs"].setdefault(key, raw)
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _replace_retrying(tmp, path)
+
+
+# v0.23.5: on Windows, os.replace fails with "[WinError 5] Access is denied"
+# while another process has the target open (Python opens files without
+# FILE_SHARE_DELETE): wait.py, the pane, other MCP servers reading the
+# registry, a virus scan. Registry writes failed that way 6 times in the
+# logs, 2026-10-11 → 11-30 (pair_update, pair_send_async, pair_billing),
+# and an interrupted pair_clear left its registry.tmp. Readers hold the file
+# for milliseconds and a scan for longer, so retry for ~2.5 s (the caller
+# holds the registry lock, which only blocks other writers).
+_REPLACE_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.6, 0.7)
+
+
+def _replace_retrying(tmp: Path, path: Path) -> None:
+    for delay in _REPLACE_DELAYS:
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(tmp, path)  # the last try lets its error through
 
 
 def _short_reason(exc: BaseException) -> str:
