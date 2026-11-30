@@ -1,3 +1,3 @@
 """claude-squared: addressable long-running Claude Code / Codex CLI sub-sessions as MCP tools."""
 
-__version__ = "0.23.4"
+__version__ = "0.23.5"
