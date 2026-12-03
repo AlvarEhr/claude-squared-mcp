@@ -81,9 +81,13 @@ CRASHED_ERROR_PREFIX = "CRASHED: "
 _JSONL_CONVERSATION_FIELDS = ("uuid", "parentUuid", "leafUuid", "message")
 # Rows a turn writes WITHOUT those fields (2.1.332): never absorbed.
 # ``last-prompt`` is here too: it is also a rewind checkpoint (``leafUuid``,
-# ``rewound: true``), which changes history.
+# ``rewound: true``), which changes history. ``queue-operation`` is NOT (v0.23.5):
+# 2.1.332 routes a sub-agent's background-task notification through the
+# parent's queue between turns (``enqueue`` then ``remove``, no user row), and
+# counting it as a turn respawned a pair over its sub-agents (2026-12-03).
+# A turn always writes a ``user`` row.
 JSONL_TURN_TYPES = frozenset({
-    "user", "assistant", "system", "attachment", "summary", "queue-operation",
+    "user", "assistant", "system", "attachment", "summary",
     "file-history-snapshot", "file-history-delta", "last-prompt",
     "api-request", "api-request-blob", "api-request-shape",
 })
@@ -100,9 +104,9 @@ def is_bookkeeping_row(row: object) -> bool:
 
 
 # Rows only a turn writes, never the pair's own CLI between turns: a top-level
-# message, the queue a message passes through, a rewind checkpoint.
+# message or a rewind checkpoint (not ``queue-operation``: see above).
 _JSONL_CONVERSATION_TYPES = frozenset({
-    "user", "assistant", "system", "attachment", "summary", "queue-operation", "last-prompt",
+    "user", "assistant", "system", "attachment", "summary", "last-prompt",
 })
 
 
@@ -663,6 +667,11 @@ class PairRuntime:
         # sub-agent number) and the "[sub-agent #N]" label its lines carry.
         self._task_tool_use_ids: dict[str, str] = {}
         self._task_labels: dict[str, str] = {}
+        # v0.23.5: tasks a sub-agent started (its background commands). Not
+        # the pair's background: the CLI tells the sub-agent when one ends, so
+        # a wake noted for it never came and sends waited out its bound
+        # (2026-12-03). The owning background agent is tracked itself.
+        self._subagent_tasks: set[str] = set()
         # v0.23.4: one entry per "stopped" resume notice, in order. The CLI
         # answers EACH with its own empty result (two killed agents gave two
         # on 2026-11-28); a single slot absorbed the first and the send took
@@ -1552,7 +1561,7 @@ class PairRuntime:
                         log_line(
                             f"[{ts}] [{tag}] [<- sub-agent #{n} returned] {preview}"
                         )
-                        self._note_background_launch(res, tag)
+                        self._note_background_launch(res, tag, "" if top_level else sub_label)
                         try:
                             self._extract_subagent_log(n, sub_type, started_ts)
                         except Exception as e:
@@ -1571,7 +1580,7 @@ class PairRuntime:
                     log_line(
                         f"[{ts}] [{tag}] [tool_result{err_tag}] {preview}"
                     )
-                    self._note_background_launch(res, tag)
+                    self._note_background_launch(res, tag, "" if top_level else sub_label)
                 return
 
         # Default formatting for everything else (Agent tool_uses + their tool_results
@@ -1646,10 +1655,12 @@ class PairRuntime:
         ("workflow launched in background", "workflow"),
     )
 
-    def _note_background_launch(self, res: Any, tag: str) -> None:
+    def _note_background_launch(self, res: Any, tag: str, sub_label: str = "") -> None:
         """Reader thread. Record a background launch on whichever scope is
         open and say so in main.log — this is the turn that will end with a
-        placeholder reply."""
+        placeholder reply. A sub-agent's own launch (``sub_label`` set) is
+        only logged, under its label: it neither outlives the agent's tracked
+        task nor wakes the pair (v0.23.5)."""
         try:
             raw = res if isinstance(res, str) else json.dumps(res, default=str)
         except Exception:
@@ -1658,11 +1669,15 @@ class PairRuntime:
         kind = next((k for marker, k in self._BG_LAUNCH_MARKERS if marker in head), None)
         if kind is None:
             return
+        ts = datetime.now().strftime("%H:%M:%S")
+        if sub_label:
+            self._append_main_log_line(_label_log_line(
+                f"[{ts}] [{tag}] [background launch: {kind}] by the sub-agent; its own work", sub_label))
+            return
         with self._scope_lock:
             scope = self._current_scope or self._implicit_scope
             if scope is not None:
                 scope.background_launches.append(kind)
-        ts = datetime.now().strftime("%H:%M:%S")
         self._append_main_log_line(
             f"[{ts}] [{tag}] [background launch: {kind}] runs past the end of this "
             f"turn — the pair will wake itself when it completes"
@@ -1695,7 +1710,9 @@ class PairRuntime:
                     self._task_tool_use_ids[full_tid] = str(ev.get("tool_use_id"))
                 if label:
                     self._task_labels[full_tid] = label
-                if backgrounded:
+                if ev.get("owned_by_subagent") or ev.get("parent_task_id"):
+                    self._subagent_tasks.add(full_tid)
+                elif backgrounded:
                     self._track_background(full_tid, str(kind), desc)
             fg = "" if backgrounded else " (foreground)"
             log_line(f"[{ts}] [system:task_started] {kind}{fg} {tid}: {desc}")
@@ -1704,7 +1721,7 @@ class PairRuntime:
             # Quiet bookkeeping only (no log line — these are frequent).
             patch = ev.get("patch") if isinstance(ev.get("patch"), dict) else {}
             if (full_tid and patch.get("is_backgrounded") is True
-                    and full_tid in self._known_tasks):
+                    and full_tid in self._known_tasks and full_tid not in self._subagent_tasks):
                 # A foreground command the CLI moved to the background (its
                 # timeout) — it now outlives the turn like any background work.
                 self._track_background(full_tid, *self._known_tasks[full_tid])

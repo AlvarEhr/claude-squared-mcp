@@ -4,9 +4,22 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.23.5] — 2026-11-30
+## [0.23.5] — 2026-12-03
 
 ### Fixed
+
+- A send to a pair whose sub-agents had background commands running could
+  still restart its runtime and kill its background agents (0.23.4 missed a
+  row type). Claude CLI 2.1.332 passes a sub-agent's background-command
+  notification through the pair's own queue, writing `queue-operation` rows
+  to the session file between turns; the stale check took them for another
+  process's turn. Only conversation rows count as a turn now.
+- Background commands started by a pair's sub-agents were counted as the
+  pair's own background work. When one finished, sends waited up to two
+  minutes for the pair to wake, though the notification goes to the
+  sub-agent and the pair never wakes for it. `pair_status`, `wait.py` and
+  loss notices listed those commands too. They are now left to their
+  sub-agent, which is itself tracked.
 
 - Interrupting a pair tool call while it was still running (Esc during
   `pair_clear`, `pair_update`, a blocking send …) crashed the MCP server at

@@ -213,6 +213,71 @@ class SteerTests(unittest.TestCase):
         self.assertFalse(self.rt.is_stale())
         self.assertEqual(self.rt._last_seen_jsonl_size, path.stat().st_size)
 
+    def test_subagent_notifications_routed_through_the_queue_are_not_a_turn(self):
+        # A real pair, 2026-12-03 (CLI 2.1.332): a sub-agent's background
+        # command finished; the CLI enqueued its notification in the parent's
+        # queue and removed it again, with no turn. v0.23.4 called that a turn
+        # and respawned the runtime over two background agents.
+        sid = self.spec.session_id
+        note = "<task-notification>\n<task-id>bp4je13h8</task-id>\n<status>stopped</status>"
+        appended = [
+            {"type": "data-flow-records", "v": 1, "sessionId": sid,
+             "records": [{"response_id": "msg_b", "listed": ["msg_a"]}]},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-03T14:08:40.855Z",
+             "sessionId": sid, "content": note},
+            {"type": "queue-operation", "operation": "remove", "timestamp": "2026-12-03T14:08:44.320Z",
+             "sessionId": sid, "content": note},
+            {"type": "tools-used", "tools": ["Read", "Bash"], "sessionId": sid},
+        ]
+        path = self._plant_jsonl([{"type": "user", "uuid": "u1", "message": {"content": "hi"}}])
+        self._append(path, "".join(json.dumps(r) + "\n" for r in appended))
+        self.assertFalse(self.rt.appended_conversation())  # before is_stale moves the watermark
+        self.assertFalse(self.rt.is_stale())
+
+    def test_subagent_background_tasks_are_not_the_pairs(self):
+        # Their completion goes to the sub-agent; a wake noted for it never
+        # came and a send waited out the wake bound (2026-12-03).
+        self.rt._current_scope = None
+        self.rt._result_seq = 1
+        events = [
+            {"type": "system", "subtype": "task_started", "task_id": "aagent", "tool_use_id": "toolu_agent",
+             "description": "coder", "task_type": "local_agent", "is_backgrounded": True},
+            {"type": "system", "subtype": "task_started", "task_id": "bchild", "owned_by_subagent": True,
+             "parent_task_id": "aagent", "tool_use_id": "toolu_child", "description": "near run",
+             "task_type": "local_bash", "is_backgrounded": True},
+            {"type": "system", "subtype": "task_started", "task_id": "bfg", "owned_by_subagent": True,
+             "parent_task_id": "aagent", "tool_use_id": "toolu_fg", "description": "long test",
+             "task_type": "local_bash", "is_backgrounded": False},
+            {"type": "system", "subtype": "task_updated", "task_id": "bfg", "patch": {"is_backgrounded": True}},
+        ]
+        for ev in events:
+            self.rt._on_event_for_log(json.dumps(ev))
+        self.assertEqual([t["task_id"] for t in self.rt.pending_background_tasks()], ["aagent"])
+        self.rt._on_event_for_log(json.dumps({"type": "system", "subtype": "task_notification",
+                                              "task_id": "bchild", "status": "completed"}))
+        self.assertIsNone(self.rt._wake_at)  # no wake for the sub-agent's command
+        self.assertEqual(self.rt._stale_notices, [])
+        self.assertEqual(self.rt.live_background_work(), ["local_agent aagent"])
+        self.rt._on_event_for_log(json.dumps({"type": "system", "subtype": "task_notification",
+                                              "task_id": "aagent", "status": "completed"}))
+        self.assertIsNotNone(self.rt._wake_at)  # the pair's own agent still wakes it
+
+    def test_a_subagents_background_launch_is_labelled_and_not_the_turns(self):
+        launch = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_use", "id": "toolu_agent2", "name": "Agent",
+             "input": {"description": "coder", "subagent_type": "general-purpose", "run_in_background": True}}]}}
+        self.rt._on_event_for_log(json.dumps(launch))
+        result = {"type": "user", "parent_tool_use_id": "toolu_agent2", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_bash", "content":
+             "Command running in background with ID: bq13albnc. Output is being written to: x"}]}}
+        self.rt._on_event_for_log(json.dumps(result))
+        n = self.rt._subagent_numbers["toolu_agent2"]
+        line = next(l for l in self.rt.main_log_path.read_text(encoding="utf-8").splitlines()
+                    if "[background launch: bash]" in l)
+        self.assertIn(f"[sub-agent #{n}]", line)
+        self.assertNotIn("the pair will wake itself", line)
+        self.assertEqual(self.scope.background_launches, [])
+
     def _adapter_send_after(self, appended_row, *, background=None, stale_bg=False):
         """Run ClaudeAdapter.send's warm path up to the runtime's send, with
         the session file changed by ``appended_row`` since the watermark."""
@@ -279,7 +344,8 @@ class SteerTests(unittest.TestCase):
         cases = {
             "user": json.dumps({"type": "user", "message": {"content": "x"}}) + "\n",
             "mixed": json.dumps({"type": "tools-used", "tools": []}) + "\n"
-                     + json.dumps({"type": "queue-operation", "operation": "enqueue"}) + "\n",
+                     + json.dumps({"type": "queue-operation", "operation": "enqueue"}) + "\n"
+                     + json.dumps({"type": "user", "uuid": "u5", "message": {"content": "x"}}) + "\n",
             # A new row type that carries the history chain is conversation.
             "unknown-type-with-chain": json.dumps({"type": "brand-new-row", "uuid": "u2",
                                                    "parentUuid": "u1"}) + "\n",
