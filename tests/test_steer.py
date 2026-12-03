@@ -257,14 +257,17 @@ class SteerTests(unittest.TestCase):
               "task_type": "local_bash", "is_backgrounded": False})
         feed({"type": "system", "subtype": "task_updated", "task_id": "bfg", "patch": {"is_backgrounded": True}})
         self.assertEqual(pending(), ["aagent", "bchild", "bfg"])
-        # The agent "completes" while it waits on its own work (a terminal
-        # task_updated may come first and note a wake).
-        feed({"type": "system", "subtype": "task_updated", "task_id": "aagent", "patch": {"status": "completed"}})
-        feed({"type": "system", "subtype": "task_notification", "task_id": "aagent", "status": "completed",
-              "summary": "This agent has not reported yet: it is waiting on its own background work and "
-                         "will deliver its report through SubagentHandback when that finishes."})
-        self.assertEqual(pending(), ["aagent", "bchild", "bfg"])
-        self.assertIsNone(self.rt._wake_at)
+        # The agent "completes" while it waits on its own work; its terminal
+        # task_updated may come before or after the notification.
+        waiting = {"type": "system", "subtype": "task_notification", "task_id": "aagent", "status": "completed",
+                   "summary": "This agent has not reported yet: it is waiting on its own background work and "
+                              "will deliver its report through SubagentHandback when that finishes."}
+        updated = {"type": "system", "subtype": "task_updated", "task_id": "aagent", "patch": {"status": "completed"}}
+        for first, second in ((updated, waiting), (waiting, updated)):
+            feed(first)
+            feed(second)
+            self.assertEqual(pending(), ["aagent", "bchild", "bfg"])
+            self.assertIsNone(self.rt._wake_at)
         # Its commands end: no wake for the pair, nothing pending wrongly.
         for tid in ("bchild", "bfg"):
             feed({"type": "system", "subtype": "task_notification", "task_id": tid, "status": "completed"})
@@ -278,6 +281,20 @@ class SteerTests(unittest.TestCase):
               "summary": "This agent's report was delivered to you as a message"})
         self.assertEqual(pending(), [])
         self.assertIsNotNone(self.rt._wake_at)
+
+    def test_a_waiting_agent_never_withdraws_a_real_wake(self):
+        self.rt._current_scope = None
+        self.rt._result_seq = 1
+        feed = lambda ev: self.rt._on_event_for_log(json.dumps(ev))
+        for tid, kind in (("aagent", "local_agent"), ("bown", "local_bash")):
+            feed({"type": "system", "subtype": "task_started", "task_id": tid, "tool_use_id": "toolu_" + tid,
+                  "description": tid, "task_type": kind, "is_backgrounded": True})
+        feed({"type": "system", "subtype": "task_notification", "task_id": "bown", "status": "completed"})
+        self.assertIsNotNone(self.rt._wake_at)  # the pair's own command: a real wake
+        feed({"type": "system", "subtype": "task_notification", "task_id": "aagent", "status": "completed",
+              "summary": "This agent has not reported yet: it is waiting on its own background work."})
+        self.assertIsNotNone(self.rt._wake_at)
+        self.assertEqual([t["task_id"] for t in self.rt.pending_background_tasks()], ["aagent"])
 
     def test_activity_sets_no_wake_for_a_task_that_does_not_wake(self):
         w = A.writer("nowake-" + uuid.uuid4().hex[:6], "claude")

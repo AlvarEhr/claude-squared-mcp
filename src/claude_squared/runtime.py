@@ -1728,7 +1728,11 @@ class PairRuntime:
                 # A foreground command the CLI moved to the background (its
                 # timeout) — it now outlives the turn like any background work.
                 self._track_background(full_tid, *self._known_tasks[full_tid])
-            if full_tid and str(patch.get("status") or "").lower() in self._TASK_TERMINAL_STATUSES:
+            if (full_tid and str(patch.get("status") or "").lower() in self._TASK_TERMINAL_STATUSES
+                    and self._known_tasks.get(full_tid, ("",))[0] != "local_agent"):
+                # v0.23.5: an agent's end is decided by its task_notification
+                # alone, which says whether it really finished or "has not
+                # reported yet" (either event may come first).
                 self._untrack_background(full_tid, str(patch.get("status")))
             return
         # task_notification
@@ -1738,11 +1742,11 @@ class PairRuntime:
             # v0.23.5: a background agent waiting on its own background work
             # (CLI 2.1.33x: "This agent has not reported yet: it is waiting on
             # its own background work ..."). It is resumed when that ends and
-            # reports later: keep it pending, and withdraw a wake a terminal
-            # task_updated may have noted for it a moment ago.
+            # reports later: keep it pending, no wake. Keyed on the CLI's
+            # wording: if a later CLI rewords it, such an agent is untracked
+            # here as before 0.23.5 (its commands stay tracked).
             if full_tid in self._known_tasks:
                 self._track_background(full_tid, *self._known_tasks[full_tid])
-                self._clear_wake()
         elif full_tid and str(status).lower() in self._TASK_TERMINAL_STATUSES:
             self._untrack_background(full_tid, str(status))
             if full_tid not in self._known_tasks and str(status).lower() == "stopped":

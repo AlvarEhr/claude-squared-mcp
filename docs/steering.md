@@ -72,8 +72,9 @@ commands a sub-agent starts (`owned_by_subagent` / `parent_task_id`) stay
 pending background work (a respawn kills them) but set no wake-up: their
 notification goes to the sub-agent. A background agent's "completed" notice
 that says it "has not reported yet" (it waits on its own background work and
-is resumed when that ends) keeps the agent pending and withdraws the wake a
-terminal `task_updated` may have noted (0.23.5 review). A real turn by anyone else still respawns, background or not: an
+is resumed when that ends) keeps the agent pending; an agent's terminal
+`task_updated` changes nothing, so the notification alone decides, in either
+order (0.23.5 review). A real turn by anyone else still respawns, background or not: an
 override send from the same MCP process runs its own one-shot `--resume`
 that no cross-process guard covers (0.23.4 review), and keeping the runtime
 over it would fork the history. Stale (24 h) background and expired
