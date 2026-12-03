@@ -1072,7 +1072,7 @@ class ActivityWriter:
         _poke()
 
     def background_finished(self, task_id: str, status: str = "completed", *,
-                            gen: str | None = None) -> None:
+                            gen: str | None = None, wakes: bool = True) -> None:
         """A background task ended. With no turn open the pair is about to wake
         (the CLI emits task_notification BEFORE the self-woken turn's first
         event — 1.4-1.5 s on Haiku, tens of seconds at xhigh), so readers see
@@ -1097,7 +1097,9 @@ class ActivityWriter:
                 "outlived_turn": bool(entry and entry.get("outlived_turn")),
             })
             self._cap(st["background_finished"], LIST_CAP)
-            if st["turn"] is None and str(status).lower() in WAKING_STATUSES:
+            # v0.23.5: ``wakes=False`` for a sub-agent's own task — the CLI
+            # tells the sub-agent, never the pair.
+            if wakes and st["turn"] is None and str(status).lower() in WAKING_STATUSES:
                 self._set_wake(task_id, now, gen)
             st["last_transition_at"] = iso
             self._mark(_URGENT)

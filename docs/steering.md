@@ -58,13 +58,23 @@ The 0.23.1 check used a fixed list of bookkeeping types. CLI 2.1.332 added
 and `data-flow-incomplete`. Three pairs lost background agents to it on
 2026-11-27/28. Since 0.23.4 `runtime.is_bookkeeping_row` decides by structure:
 turn rows carry `uuid` / `parentUuid` / `leafUuid` or a `message`, and the
-turn-only types without them (`queue-operation`, `api-request*`,
-`file-history-*`, `last-prompt`) are listed in `runtime.JSONL_TURN_TYPES`.
+turn-only types without them (`api-request*`, `file-history-*`,
+`last-prompt`) are listed in `runtime.JSONL_TURN_TYPES`. `queue-operation`
+is bookkeeping since 0.23.5: the CLI routes a sub-agent's background-command
+notification through the parent's queue between turns (`enqueue`, then
+`remove`, no user row), and 0.23.4 respawned a pair over two background
+agents on it (2026-12-03). A turn always writes a `user` row.
 `ClaudeAdapter.send` also skips the respawn while the runtime has live
 background work or a wake-up pending (`PairRuntime.live_background_work`)
 and the append holds no conversation row (`PairRuntime.appended_conversation`:
-a top-level message type, `queue-operation`, `last-prompt`, or any chain
-field). A real turn by anyone else still respawns, background or not: an
+a top-level message type, `last-prompt`, or any chain field). Background
+commands a sub-agent starts (`owned_by_subagent` / `parent_task_id`) stay
+pending background work (a respawn kills them) but set no wake-up: their
+notification goes to the sub-agent. A background agent's "completed" notice
+that says it "has not reported yet" (it waits on its own background work and
+is resumed when that ends) keeps the agent pending; an agent's terminal
+`task_updated` changes nothing, so the notification alone decides, in either
+order (0.23.5 review). A real turn by anyone else still respawns, background or not: an
 override send from the same MCP process runs its own one-shot `--resume`
 that no cross-process guard covers (0.23.4 review), and keeping the runtime
 over it would fork the history. Stale (24 h) background and expired
