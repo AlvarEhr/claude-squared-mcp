@@ -667,10 +667,12 @@ class PairRuntime:
         # sub-agent number) and the "[sub-agent #N]" label its lines carry.
         self._task_tool_use_ids: dict[str, str] = {}
         self._task_labels: dict[str, str] = {}
-        # v0.23.5: tasks a sub-agent started (its background commands). Not
-        # the pair's background: the CLI tells the sub-agent when one ends, so
-        # a wake noted for it never came and sends waited out its bound
-        # (2026-12-03). The owning background agent is tracked itself.
+        # v0.23.5: tasks a sub-agent started (its background commands). They
+        # stay tracked as pending background (a respawn kills them, and a
+        # background agent "completes" while it waits on one: "has not
+        # reported yet"), but their end never wakes the pair: the CLI tells the
+        # sub-agent, and a wake noted for it never came, so sends waited out
+        # the wake bound (2026-12-03).
         self._subagent_tasks: set[str] = set()
         # v0.23.4: one entry per "stopped" resume notice, in order. The CLI
         # answers EACH with its own empty result (two killed agents gave two
@@ -1683,6 +1685,7 @@ class PairRuntime:
             f"turn — the pair will wake itself when it completes"
         )
 
+    _AGENT_WAITING = "has not reported yet"
     _TASK_TERMINAL_STATUSES = ("completed", "failed", "killed", "cancelled", "canceled", "stopped", "error")
 
     def _log_task_lifecycle_event(self, ev: dict) -> None:
@@ -1712,7 +1715,7 @@ class PairRuntime:
                     self._task_labels[full_tid] = label
                 if ev.get("owned_by_subagent") or ev.get("parent_task_id"):
                     self._subagent_tasks.add(full_tid)
-                elif backgrounded:
+                if backgrounded:
                     self._track_background(full_tid, str(kind), desc)
             fg = "" if backgrounded else " (foreground)"
             log_line(f"[{ts}] [system:task_started] {kind}{fg} {tid}: {desc}")
@@ -1721,7 +1724,7 @@ class PairRuntime:
             # Quiet bookkeeping only (no log line — these are frequent).
             patch = ev.get("patch") if isinstance(ev.get("patch"), dict) else {}
             if (full_tid and patch.get("is_backgrounded") is True
-                    and full_tid in self._known_tasks and full_tid not in self._subagent_tasks):
+                    and full_tid in self._known_tasks):
                 # A foreground command the CLI moved to the background (its
                 # timeout) — it now outlives the turn like any background work.
                 self._track_background(full_tid, *self._known_tasks[full_tid])
@@ -1730,7 +1733,17 @@ class PairRuntime:
             return
         # task_notification
         status = ev.get("status") or "?"
-        if full_tid and str(status).lower() in self._TASK_TERMINAL_STATUSES:
+        if (full_tid and str(status).lower() == "completed"
+                and self._AGENT_WAITING in str(ev.get("summary") or "")):
+            # v0.23.5: a background agent waiting on its own background work
+            # (CLI 2.1.33x: "This agent has not reported yet: it is waiting on
+            # its own background work ..."). It is resumed when that ends and
+            # reports later: keep it pending, and withdraw a wake a terminal
+            # task_updated may have noted for it a moment ago.
+            if full_tid in self._known_tasks:
+                self._track_background(full_tid, *self._known_tasks[full_tid])
+                self._clear_wake()
+        elif full_tid and str(status).lower() in self._TASK_TERMINAL_STATUSES:
             self._untrack_background(full_tid, str(status))
             if full_tid not in self._known_tasks and str(status).lower() == "stopped":
                 # Started by a previous runtime of this session: the CLI's
@@ -1782,9 +1795,11 @@ class PairRuntime:
             # no wake; if the CLI does queue a turn, its system:init still
             # announces it (critic, 2026-09-25). The activity writer applies
             # the same rule to its own wake_pending.
-            if str(status).lower() in _activity.WAKING_STATUSES:
+            # v0.23.5: a sub-agent's own task never wakes the pair.
+            wakes = task_id not in self._subagent_tasks
+            if wakes and str(status).lower() in _activity.WAKING_STATUSES:
                 self._note_wake()
-            self._activity.background_finished(task_id, status, gen=self._gen)
+            self._activity.background_finished(task_id, status, gen=self._gen, wakes=wakes)
 
     def _is_stale_resume_result(self, ev: dict) -> bool:
         """v0.16.0: the phantom result of a resume. When a runtime ends with a

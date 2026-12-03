@@ -234,33 +234,57 @@ class SteerTests(unittest.TestCase):
         self.assertFalse(self.rt.appended_conversation())  # before is_stale moves the watermark
         self.assertFalse(self.rt.is_stale())
 
-    def test_subagent_background_tasks_are_not_the_pairs(self):
-        # Their completion goes to the sub-agent; a wake noted for it never
-        # came and a send waited out the wake bound (2026-12-03).
+    def test_subagent_background_tasks_protect_but_never_wake(self):
+        # 2026-12-03: a sub-agent's background command ended, the runtime
+        # noted a wake for the pair, but the CLI tells the sub-agent: no wake
+        # came and a send waited out the bound. The commands must still count
+        # as pending work (a respawn kills them), also while their agent
+        # "completes" waiting on them ("has not reported yet", seen in 12
+        # pairs' logs) and is resumed when they end.
         self.rt._current_scope = None
         self.rt._result_seq = 1
-        events = [
-            {"type": "system", "subtype": "task_started", "task_id": "aagent", "tool_use_id": "toolu_agent",
-             "description": "coder", "task_type": "local_agent", "is_backgrounded": True},
-            {"type": "system", "subtype": "task_started", "task_id": "bchild", "owned_by_subagent": True,
-             "parent_task_id": "aagent", "tool_use_id": "toolu_child", "description": "near run",
-             "task_type": "local_bash", "is_backgrounded": True},
-            {"type": "system", "subtype": "task_started", "task_id": "bfg", "owned_by_subagent": True,
-             "parent_task_id": "aagent", "tool_use_id": "toolu_fg", "description": "long test",
-             "task_type": "local_bash", "is_backgrounded": False},
-            {"type": "system", "subtype": "task_updated", "task_id": "bfg", "patch": {"is_backgrounded": True}},
-        ]
-        for ev in events:
-            self.rt._on_event_for_log(json.dumps(ev))
-        self.assertEqual([t["task_id"] for t in self.rt.pending_background_tasks()], ["aagent"])
-        self.rt._on_event_for_log(json.dumps({"type": "system", "subtype": "task_notification",
-                                              "task_id": "bchild", "status": "completed"}))
-        self.assertIsNone(self.rt._wake_at)  # no wake for the sub-agent's command
+        feed = lambda ev: self.rt._on_event_for_log(json.dumps(ev))
+        pending = lambda: sorted(t["task_id"] for t in self.rt.pending_background_tasks())
+        agent_started = {"type": "system", "subtype": "task_started", "task_id": "aagent",
+                         "tool_use_id": "toolu_agent", "description": "coder", "task_type": "local_agent",
+                         "is_backgrounded": True}
+        feed(agent_started)
+        feed({"type": "system", "subtype": "task_started", "task_id": "bchild", "owned_by_subagent": True,
+              "parent_task_id": "aagent", "tool_use_id": "toolu_child", "description": "near run",
+              "task_type": "local_bash", "is_backgrounded": True})
+        feed({"type": "system", "subtype": "task_started", "task_id": "bfg", "owned_by_subagent": True,
+              "parent_task_id": "aagent", "tool_use_id": "toolu_fg", "description": "long test",
+              "task_type": "local_bash", "is_backgrounded": False})
+        feed({"type": "system", "subtype": "task_updated", "task_id": "bfg", "patch": {"is_backgrounded": True}})
+        self.assertEqual(pending(), ["aagent", "bchild", "bfg"])
+        # The agent "completes" while it waits on its own work (a terminal
+        # task_updated may come first and note a wake).
+        feed({"type": "system", "subtype": "task_updated", "task_id": "aagent", "patch": {"status": "completed"}})
+        feed({"type": "system", "subtype": "task_notification", "task_id": "aagent", "status": "completed",
+              "summary": "This agent has not reported yet: it is waiting on its own background work and "
+                         "will deliver its report through SubagentHandback when that finishes."})
+        self.assertEqual(pending(), ["aagent", "bchild", "bfg"])
+        self.assertIsNone(self.rt._wake_at)
+        # Its commands end: no wake for the pair, nothing pending wrongly.
+        for tid in ("bchild", "bfg"):
+            feed({"type": "system", "subtype": "task_notification", "task_id": tid, "status": "completed"})
+        self.assertIsNone(self.rt._wake_at)
+        self.assertEqual(pending(), ["aagent"])
         self.assertEqual(self.rt._stale_notices, [])
         self.assertEqual(self.rt.live_background_work(), ["local_agent aagent"])
-        self.rt._on_event_for_log(json.dumps({"type": "system", "subtype": "task_notification",
-                                              "task_id": "aagent", "status": "completed"}))
-        self.assertIsNotNone(self.rt._wake_at)  # the pair's own agent still wakes it
+        # Resumed, then really done: that wakes the pair.
+        feed(agent_started)
+        feed({"type": "system", "subtype": "task_notification", "task_id": "aagent", "status": "completed",
+              "summary": "This agent's report was delivered to you as a message"})
+        self.assertEqual(pending(), [])
+        self.assertIsNotNone(self.rt._wake_at)
+
+    def test_activity_sets_no_wake_for_a_task_that_does_not_wake(self):
+        w = A.writer("nowake-" + uuid.uuid4().hex[:6], "claude")
+        for tid, wakes in (("bsub", False), ("aown", True)):
+            w.background_started(tid, "local_bash", "x")
+            w.background_finished(tid, "completed", wakes=wakes)
+            self.assertEqual(bool(w._state.get("wake_pending")), wakes, tid)
 
     def test_a_subagents_background_launch_is_labelled_and_not_the_turns(self):
         launch = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [

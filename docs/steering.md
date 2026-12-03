@@ -68,9 +68,12 @@ agents on it (2026-12-03). A turn always writes a `user` row.
 background work or a wake-up pending (`PairRuntime.live_background_work`)
 and the append holds no conversation row (`PairRuntime.appended_conversation`:
 a top-level message type, `last-prompt`, or any chain field). Background
-commands a sub-agent starts (`owned_by_subagent` / `parent_task_id`) are not
-the pair's background work and set no wake-up: their notification goes to
-the sub-agent. A real turn by anyone else still respawns, background or not: an
+commands a sub-agent starts (`owned_by_subagent` / `parent_task_id`) stay
+pending background work (a respawn kills them) but set no wake-up: their
+notification goes to the sub-agent. A background agent's "completed" notice
+that says it "has not reported yet" (it waits on its own background work and
+is resumed when that ends) keeps the agent pending and withdraws the wake a
+terminal `task_updated` may have noted (0.23.5 review). A real turn by anyone else still respawns, background or not: an
 override send from the same MCP process runs its own one-shot `--resume`
 that no cross-process guard covers (0.23.4 review), and keeping the runtime
 over it would fork the history. Stale (24 h) background and expired
