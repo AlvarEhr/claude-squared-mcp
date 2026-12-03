@@ -1728,11 +1728,14 @@ class PairRuntime:
                 # A foreground command the CLI moved to the background (its
                 # timeout) — it now outlives the turn like any background work.
                 self._track_background(full_tid, *self._known_tasks[full_tid])
-            if (full_tid and str(patch.get("status") or "").lower() in self._TASK_TERMINAL_STATUSES
-                    and self._known_tasks.get(full_tid, ("",))[0] != "local_agent"):
-                # v0.23.5: an agent's end is decided by its task_notification
-                # alone, which says whether it really finished or "has not
-                # reported yet" (either event may come first).
+            end = str(patch.get("status") or "").lower()
+            if (full_tid and end in self._TASK_TERMINAL_STATUSES
+                    and not (end == "completed"
+                             and self._known_tasks.get(full_tid, ("",))[0] == "local_agent")):
+                # v0.23.5: an agent's "completed" is decided by its
+                # task_notification alone, which says whether it really
+                # finished or "has not reported yet" (either event may come
+                # first). A kill/stop/failure untracks it here as before.
                 self._untrack_background(full_tid, str(patch.get("status")))
             return
         # task_notification
