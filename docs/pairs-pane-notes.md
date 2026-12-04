@@ -58,7 +58,8 @@ a bounded task set and bounded JSON reads. Limits live beside the reader:
 | Log detail | 8 KiB only for an expanded, selected row; initial display 15 lines |
 | Reply detail | Latest selected task's full response within its 64 KiB file cap; initial display 12 lines |
 | Combined detail output | 1 MiB per snapshot |
-| Transcript | Explicit open/page only; 64 KiB per page, user/assistant text; no restore/decompression |
+| Current turn (v0.24) | Every busy/queued row: one task-file read for the turn's message (or the last send for a self-woken turn), up to 3 for queued previews; within the shared budgets; messages over 64 KiB show none |
+| Transcript | Explicit open/page only, read backwards from the end in 64 KiB chunks on record boundaries; a page stops at 10 messages, 64 KiB of text, 2 MiB scanned or the file start; an oversized record gets up to 4 MiB more to find its start, then a head preview; message text 8,000 chars; no restore/decompression |
 
 Only matching session watches select pairs in the default view. All-pairs mode
 lists registry pairs, plus non-registry pairs with busy/recent completion evidence;
@@ -155,9 +156,22 @@ or Codex's indexed thread path from an immutable SQLite connection
 appear in the source directory. Immutable mode reads checkpointed state only;
 a new path still only in the live WAL may be unavailable until checkpointed.
 No recursive
-rollout search or model call. Missing/compressed files and oversized JSONL
-records have visible explanations. Pages cover user/assistant text; tool and
-metadata records are skipped. Log timestamps are already local (runtime.py's
+rollout search or model call. Missing/compressed files have visible
+explanations. Since v0.24 the transcript opens at the end: the request is
+`{transcript: {pair, end}}` (end null = Latest), and the answer carries `start`,
+`end`, `size`, `older` (start, or null at the file start) and `newer`. The
+2026-12-04 diagnosis found the old forward pages useless on real files: page 1
+was the creation probe, the newest message 29–60 pages in, and 7–15 pages empty
+(tool records only). Pages cover user/assistant text; tool and metadata records
+are skipped without counting toward the page. A trailing partial line at EOF
+(still being written) is excluded. A record larger than a chunk is located and
+shown as a head preview with a size note. If its start can't be found within
+the extra 4 MiB, the page says so and Older continues from where the scan
+stopped. User rows that are injected (any leading `<tag>` such as
+`<task-notification>` or `<system-reminder>`, "Another Claude session sent a
+message", "[Request interrupted", "Caveat:", `isMeta`) are role
+`notification`. The mod keeps its own Newer stack, because `newer` is only
+`end < size`. Log timestamps are already local (runtime.py's
 datetime.now); ISO reply/transcript times are formatted locally in the mod.
 
 Recovery and pane skip watch JSON older than the seven-day hook timeout by
@@ -188,3 +202,49 @@ receipt. Interrupted/cancelled waits do not retire their records. If completion
 cannot be persisted at all, the hook reports that failure instead of promising
 duplicate suppression. This is not a delivery-acknowledgement protocol: a host
 can still die between retirement and receipt of the wake.
+
+## Working-on and controls (v0.24)
+
+The 2026-12-04 diagnosis on real data: 72% of 900 tasks since 11-27 were
+self-woken, so "oldest running task, first line" mostly showed boilerplate,
+the original brief of a steered turn, or a queued send not yet delivered. The
+reader now keys every busy row's `turn` off the activity file's open turn
+(newest `started_at` across owners). With no open turn it falls back to the
+newest executing task. A send shows its message (2,000 chars). A self-woken
+turn shows the `background_finished` entries that ended by its start (+2 s),
+plus the last non-queued send, falling back to the owner's `window_task_id`
+when the 2-hour scan has aged the send out. `steer_count`/`last_steer` come
+from the turn. `queued` lists up to three undelivered sends. A view busy
+*only* because of queued tasks (no turn, background, live wake or detached
+handoff) is status `queued`. `reply_interim` comes from the matching
+`window_turns` entry. The server logs `[send <task id>] <preview>` per
+delivered send (pinned in tests/test_steer.py and tests/test_codex_exe.py).
+The pane parses it, `[steer <uuid>]`, and the `=== SELF-WOKEN TURN (` marker,
+which `tail()` now keeps.
+
+Controls write only through `$.mcp.call("pair", …)` on the session's own
+server. There is no clear, forget, rewind, force/hard stop, drain_queue,
+override or cwd.
+- **Send** sends `pair_send_async {name, message: prefix + text, steer: true}`
+  with the prefix `[From the user via the Pairs pane, not your manager] `.
+  Empty text is refused client-side; a second submit while one is in flight is
+  ignored (Input/Button have no `disabled` prop in 2.1.335). The server's
+  reply is shown as-is. A success closes the box (the only reliable way to
+  clear an Input); a failure keeps the text.
+- **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s
+  and remembers the turn key (task_id + started_at). The second click re-runs
+  the reader with `{current: {pair}}` and aborts if the pair isn't busy or the
+  key changed, because pair_stop names no task. The confirm warns when the turn
+  holds a steer: the files can't show whether the CLI took it in, and an
+  unconsumed steer makes the soft stop a hard stop
+  (`runtime._stop_for_steer`). A soft interrupt that isn't acknowledged within
+  3 s also escalates server-side.
+- **Notes**: after a successful send or interrupt, a `type: "user"`
+  `$.session.append` row tells the manager. The model reads it at its next
+  request, and it never starts a turn. It is not gated on the pane being open
+  and not awaited by the UI.
+
+Pane sends are expected not to arm the auto-watch hook (`mcp.call` raises
+`mcp.call`, not `tool.call`). The server's reply text may still say "auto-watch
+hook armed", because `_format_async_handle` reads the hook config, not the
+caller. The manager's note says no watch is armed. Verify both live.

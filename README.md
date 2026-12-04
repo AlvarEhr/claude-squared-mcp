@@ -744,22 +744,41 @@ manager session (your own is marked **this session**).
 Model labels retain versions, such as **Opus 5.5** and **6.1 Sol**. Floating
 aliases use the latest matching resolved ID in available activity/turn metadata;
 without that evidence, the alias stays unversioned (for example, **Sol**).
-**Show detail** loads the latest finished reply (the **Previous reply** while
-working), the current message's first line, and the latest 15 meaningful log
-lines, skipping TURN bookkeeping. Reply/log text wraps; **More reply** and
+A working card shows what the pair is on now. That is the running send's
+message (a few lines, expandable). For a self-woken turn it is the background
+work that woke it and the last real send. When a follow-up was steered in, it
+shows **steered ×N** with the latest one, and queued sends are listed
+separately. A pair with only queued sends shows as **queued**, not working.
+**Details** loads the latest reply (marked interim, or as the latest reply
+while a newer turn runs) and the activity log, newest first. The log includes
+sends, steers and self-woken turn starts. Reply/log text wraps; **More reply** and
 **More activity** reveal the rest of the bounded content already loaded.
 Replies initially show 12 lines. Timestamps use the local time zone for each
 date, including DST; naive task timestamps are interpreted as UTC. Interrupted
 turns show **orphaned**, **failed**, **stopped**, or **crashed** and **No reply**,
 instead of treating an error message as a reply. Log lines follow physical file
-order across days. **Open transcript**
-shows user/assistant messages in the pane, with **Next page** for bounded
-64 KiB pages. Compressed/unavailable transcripts are reported, never restored.
-Queued work,
-background tasks and pending self-wakes count as active. Unresolved activity
+order across days. **Transcript** opens at the newest messages, with
+**Older** / **Newer** / **Latest** pages. Tool-only stretches are skipped,
+oversized records are previewed, and injected notifications are labelled. At
+**Latest** it keeps refreshing. Compressed/unavailable transcripts are
+reported, never restored.
+Background tasks and pending self-wakes count as active. Unresolved activity
 is labelled `unknown`; orphaned tasks needing recovery stay visible as
-`needs attention`. The pane is read-only: filtering, refreshing and closing
-it never stop or send work. It does not replace the completion hook.
+`needs attention`. Filtering, refreshing and closing the pane never stop or
+send work. It does not replace the completion hook.
+
+Two controls act on a pair, through this session's own `pair` server.
+**Message** sends your text with `pair_send_async(steer=True)`, prefixed
+`[From the user via the Pairs pane, not your manager]`. It joins a running
+send from this session or queues as a normal send, and the server's reply is
+shown. **Interrupt** is a soft `pair_stop` and needs a confirming second
+click within 3 s. It warns when the turn has received a follow-up (if that
+follow-up was not taken in yet, the stop becomes a hard stop of the runtime).
+It refuses if the pair has moved on to another turn since the first click.
+After either action the pane adds a note to this session's next model request
+(it never starts a turn), so the manager knows. A pair driven by another
+session gets no such note. The pane never clears, forgets, rewinds,
+force-stops or drains a pair.
 
 Context is the last activity-file report, including for idle pairs. Idle
 Claude pairs can also use a bounded stored result when activity has no fill;
@@ -810,7 +829,7 @@ before activity reads. Collapsed and filtered-out rows never read log detail;
 expanded rows read at most 8 KiB each and reply payloads within the task-file
 cap. View switches and expand/collapse redraw cached content immediately;
 reads run in the background, with at most one reader at a time. More controls
-do no I/O. Transcripts are read only on explicit open/page requests.
+do no I/O. Transcripts are read only while open: on a page request, and every five seconds at **Latest**.
 
 Activity records are the primary busy signal and supply task IDs before the
 supplemental async-directory scan. That scan uses an approximately **150 ms**
@@ -833,7 +852,7 @@ status; other read-limit notes appear only for affected working/recent rows. Thi
 is an overview, not an exhaustive substitute for `pair_status`/`pair_poll`.
 Old unreferenced queued work may be omitted by the bounded task scan.
 
-The reader makes no model calls and writes no pair state. Closing the pane
+The reader makes no model calls and writes no pair state; only the two controls above write, through the MCP server. Closing the pane
 cancels future refreshes. A failed read clears the display and shows an error
 instead of presenting an old wait as live. Implementation and validation notes
 for maintainers are in [docs/pairs-pane-notes.md](docs/pairs-pane-notes.md).

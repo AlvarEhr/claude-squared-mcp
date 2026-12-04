@@ -4,6 +4,55 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pairs pane controls** (pane 0.3.0). Each card has a **Message** box that
+  sends to the pair with `pair_send_async(steer=True)`, prefixed
+  `[From the user via the Pairs pane, not your manager]`. It joins a running
+  send from this session as a steer, or else queues as a normal send. The
+  server's reply is shown as-is. Busy cards also have a soft **Interrupt**
+  (`pair_stop` with no options). It needs a second click within 3 s, warns
+  when the turn has received a follow-up (an unconsumed one makes the
+  interrupt a hard stop), and refuses if the running turn changed since the
+  first click. After each action the pane adds a note to the manager
+  session's next request (`session.append`). It never starts a turn. The pane
+  never clears, forgets, rewinds, force-stops, drains a queue or overrides
+  anything.
+- The server writes one `[HH:MM:SS] [send <task id>] <preview>` line to the
+  pair's main.log for each delivered send (warm runtime, one-shot override and
+  Codex). It is the first line of that turn's log, so the pane's activity list
+  and `pair_poll(with_turn_log=True)` show what was sent.
+
+### Fixed
+
+- Pairs pane transcripts open at the newest message, not the first page of
+  the file (often the creation probe, with the newest message dozens of pages
+  in). **Older** / **Newer** / **Latest** page by records, and tool-only
+  stretches are skipped instead of showing empty pages. Records larger than a
+  page show a preview instead of "could not be displayed". Notifications and
+  reminders injected as user rows are labelled as such. The view at
+  **Latest** keeps refreshing.
+- The pane's "working on" line is accurate. It used to show the oldest running
+  task's first sentence, which could be a queued send, the original brief of a
+  steered turn, or self-woken boilerplate. It now follows the pair's open turn:
+  - a send shows its message, a few lines, expandable;
+  - a self-woken turn shows the background work that woke it and the last
+    real send;
+  - the latest steer shows as "steered ×N";
+  - queued sends are listed separately.
+
+  It shows on collapsed cards too, and a card drops detail from a previous
+  turn.
+- A pair whose only work is queued sends shows as **queued**, not busy.
+- Steers show in the activity list, as do sends and self-woken turn starts.
+  They were unparsed or dropped.
+- A busy pair's last reply is labelled as an interim reply or as the latest
+  reply while a newer turn runs, not as the "previous task".
+- The pane plugin's version is now 0.3.0. 0.2.0 had been reused for two
+  different builds, so an install could keep the older cached copy.
+
 ## [0.23.5] — 2026-12-03
 
 ### Fixed
