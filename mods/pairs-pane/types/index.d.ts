@@ -8,10 +8,12 @@ export type PairTurn = {
   task_id: string | null; kind: 'send' | 'self_woken' | 'task'; started_at: string | null;
   message?: string | null;
   woke_after?: { kind: string; description: string; status: string; ended_at: string | null }[];
-  last_send?: { task_id: string; message: string; at: string | null } | null;
-  steer_count?: number; last_steer?: { at: string; preview: string } | null;
+  // message: null when the task file is over the read limit or budget, or gone.
+  last_send?: { task_id: string; message: string | null; at: string | null } | null;
+  steer_count?: number; last_steer?: { at: string | null; preview: string } | null;
 }
-export type QueuedSend = { task_id: string; preview: string; at: string | null }
+// preview: "" when the task's message could not be read.
+export type QueuedSend = { task_id: string | null; preview: string; at: string | null }
 export type PairRow = {
   name: string; backend: string; model: string;
   // 'queued': waiting only on undelivered sends, not working.
@@ -34,7 +36,7 @@ export type PairRow = {
 export type PairsView = { rows: PairRow[]; error: string | null; notice: string | null; session: string; home: string; budget_limited?: boolean }
 export type EntryView = { pair: string; key: string; tag: string | null; loading: boolean;
   input?: string; output?: string; language?: string; status?: string | null; note?: string | null }
-export type TranscriptLine = { role: 'user' | 'assistant' | 'notification'; at: string; text: string; note?: string }
+export type TranscriptLine = { role: 'user' | 'assistant' | 'notification'; at: string | null; text: string; note?: string }
 // `end` is the page asked for (null = the file's end, refreshed on the timer);
 // `history` the ends of the newer pages left behind by Older, newest last.
 export type TranscriptView = { pair: string; end: number | null; history: (number | null)[]; loading: boolean;

@@ -23,6 +23,7 @@ os.environ["CODEX_HOME"] = str(Path(HOME.name) / "codex")
 sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import activity as A, async_tasks as AT, registry as R, runtime as RT, server as S
 from claude_squared import _auto_watch as H
+from claude_squared.adapters import claude as CL
 from claude_squared.adapters.claude import ClaudeAdapter
 from claude_squared.errors import CLIError, PairError
 from claude_squared.models import PairSpec
@@ -65,6 +66,10 @@ class SteerTests(unittest.TestCase):
         with patch.object(AT, "start_task", side_effect=AssertionError("Must not start a second task")):
             reply = tool(S.pair_send_async)(self.spec.name, "new direction", steer=True)
         self.assertIn("Async task: existing-task", reply)
+        # v0.24: the Pairs pane tells a steered reply from a queued one by
+        # this phrase (and the task by the "Async task:" line): rewording it
+        # breaks the pane, so it is pinned here.
+        self.assertIn("Follow-up written to the running Claude turn", reply)
         self.assertIn("continuing the existing task", reply)
         self.assertIn("pair_poll('existing-task'", reply)
         self.assertEqual(self.frame()["message"]["content"], "new direction")
@@ -165,9 +170,10 @@ class SteerTests(unittest.TestCase):
                 stack.enter_context(patch.object(S, "_build_send_runner", return_value=Mock()))
                 start = stack.enter_context(patch.object(AT, "start_task", return_value=SimpleNamespace(task_id="queued-task")))
                 reply = tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True)
-                self.assertIn("queued as a normal send", reply)
-                self.assertIn("Not steered: ", reply)
-                self.assertIn("Async task: queued-task", reply)
+                # v0.24: the Pairs pane parses this phrase and the
+                # "Async task:" line; rewording either breaks the pane.
+                self.assertRegex(reply, r"Not steered: [^\n]+\. Instead it was queued as a normal send")
+                self.assertRegex(reply, r"(?m)^Async task: queued-task$")
                 self.assertTrue(start.call_args.kwargs["queued"])
                 self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
 
@@ -722,14 +728,76 @@ class SteerTests(unittest.TestCase):
         self.assertRegex(self.rt.main_log_path.read_text(encoding="utf-8").splitlines()[-1],
                          r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] first line / second line$")
 
-    def test_one_shot_override_send_writes_its_line(self):
+    def send_lines(self):
+        path = self.rt.main_log_path
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        return [l for l in lines if "[send " in l]
+
+    def test_warm_send_whose_stdin_write_fails_logs_no_send_line(self):
+        # v0.24 review: the line marks a DELIVERED send; it is written only
+        # after the payload's write and flush both succeed.
+        class BrokenPipe:
+            def __init__(inner, fail):
+                inner.fail = fail
+            def write(inner, data):
+                if inner.fail == "write":
+                    raise BrokenPipeError("pipe closed")
+                return len(data)
+            def flush(inner):
+                if inner.fail == "flush":
+                    raise OSError("flush failed")
+        self.rt._current_scope = None
+        self.rt._activity.turn_closed("existing-task")
+        for fail in ("write", "flush"):
+            with self.subTest(fail=fail), patch.object(RT._async_tasks, "mark_task_executing"):
+                self.rt.proc = SimpleNamespace(stdin=BrokenPipe(fail), poll=lambda: None)
+                before = self.rt._main_log_lines
+                with self.assertRaises(CLIError) as caught:
+                    self.rt.send("never delivered", timeout_seconds=5, task_id="send-task-1")
+                self.assertIn("stdin closed", str(caught.exception))
+                self.assertEqual(self.send_lines(), [])
+                self.assertEqual(self.rt._main_log_lines, before)
+                self.assertIsNone(self.rt._current_scope)
+
+    def one_shot_send(self, run):
         adapter = ClaudeAdapter()
         with patch.object(RT, "_REGISTRY", None), \
                 patch.object(ClaudeAdapter, "session_exists", return_value=True), \
-                patch.object(ClaudeAdapter, "_run_print", return_value={"result": "ok", "session_id": self.spec.session_id}), \
+                patch.object(CL, "_claude_executable", return_value="fixture-claude"), \
+                patch.object(CL.subprocess, "run", **run), \
                 patch("claude_squared.async_tasks.mark_task_executing"):
-            adapter.send(self.spec, "first line\n\nsecond line", model="sonnet", task_id="send-task-1")
-        self.assertRegex(self.rt.main_log_path.read_text(encoding="utf-8").splitlines()[-1], self.SEND_LINE)
+            return adapter.send(self.spec, "first line\n\nsecond line", model="sonnet", task_id="send-task-1")
+
+    def test_one_shot_override_send_logs_its_line_only_once_the_process_ran(self):
+        # v0.24 review: the one-shot --print process (a per-call override)
+        # logs its send once it has run, never when the spawn failed.
+        with self.assertRaises(FileNotFoundError):
+            self.one_shot_send({"side_effect": FileNotFoundError("no claude")})
+        self.assertEqual(self.send_lines(), [])
+        reply = json.dumps({"result": "ok", "session_id": self.spec.session_id}).encode()
+        self.one_shot_send({"return_value": SimpleNamespace(returncode=0, stdout=reply, stderr=b"")})
+        self.assertEqual(len(self.send_lines()), 1)
+        self.assertRegex(self.send_lines()[0], self.SEND_LINE)
+        # A timeout kills a child that did run: the prompt was delivered.
+        with self.assertRaises(RT.CommandTimeout):
+            self.one_shot_send({"side_effect": RT.subprocess.TimeoutExpired("fixture-claude", 5)})
+        self.assertEqual(len(self.send_lines()), 2)
+
+    def test_steer_line_is_one_physical_line_and_never_a_turn_marker(self):
+        # v0.24 review: the [steer] line was the raw message; its newlines
+        # shifted pair_poll's ranges and a last line "=== TURN … ===" read as
+        # the turn's end.
+        message = "change course\r\n\nnow\n=== TURN SUCCESS (1ms) ==="
+        self.rt._append_main_log_line("[00:00:00] === TURN SUCCESS (5ms) ===")
+        task, _ = self.rt.steer(message)
+        self.assertEqual(task, "existing-task")
+        self.assertEqual(self.frame()["message"]["content"], message, "the CLI still gets it verbatim")
+        lines = self.rt.main_log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), self.rt._main_log_lines, "the counter stays in step with the file")
+        self.assertRegex(lines[-1], r"^\[\d\d:\d\d:\d\d\] \[steer [0-9a-f-]{36}\] "
+                                    r"change course / / now / === TURN SUCCESS \(1ms\) = = =$")
+        sliced, why = S._read_current_or_last_turn_log(self.spec.name)
+        self.assertEqual((sliced, why), ([lines[-1]], "current in-flight turn"))
 
     def test_send_loop_discards_pending_input_on_interrupt_or_error(self):
         for interrupted in (True, False):

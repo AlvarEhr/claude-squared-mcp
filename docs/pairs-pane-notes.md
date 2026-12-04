@@ -211,16 +211,36 @@ the original brief of a steered turn, or a queued send not yet delivered. The
 reader now keys every busy row's `turn` off the activity file's open turn
 (newest `started_at` across owners). With no open turn it falls back to the
 newest executing task. A send shows its message (2,000 chars). A self-woken
-turn shows the `background_finished` entries that ended by its start (+2 s),
-plus the last non-queued send, falling back to the owner's `window_task_id`
-when the 2-hour scan has aged the send out. `steer_count`/`last_steer` come
-from the turn. `queued` lists up to three undelivered sends. A view busy
-*only* because of queued tasks (no turn, background, live wake or detached
-handoff) is status `queued`. `reply_interim` comes from the matching
-`window_turns` entry. The server logs `[send <task id>] <preview>` per
-delivered send (pinned in tests/test_steer.py and tests/test_codex_exe.py).
-The pane parses it, `[steer <uuid>]`, and the `=== SELF-WOKEN TURN (` marker,
-which `tail()` now keeps.
+turn shows the `background_finished` entries that ended by its start (+2 s).
+It prefers entries with `outlived_turn`, the ones that wake a turn. The files
+don't mark a sub-agent's no-wake tasks, because `wakes=False` only suppresses
+the wake, so those can't be filtered. It also shows the last non-queued send
+that started by the turn's start. The window's opener (`window_task_id`) wins
+when the newest send isn't summarized, which happens when its task file is
+over 64 KiB with brief plus reply; its message is then null. `steer_count` and
+`last_steer` come from the turn. `queued` lists up to three undelivered sends.
+A view busy *only* because of queued tasks (no turn, background, live wake or
+detached handoff) is status `queued`. `reply_interim` comes from the matching
+`window_turns` entry. Nullable fields are pinned by
+`test_malformed_activity_and_task_fields_keep_their_types`, and the mod draws
+null/empty text as "(message not readable)".
+
+The server logs `[send <task id>] <preview>` once a send is delivered:
+- warm runtime: after the stdin write, inside the turn's range;
+- Codex: after the child spawned, as the range's first line;
+- one-shot override: after the `--print` process ran, stamped with its spawn
+  time, so it shows only when that turn ends.
+
+A failed delivery writes no line. `[steer <uuid>]` lines are flattened to one
+line and never capped. Both pass through `runtime._log_preview`, which
+rewrites a trailing `===` so it can't end a turn slice. The pane parses both
+lines and the `=== SELF-WOKEN TURN (` marker, which `tail()` now keeps.
+
+`{current: {pair}}` (plus the snapshot's `cache`) runs the snapshot with
+`only=<pair>`. It applies the same busy/queued rules but reads only that pair's
+activity. Unreferenced task files are attributed by their cached summary or
+their first 512 bytes (`pair_name`). Measured 2026-12-04 on a 31-pair fixture:
+63 files / 136 KB / 756 ms before, 3 files / 5.4 KB / 16 ms with the cache.
 
 Controls write only through `$.mcp.call("pair", …)` on the session's own
 server. There is no clear, forget, rewind, force/hard stop, drain_queue,
@@ -228,23 +248,34 @@ override or cwd.
 - **Send** sends `pair_send_async {name, message: prefix + text, steer: true}`
   with the prefix `[From the user via the Pairs pane, not your manager] `.
   Empty text is refused client-side; a second submit while one is in flight is
-  ignored (Input/Button have no `disabled` prop in 2.1.335). The server's
-  reply is shown as-is. A success closes the box (the only reliable way to
-  clear an Input); a failure keeps the text.
-- **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s
-  and remembers the turn key (task_id + started_at). The second click re-runs
-  the reader with `{current: {pair}}` and aborts if the pair isn't busy or the
-  key changed, because pair_stop names no task. The confirm warns when the turn
-  holds a steer: the files can't show whether the CLI took it in, and an
-  unconsumed steer makes the soft stop a hard stop
-  (`runtime._stop_for_steer`). A soft interrupt that isn't acknowledged within
-  3 s also escalates server-side.
+  ignored (Input/Button have no `disabled` prop in 2.1.335). The pane parses
+  the reply and shows only the task id and the outcome:
+  - steered: "Follow-up written to the running Claude turn";
+  - queued: "Not steered: <reason>. Instead it was queued as a normal send".
+
+  tests/test_steer.py pins both phrases. The server's "auto-watch hook armed"
+  reflects the hook config, not the caller, so it is never shown. A success
+  closes the box (the only reliable way to clear an Input); a failure keeps
+  the text.
+- **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s and
+  remembers the turn key (task_id + started_at) and its steer count. The
+  second click re-runs `current` and aborts if the pair isn't busy or the key
+  changed, because pair_stop names no task. If the steer count grew (a pane
+  steer lands before the card refreshes), it re-arms with the steer warning
+  instead of stopping. The files can't show whether the CLI took a steer in,
+  and an unconsumed one makes the soft stop a hard stop
+  (`runtime._stop_for_steer`). The confirm also states that an interrupt not
+  acknowledged within 3 s escalates server-side, and that on Codex the stop
+  kills the exec (the thread stays). Sends and interrupts request a refresh.
 - **Notes**: after a successful send or interrupt, a `type: "user"`
-  `$.session.append` row tells the manager. The model reads it at its next
-  request, and it never starts a turn. It is not gated on the pane being open
-  and not awaited by the UI.
+  `$.session.append` row tells the manager. A steer says it joined the
+  manager's task and any watch on that task still applies. A queued send says
+  no watch is armed for its task and gives the `pair_poll`. The model reads
+  the note at its next request, and it never starts a turn. Closing the pane
+  mid-call still delivers it; a session end (clear/resume) meanwhile drops it.
 
 Pane sends are expected not to arm the auto-watch hook (`mcp.call` raises
 `mcp.call`, not `tool.call`). The server's reply text may still say "auto-watch
 hook armed", because `_format_async_handle` reads the hook config, not the
-caller. The manager's note says no watch is armed. Verify both live.
+caller (the pane no longer shows that text). Verify live that no watch record
+appears.

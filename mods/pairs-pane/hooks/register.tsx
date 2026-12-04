@@ -34,6 +34,12 @@ function oneLine(text: string, limit: number): string {
   return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat
 }
 
+// A message or preview the reader could not read (too large, over budget, gone)
+// arrives null or empty; say so instead of drawing nothing.
+function preview(text: string | null | undefined, limit: number): string {
+  return typeof text === 'string' && text.trim() ? oneLine(fromPane(text), limit) : '(message not readable)'
+}
+
 // What a turn is, for telling a new turn from the one a card (or an armed interrupt) saw.
 function turnKey(turn: PairTurn | null | undefined): string {
   return turn ? `${turn.task_id ?? ''}|${turn.started_at ?? ''}` : ''
@@ -258,7 +264,7 @@ let epoch = 0
 // would pass a check made through one.
 const sending = new Set<string>()
 const stopping = new Set<string>()
-const arms = new Map<string, { key: string; cancel: () => void }>()
+const arms = new Map<string, { key: string; steers: number; cancel: () => void }>()
 
 function requestRefresh($: EngineInterface) {
   if (!active) return
@@ -466,16 +472,42 @@ function joined(reply: string): string {
   return reply.split('\n').map(line => line.trim()).filter(Boolean).join(' · ').replace(/\.$/, '')
 }
 
-export function sendNote(name: string, text: string, reply: string): string {
-  const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
-  const task = TASK_RE.exec(reply)?.[1]
-  return `The user messaged pair ${name} from the Pairs pane: «${quoted}». Server reply: ${joined(reply)}. `
-    + `No watch armed; ${task ? `pair_poll('${task}') for its reply.` : 'the reply named no task.'}`
+// What pair_send_async did with a steer: joined the running turn, or queued a
+// new task (and why). Its other words (model, hook config) are not the pane's.
+export type SendOutcome = { task: string | null; steered: boolean; reason: string | null }
+
+export function sendOutcome(reply: string): SendOutcome {
+  const task = TASK_RE.exec(reply)?.[1] ?? null
+  if (reply.includes('Follow-up written to the running Claude turn')) return { task, steered: true, reason: null }
+  const reason = /Not steered: ([\s\S]*?)\. Instead it was queued/.exec(reply)?.[1]
+  return { task, steered: false, reason: reason ? oneLine(reason, 300) : null }
 }
 
-// Tells the manager what the person did behind its back. Never gated on the
-// pane: closing it mid-call must not lose the note.
-function tellManager($: EngineInterface, text: string) {
+// The pane's own line for a successful send.
+export function sendLine(reply: string): string {
+  const { task, steered, reason } = sendOutcome(reply)
+  if (steered) return `Steered into the running turn${task ? ` · task ${task}` : ''}`
+  if (!task) return 'Sent; the reply named no task.'
+  return `Queued as task ${task}${reason ? ` · not steered: ${reason}` : ''}`
+}
+
+export function sendNote(name: string, text: string, reply: string): string {
+  const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
+  const { task, steered, reason } = sendOutcome(reply)
+  const head = `The user messaged pair ${name} from the Pairs pane: «${quoted}». `
+  if (steered) return head + (task
+    ? `It joined task ${task} (the manager's send) as a follow-up; any watch on that task still applies.`
+    : 'It joined the running turn as a follow-up; any watch on that turn still applies.')
+  if (!task) return `${head}The reply named no task.`
+  return head + (reason ? `Not steered (${reason}); queued as task ${task}.` : `Queued as task ${task}.`)
+    + ` No watch armed for it; pair_poll('${task}') for its reply.`
+}
+
+// Tells the manager what the person did behind its back. Closing the pane
+// mid-call must not lose the note; a session that ended meanwhile (clear,
+// resume) must not get it in its successor's conversation.
+function tellManager($: EngineInterface, text: string, since: number) {
+  if (since !== epoch) return
   void $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => {})
 }
 
@@ -499,30 +531,38 @@ async function sendMessage($: EngineInterface, name: string, value: string) {
       reply = replyText(result) || (ok ? 'Sent.' : 'The send failed.')
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     // Success closes the box, which drops the typed text; a failure keeps it to retry.
-    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: reply, error: false } }
+    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: sendLine(reply), error: false } }
       : { ...current, sending: false, draft: value, reply: { text: reply, error: true } }, since)
-    if (ok) tellManager($, sendNote(name, text, reply))
+    if (ok) tellManager($, sendNote(name, text, reply), since)
+    // A steer moves the card's steer count, which an armed interrupt checks.
+    if (since === epoch) requestRefresh($)
   } finally { sending.delete(name) }
 }
 
-// First click arms for three seconds and remembers the turn it saw; the second
-// stops it only if that turn is still the one running (pair_stop names no task).
+// Arms the confirm for three seconds on the turn it saw and that turn's steer
+// count. A re-arm follows a steer that landed after the first click.
+async function armInterrupt($: EngineInterface, name: string, turn: PairTurn, since: number, rearmed = false) {
+  const armed = { key: turnKey(turn), steers: turn.steer_count || 0, cancel: () => {} }
+  const timer = $.clock.after(3000, () => {
+    if (arms.get(name) !== armed) return
+    arms.delete(name)
+    void setControl($, name, value => ({ ...value, armed: null,
+      ...(rearmed ? { hint: `Not interrupted: ${name} was steered since the click.` } : {}) }), since)
+  })
+  armed.cancel = () => timer.cancel()
+  arms.set(name, armed)
+  await setControl($, name, value => ({ ...value, armed: { steered: armed.steers > 0 }, stopping: false,
+    hint: rearmed ? `Not interrupted yet: ${name} was steered since the click. Confirm again to stop it anyway.` : null }), since)
+}
+
+// First click arms; the second stops the pair only if the turn it saw is still
+// the one running and was not steered meanwhile (pair_stop names no task).
 async function interrupt($: EngineInterface, row: PairRow) {
   const name = row.name
   if (stopping.has(name)) return
   const arm = arms.get(name)
   if (!arm) {
-    if (!row.turn) return
-    const since = epoch
-    const armed = { key: turnKey(row.turn), cancel: () => {} }
-    const timer = $.clock.after(3000, () => {
-      if (arms.get(name) !== armed) return
-      arms.delete(name)
-      void setControl($, name, value => ({ ...value, armed: null }), since)
-    })
-    armed.cancel = () => timer.cancel()
-    arms.set(name, armed)
-    await setControl($, name, value => ({ ...value, armed: { steered: (row.turn!.steer_count || 0) > 0 }, hint: null }))
+    if (row.turn) await armInterrupt($, name, row.turn, epoch)
     return
   }
   arms.delete(name)
@@ -532,14 +572,26 @@ async function interrupt($: EngineInterface, row: PairRow) {
   try {
     await setControl($, name, value => ({ ...value, armed: null, stopping: true, hint: null }), since)
     let abort: string | null = null
+    let now: { status?: string | null; turn?: PairTurn | null } | null = null
     try {
-      const now = (await readOnce($, { current: { pair: name } })).current
+      const data = await readOnce($, { current: { pair: name }, cache: readerCache })
+      if (!data?.current) throw new Error(data?.error || 'no answer')
+      now = data.current
       if (now?.status !== 'busy') abort = `Not interrupted: ${name} is ${now?.status || 'not found'} now.`
       else if (turnKey(now.turn) !== arm.key) abort = `Not interrupted: ${name} moved on to another turn since the click.`
     } catch (error) {
       abort = `Not interrupted: could not re-check ${name} (${error instanceof Error ? error.message : String(error)}).`
     }
-    if (abort) { await setControl($, name, value => ({ ...value, stopping: false, hint: abort }), since); return }
+    if (abort) {
+      await setControl($, name, value => ({ ...value, stopping: false, hint: abort }), since)
+      if (since === epoch) requestRefresh($)
+      return
+    }
+    // Steered since the snapshot the click saw: show the warning and ask again.
+    if (now?.turn && (now.turn.steer_count || 0) > arm.steers) {
+      if (since === epoch) { await armInterrupt($, name, now.turn, since, true); requestRefresh($) }
+      return
+    }
     let reply = ''
     let ok = false
     try {
@@ -548,7 +600,8 @@ async function interrupt($: EngineInterface, row: PairRow) {
       reply = replyText(result) || (ok ? 'Stopped.' : 'The interrupt failed.')
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     await setControl($, name, value => ({ ...value, stopping: false, reply: { text: reply, error: !ok } }), since)
-    if (ok) tellManager($, `The user interrupted ${name} from the Pairs pane: ${joined(reply)}.`)
+    if (ok) tellManager($, `The user interrupted ${name} from the Pairs pane: ${joined(reply)}.`, since)
+    if (since === epoch) requestRefresh($)
   } finally { stopping.delete(name) }
 }
 
@@ -632,12 +685,13 @@ export const register: Register = (on, configured) => {
       {page.lines.map((line, index) => {
         // Who wrote it: the manager, the person through this pane, the pair,
         // or the harness (notifications, reminders), which is no one's words.
-        const pane = line.role === 'user' && line.text.startsWith(PANE_PREFIX)
+        const body = typeof line.text === 'string' ? line.text : ''
+        const pane = line.role === 'user' && body.startsWith(PANE_PREFIX)
         const who = line.role === 'assistant' ? 'pair' : line.role === 'notification' ? 'notification' : pane ? 'you (pane)' : 'manager'
         const dim = line.role === 'notification'
         return <Box key={`line-${index}`} flexDirection="column" marginTop={1}>
           <Text {...cap} dimColor {...semi}>{who}{line.at ? ` · ${localTime(line.at)}` : ''}</Text>
-          <Text wrap="wrap" dimColor={dim}>{pane ? line.text.slice(PANE_PREFIX.length) : line.text}</Text>
+          <Text wrap="wrap" dimColor={dim}>{pane ? body.slice(PANE_PREFIX.length) : body}</Text>
           {line.note && <Text {...cap} dimColor>{line.note}</Text>}
         </Box>
       })}
@@ -735,12 +789,12 @@ export const register: Register = (on, configured) => {
         <Text {...cap} dimColor wrap="truncate-end" {...extra}>{text}</Text>
       const parts: any[] = []
       if (turn?.kind === 'self_woken') {
-        const [first, ...rest] = turn.woke_after || []
-        const what = first ? [first.kind, first.description].filter(Boolean).join(' · ') : 'background work'
-        parts.push(line(`↳ self-woken after ${oneLine(what, 160)}${rest.length ? ` (+${rest.length} more)` : ''}`, { italic: true }))
-        if (turn.last_send) parts.push(line(`last send: ${oneLine(fromPane(turn.last_send.message), 200)}`))
+        const [first, ...rest] = (turn.woke_after || []).filter(Boolean)
+        const what = first ? [first.kind, first.description].filter(item => typeof item === 'string' && item.trim()).join(' · ') : ''
+        parts.push(line(`↳ self-woken after ${oneLine(what || 'background work', 160)}${rest.length ? ` (+${rest.length} more)` : ''}`, { italic: true }))
+        if (turn.last_send) parts.push(line(`last send: ${preview(turn.last_send.message, 200)}`))
       } else if (turn) {
-        const message = turn.message ? fromPane(turn.message) : null
+        const message = typeof turn.message === 'string' && turn.message.trim() ? fromPane(turn.message) : null
         const short = message ? excerpt(message) : null
         const full = moreLogs.includes(`${row.name}#turn`)
         parts.push(message
@@ -751,11 +805,11 @@ export const register: Register = (on, configured) => {
       }
       if (turn && steered(turn)) {
         const at = localTime(turn.last_steer!.at)
-        parts.push(line(`steered ×${turn.steer_count || 1}${at ? ` · ${at}` : ''} · ${oneLine(fromPane(turn.last_steer!.preview), 200)}`,
+        parts.push(line(`steered ×${turn.steer_count || 1}${at ? ` · ${at}` : ''} · ${preview(turn.last_steer!.preview, 200)}`,
           { color: 'permission', dimColor: false }))
       }
       queued.forEach((item, index) => parts.push(line(
-        `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${oneLine(fromPane(item.preview), 200)}`)))
+        `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${preview(item?.preview, 200)}`)))
       if (total > queued.length) parts.push(line(`+${total - queued.length} more queued`))
       return <Box flexDirection="column" minWidth={0}>{parts}</Box>
     }
@@ -763,15 +817,21 @@ export const register: Register = (on, configured) => {
     // The send box, the interrupt's confirm, and what the server said back.
     const controlsOf = (row: PairRow) => {
       const c = control[row.name] || {}
-      // Only another session watches it: that manager hears nothing from here.
+      // Only another session watches it: its server runs the pair, and its
+      // manager hears nothing from here.
       const foreign = row.watches.length > 0 && row.watches.every(w => w.session_id !== current.session)
       return <Box flexDirection="column" minWidth={0}>
+        {c.armed && <Text {...cap} dimColor wrap="wrap">{row.backend === 'codex'
+          ? 'Interrupt stops the running exec; the thread stays.'
+          : 'Soft interrupt; it becomes a hard stop if not acknowledged in 3 s.'}</Text>}
         {c.armed && c.armed.steered && <Text {...cap} color="warning" wrap="wrap">
           A follow-up message may not have been taken in yet: interrupting now hard-stops the runtime and discards it.</Text>}
+        {c.armed && foreign && <Text {...cap} color="warning" wrap="wrap">
+          Another session manages this pair: interrupting stops that session's work, and its manager gets no note.</Text>}
         {c.composing && <Input key={`send-${row.name}`} placeholder={`Message ${row.name}`} submitLabel={c.sending ? 'sending…' : 'send'}
           {...(c.draft != null ? { value: c.draft } : {})} onSubmit={value => { void sendMessage($, row.name, value) }} />}
         {c.composing && foreign && <Text {...cap} dimColor wrap="wrap">
-          Another session manages this pair: it gets no note of this, and the message queues behind its work unless that session's server runs the turn.</Text>}
+          Another session manages this pair: a message from here queues behind that session's turn, and its manager gets no note.</Text>}
         {c.sending && <Text {...cap} dimColor>Sending…</Text>}
         {c.stopping && <Text {...cap} dimColor>Checking the turn, then interrupting…</Text>}
         {c.hint && <Text {...cap} color="warning" wrap="wrap">{c.hint}</Text>}

@@ -29,6 +29,10 @@ WATCH_BUDGET = 24
 TASK_READ_BUDGET = 48
 ASYNC_SCAN_SECONDS = .15
 ASYNC_POSIX_SCAN_CAP = 50000
+# The server writes task files with task_id then pair_name first
+# (AsyncTaskState field order, indent=2): ~100 bytes name the owner.
+TASK_HEAD = 512
+TASK_HEAD_PAIR = re.compile(rb'"pair_name"\s*:\s*"((?:[^"\\]|\\.)*)"')
 RECENT_SECONDS = 2 * 60 * 60
 WATCH_MAX_AGE = 7 * 24 * 3600
 
@@ -43,6 +47,7 @@ class Reads:
         self.issues = set()
         self.budget_limited = False
         self.task_discovery_limited = False
+        self.heads = 0
 
     def json(self, path, limit=JSON_LIMIT):
         path = Path(path)
@@ -69,6 +74,21 @@ class Reads:
             self.issues.add(str(path))
         self.memo[path] = value
         return value
+
+    def head(self, path, size=TASK_HEAD):
+        """The first bytes of a file, counted against the byte budget only: a
+        name check, not a JSON read (v0.24 ``current``)."""
+        if self.bytes + size > BYTE_BUDGET:
+            self.partial = self.budget_limited = True
+            return None
+        try:
+            with Path(path).open("rb") as stream:
+                data = stream.read(size)
+        except OSError:
+            return None
+        self.bytes += len(data)
+        self.heads += 1
+        return data
 
     def entries(self, directory, limit=SCAN_BUDGET):
         try:
@@ -105,7 +125,25 @@ class Reads:
             self.issues.add(str(directory))
 
 
-def task_summaries(pairs, names, references, reader, reads, now, cache, show_all):
+def foreign_task(path, only, previous, reads):
+    """v0.24 ``current``: True when a discovered task file belongs to a pair
+    other than ``only``, known without parsing it. A task's pair never
+    changes, so a cached summary decides it whatever the file's mtime; else
+    its first bytes do. A head that does not name a pair reads in full."""
+    old = previous.get(path.name)
+    pair = old.get("summary", {}).get("pair") if isinstance(old, dict) and isinstance(old.get("summary"), dict) else None
+    if isinstance(pair, str):
+        return pair != only
+    match = TASK_HEAD_PAIR.search(reads.head(path) or b"")
+    if not match:
+        return False
+    try:
+        return json.loads(b'"' + match.group(1) + b'"') != only
+    except ValueError:
+        return False
+
+
+def task_summaries(pairs, names, references, reader, reads, now, cache, show_all, only=None):
     """Recent metadata plus known-running task IDs; never retain result/prompt blobs."""
     folder = pairs / "async"
     previous = cache.get("tasks", {}) if isinstance(cache, dict) else {}
@@ -131,6 +169,7 @@ def task_summaries(pairs, names, references, reader, reads, now, cache, show_all
             candidates[path.name] = (path.stat(), path)
         except OSError:
             pass
+    referenced = set(candidates)  # activity/cache references, before discovery adds recent files
     recent = []
     for entry in reads.task_entries(folder):
         if not entry.name.endswith(".json") or entry.name.startswith("."):
@@ -162,6 +201,8 @@ def task_summaries(pairs, names, references, reader, reads, now, cache, show_all
         if (isinstance(old, dict) and old.get("mtime") == str(stat.st_mtime_ns) and old.get("size") == stat.st_size
                 and isinstance(old.get("summary"), dict)):
             summary = old["summary"]
+        elif only is not None and filename not in referenced and foreign_task(path, only, previous, reads):
+            continue  # another pair's task: never parsed for a one-pair check
         else:
             # Leave capacity for the selected pairs' activity and window data.
             if reads.files - initial_reads >= TASK_READ_BUDGET or reads.files >= FILE_BUDGET - 32:
@@ -514,15 +555,27 @@ def task_message(pairs, task_id, reads):
     return message if isinstance(message, str) else None
 
 
+def _text(value, limit):
+    """A display string from activity data: malformed (non-string) values
+    read as "" rather than a repr, and the writer's caps are re-applied."""
+    return _cut(value, limit) if isinstance(value, str) else ""
+
+
 def turn_info(pairs, view, tasks, owners, reads, parse):
     """v0.24: what a busy pair is doing now — the open activity turn (not the
-    oldest running task, which may be a queued send), plus its queued sends."""
+    oldest running task, which may be a queued send), plus its queued sends.
+
+    Every string field stays a string and every nullable one is None (never a
+    raw non-string) whatever a malformed activity or task file holds."""
     def iso(stamp):
         at = parse(stamp)
         return at.isoformat() if at else None
 
     def newest(items):
         return max(items, key=lambda item: parse(item.get("started_at")) or EPOCH) if items else None
+
+    def ident(value):
+        return value if isinstance(value, str) and value else None
 
     summaries = {task.get("task_id"): task for task in tasks}
     running = [item for item in view["running_tasks"] if isinstance(item, dict)]
@@ -532,19 +585,20 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
     if open_turn is not None:
         kind = open_turn.get("kind")
         kind = "self_woken" if kind == "self_woken" else "send" if kind in ("send", None) else "task"
-        turn = {"task_id": open_turn.get("task_id"), "kind": kind, "started_at": iso(open_turn.get("started_at")),
-                "steer_count": open_turn.get("steer_count") or 0, "last_steer": None}
+        count = open_turn.get("steer_count")
+        turn = {"task_id": ident(open_turn.get("task_id")), "kind": kind,
+                "started_at": iso(open_turn.get("started_at")),
+                "steer_count": count if type(count) is int and count > 0 else 0, "last_steer": None}
         steer = open_turn.get("last_steer")
         if isinstance(steer, dict):
-            turn["last_steer"] = {"at": iso(steer.get("at")) or steer.get("at"),
-                                  "preview": str(steer.get("preview") or "")}
+            turn["last_steer"] = {"at": iso(steer.get("at")), "preview": _text(steer.get("preview"), QUEUED_PREVIEW_CHARS)}
     else:
         executing = newest([item for item in running if item.get("state") in EXECUTING_STATES])
         if executing is not None:
             # A self-woken task with no activity turn still needs the
             # self-woken treatment: its message is boilerplate.
             woken = executing.get("self_woken") or (summaries.get(executing.get("task_id")) or {}).get("self_woken")
-            turn = {"task_id": executing.get("task_id"), "kind": "self_woken" if woken else "task",
+            turn = {"task_id": ident(executing.get("task_id")), "kind": "self_woken" if woken else "task",
                     "started_at": iso(executing.get("started_at"))}
     if turn is not None and turn["kind"] == "self_woken":
         start = parse(turn["started_at"])
@@ -552,25 +606,38 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
                     if isinstance(item, dict)]
         finished = sorted(((at, item) for at, item in finished if at is not None and (
             start is None or (at - start).total_seconds() <= WOKE_SLACK_SECONDS)),
-            key=lambda pair: pair[0], reverse=True)
-        turn["woke_after"] = [{"kind": str(item.get("kind") or "unknown"),
-                               "description": str(item.get("description") or ""),
-                               "status": str(item.get("status") or ""), "ended_at": iso(item.get("ended_at"))}
-                              for _, item in finished[:WOKE_AFTER_LIST]]
-        sends = [task for task in tasks if not task.get("self_woken") and task.get("task_id")
-                 and not (task.get("status") == "running" and task.get("queued"))]
+            key=lambda entry: entry[0], reverse=True)
+        # v0.24: work that outlived a turn is what wakes the pair; a completion
+        # inside a turn is delivered there. Sub-agent-owned work that never
+        # wakes it (v0.23.5 wakes=False) is not marked in the activity file,
+        # so it cannot be told apart here.
+        finished = [entry for entry in finished if entry[1].get("outlived_turn") is True] or finished
+        turn["woke_after"] = [{"kind": _text(item.get("kind"), 80) or "unknown",
+                               "description": _text(item.get("description"), 160),
+                               "status": _text(item.get("status"), 40), "ended_at": at.isoformat()}
+                              for at, item in finished[:WOKE_AFTER_LIST]]
+        # v0.24: only a send that existed when the turn began preceded it; a
+        # later one is queued behind it, not what it continues.
+        sends = [task for task in tasks if not task.get("self_woken") and ident(task.get("task_id"))
+                 and not (task.get("status") == "running" and task.get("queued"))
+                 and (start is None or (parse(task.get("started_at")) or FAR_FUTURE) <= start)]
         last = newest(sends)
-        task_id = last.get("task_id") if last else None
         activity = owners.get(open_turn.get("pid")) if open_turn is not None else None
-        if task_id is None and isinstance(activity, dict):
-            # The send that opened this window, when the 2-hour task scan has
-            # aged it out of a long self-woken chain.
-            task_id = activity.get("window_task_id")
-        if isinstance(task_id, str):
+        opener = ident(activity.get("window_task_id")) if isinstance(activity, dict) else None
+        opened = parse(activity.get("window_started_at")) if isinstance(activity, dict) else None
+        if opener is not None and (last is None or (opener not in summaries and opened is not None
+                                                    and (parse(last.get("started_at")) or EPOCH) < opened)):
+            # The send that opened this window, when its task file could not
+            # be summarized (a finished send holds its reply and can exceed
+            # the task read limit) or the 2-hour scan aged it out of a long
+            # self-woken chain; an older readable send is not the last one.
+            last = {"task_id": opener}
+        task_id = last.get("task_id") if last else None
+        if task_id is not None:
             message = task_message(pairs, task_id, reads)
             turn["last_send"] = {"task_id": task_id,
                                  "message": _cut(message, LAST_SEND_CHARS) if message is not None else None,
-                                 "at": iso(last.get("started_at")) if last else None}
+                                 "at": iso(last.get("started_at"))}
         else:
             turn["last_send"] = None
     elif turn is not None:
@@ -581,7 +648,7 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
     queued = []
     for item in waiting[:QUEUED_LIST]:
         message = task_message(pairs, item.get("task_id"), reads)
-        queued.append({"task_id": item.get("task_id"),
+        queued.append({"task_id": str(item.get("task_id")),
                        "preview": _one_line(message, QUEUED_PREVIEW_CHARS) if message is not None else "",
                        "at": iso(item.get("started_at"))})
     return turn, queued, len(waiting)
@@ -645,7 +712,10 @@ def display_model(spec, view, tasks, parse):
     return max(candidates, key=lambda item: item[0])[1] if candidates else requested
 
 
-def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=None):
+def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=None, only=None):
+    """``only`` (v0.24 ``current``): one pair by the same rules, opening no
+    other pair's activity or task file (task files are told apart by a
+    cached summary or their first bytes), so the interrupt's re-check is short."""
     pairs = Path(home).expanduser().resolve() / "pairs"
     script = pairs / "wait.py"
     if not script.is_file():
@@ -698,6 +768,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         record = reads.json(path, 8192)
         if not isinstance(record, dict) or record.get("version") != 1 or not safe_pair(record.get("pair")):
             continue
+        if only is not None and record["pair"] != only:
+            continue
         if not show_all and record.get("session_id") != session:
             continue
         done = reads.json(path.with_suffix(".done"), 8192)
@@ -717,7 +789,11 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
             "verified": alive is True,
         })
     names = set(specs) | set(watches) if show_all else set(watches)
-    if show_all:
+    if only is not None:
+        # Kept even with no registry entry or activity directory: a forgotten
+        # pair's running task makes it a row in the full snapshot too.
+        names = {only} if safe_pair(only) else set()
+    elif show_all:
         names.update(e.name for e in reads.entries(pairs / "activity") if e.is_dir())
     names = sorted(n for n in names if safe_pair(n))
     # Task summaries and stat hints rank work before we spend the shared file
@@ -743,7 +819,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
                 activity_busy.add(name)
             if isinstance(turn, dict) and isinstance(turn.get("task_id"), str):
                 activity_references.add(turn["task_id"])
-    tasks, saved = task_summaries(pairs, set(names), activity_references, reader, reads, now, cache, show_all) if names else ([], {})
+    tasks, saved = task_summaries(pairs, set(names), activity_references, reader, reads, now, cache,
+                                  show_all and only is None, only) if names else ([], {})
     tasks_by_pair = {}
     for task in tasks:
         if safe_pair(task.get("pair")):
@@ -918,14 +995,18 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
             "budget_limited": reads.budget_limited,
             "notice": "Details skipped (budget); all known registry pairs are still listed." if reads.budget_limited else
                       "Some working/recent pair details are unavailable within the read limits." if any(r["partial"] for r in rows) else None,
-            "io": {"bytes": reads.bytes, "files": reads.files}}
+            "io": {"bytes": reads.bytes, "files": reads.files, "heads": reads.heads}}
 
 
-def current_turn(home, name):
+def current_turn(home, name, cache=None):
     """v0.24: one pair's status and turn, by the snapshot's own code, so the
-    pane's interrupt can refuse when the running task changed since a click."""
-    data = snapshot(home, show_all=True)
-    row = next((row for row in data.get("rows", []) if row.get("name") == name), None) if safe_pair(name) else None
+    pane's interrupt can refuse when the running task changed since a click.
+    Scoped to that pair (``only``); ``cache`` (the last snapshot's) lets it
+    skip other pairs' task files without opening them."""
+    if not safe_pair(name):
+        return {"status": None, "turn": None}
+    data = snapshot(home, show_all=True, cache=cache, only=name)
+    row = next((row for row in data.get("rows", []) if row.get("name") == name), None)
     return {"status": row.get("status") if row else None, "turn": row.get("turn") if row else None}
 
 
@@ -1100,7 +1181,8 @@ def _transcript_page(read, size, end):
         try:
             line = (_transcript_preview(raw[:TRANSCRIPT_CHUNK], raw[-4096:] if tail is None else tail, length)
                     if length > TRANSCRIPT_CHUNK else _transcript_record(raw))
-        except (ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            # RecursionError: a deeply nested record must cost its line, not the page.
             malformed = True
             return False
         if line is None:
@@ -1286,7 +1368,7 @@ def main():
             target = request["transcript"]
             result = {"transcript": transcript_page(args.home, target.get("pair"), target.get("end"))}
         elif isinstance(request.get("current"), dict):
-            result = {"current": current_turn(args.home, request["current"].get("pair"))}
+            result = {"current": current_turn(args.home, request["current"].get("pair"), request.get("cache"))}
         elif isinstance(request.get("tool"), dict):
             target = request["tool"]
             result = {"tool": tool_detail(args.home, target.get("pair"), target.get("tag"), target.get("sub"))}

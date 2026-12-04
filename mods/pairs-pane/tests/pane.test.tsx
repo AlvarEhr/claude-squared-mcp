@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { PANE_PREFIX, TASK_RE, parseLog, sendNote } from '../hooks/register'
+import { PANE_PREFIX, TASK_RE, parseLog, sendLine, sendNote } from '../hooks/register'
 import { localTime } from '../hooks/time'
 
 const PANE = {
@@ -669,6 +669,18 @@ function text(content: string) {
   return { content: [{ type: 'text', text: content }], isError: false }
 }
 
+// pair_send_async's replies, built as server.py builds them (_format_async_handle, model_hint layout).
+const STEER_REASON = 'Follow-up written to the running Claude turn'
+function steeredReply(task: string, armed = 'No new completion notification was armed for this steer; '
+  + 'follow the original task with pair_poll.') {
+  return `Async task: ${task}\nscout: claude-opus-5-5; ${armed}; ${STEER_REASON}; continuing the existing task; pair_poll('${task}')`
+}
+function queuedReply(task: string, reason: string, armed = 'auto-watch hook armed') {
+  return `Async task: ${task}\nscout: claude-opus-5-5; ${armed}; Not steered: ${reason}. Instead it was queued as a normal send `
+    + 'with a new task ID: it runs as its own turn, right away if the pair is idle, otherwise after the current turn ends.'
+}
+const COLD = "this MCP server has no warm runtime for the pair (it is cold here, or another session's MCP server is running it)"
+
 test('server log lines: steer and send drop their ids, a self-woken turn reads as one, old kinds still parse', async () => {
   expect(parseLog('[10:15:02] [steer 3f2a9c1e-8b7d-4e6f-9a0b-1c2d3e4f5a6b] Also cover the edge case / and the docs'))
     .toEqual({ at: '10:15', kind: 'steer', text: 'Also cover the edge case / and the docs', color: 'permission' })
@@ -683,12 +695,31 @@ test('server log lines: steer and send drop their ids, a self-woken turn reads a
 })
 
 test('the async-task handle is read from either reply layout, and the note quotes at most 500 characters', async () => {
-  expect(TASK_RE.exec('Async task: 6f1e2d3c\nscout: Luna; auto-watch hook armed; steered')?.[1]).toBe('6f1e2d3c')
+  expect(TASK_RE.exec(steeredReply('6f1e2d3c'))?.[1]).toBe('6f1e2d3c')
   expect(TASK_RE.exec('Not steered: busy.\nAsync task: 77aa-01\n  pair_poll(\'scout\')')?.[1]).toBe('77aa-01')
   expect(TASK_RE.exec('No handle here')).toBeNull()
-  const note = sendNote('scout', 'x'.repeat(600), 'Async task: 77aa\nscout: Luna; queued.')
-  expect(note).toBe(`The user messaged pair scout from the Pairs pane: «${'x'.repeat(499)}…». Server reply: Async task: 77aa · scout: Luna; queued. `
-    + `No watch armed; pair_poll('77aa') for its reply.`)
+  const note = sendNote('scout', 'x'.repeat(600), 'Async task: 77aa\nscout: Luna; something new')
+  expect(note).toBe(`The user messaged pair scout from the Pairs pane: «${'x'.repeat(499)}…». Queued as task 77aa. `
+    + `No watch armed for it; pair_poll('77aa') for its reply.`)
+})
+
+test('notes and the pane line say steered or queued (and why), never the hook config the reply reports', async () => {
+  const steered = steeredReply('6f1e2d3c', 'auto-watch hook armed')
+  expect(sendNote('scout', 'Also the docs', steered)).toBe('The user messaged pair scout from the Pairs pane: «Also the docs». '
+    + "It joined task 6f1e2d3c (the manager's send) as a follow-up; any watch on that task still applies.")
+  expect(sendLine(steered)).toBe('Steered into the running turn · task 6f1e2d3c')
+  const queued = queuedReply('77aa-01', COLD)
+  expect(sendNote('scout', 'Also the docs', queued)).toBe('The user messaged pair scout from the Pairs pane: «Also the docs». '
+    + `Not steered (${COLD}); queued as task 77aa-01. No watch armed for it; pair_poll('77aa-01') for its reply.`)
+  expect(sendLine(queued)).toBe(`Queued as task 77aa-01 · not steered: ${COLD}`)
+  const codex = queuedReply('88cc', 'Codex pairs cannot be steered yet', 'Codex completion notification armed')
+  expect(sendLine(codex)).toBe('Queued as task 88cc · not steered: Codex pairs cannot be steered yet')
+  expect(sendLine('Async task: 99dd\nscout: Luna; auto-watch hook armed')).toBe('Queued as task 99dd')
+  expect(sendNote('scout', 'hi', 'Done.')).toBe('The user messaged pair scout from the Pairs pane: «hi». The reply named no task.')
+  for (const reply of [steered, queued, codex]) {
+    expect(sendNote('scout', 'hi', reply)).not.toMatch(/auto-watch|completion notification|claude-opus/)
+    expect(sendLine(reply)).not.toMatch(/auto-watch|completion notification|claude-opus/)
+  }
 })
 
 test('busy cards say what the turn is on, collapsed too; queued-only pairs are not working', async ($, on) => {
@@ -829,9 +860,10 @@ test('the transcript opens at the newest messages, follows them, and pages Older
 test('the send box prefixes, refuses empty, ignores a second Enter in flight, shows the reply and tells the manager', async ($, on) => {
   const clock = base(on)
   const session = mock.session(on)
-  reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
+  const requests = reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
   const calls: any[] = []
-  let answer: any = text('Async task: 6f1e2d3c\nscout: Luna; no watch; steered into the running turn.')
+  let answer: any = text(steeredReply('6f1e2d3c', 'auto-watch hook armed'))
+  const snapshots = () => requests.filter(request => !request.current && !request.transcript).length
   on('mcp.call', async (_, e) => {
     calls.push(e)
     await clock.sleep(1000)
@@ -846,19 +878,22 @@ test('the send box prefixes, refuses empty, ignores a second Enter in flight, sh
   await ui.input({ key: 'send-scout', text: '  \n ' })
   expect((await ui.find({ type: 'Text', text: /nothing was sent/ }))?.text).toBe('Type a message first; nothing was sent.')
   expect(calls).toHaveLength(0)
+  const before = snapshots()
   await ui.input({ key: 'send-scout', text: 'Please also check the docs' })
   expect((await ui.find({ type: 'Text', text: /^Sending/ }))?.text).toBe('Sending…')
   await ui.input({ key: 'send-scout', text: 'Please also check the docs' })
   expect(calls).toEqual([{ server: 'pair', tool: 'pair_send_async',
     args: { name: 'scout', message: `${PANE_PREFIX}Please also check the docs`, steer: true } }])
   await clock.advance(1000)
+  await clock.advance(1)
   expect(calls).toHaveLength(1)
-  expect((await ui.find({ type: 'Text', text: /^Async task:/ }))?.text)
-    .toBe('Async task: 6f1e2d3c\nscout: Luna; no watch; steered into the running turn.')
+  expect((await ui.find({ type: 'Text', text: /^Steered/ }))?.text).toBe('Steered into the running turn · task 6f1e2d3c')
+  expect(await ui.find({ type: 'Text', text: /auto-watch/ })).toBeUndefined()
   expect(await ui.find({ key: 'send-scout' })).toBeUndefined() // sent: the box closes and its text goes
   expect(session.appended().map(item => (item.message.content[0] as any).text)).toEqual([
-    'The user messaged pair scout from the Pairs pane: «Please also check the docs». Server reply: Async task: 6f1e2d3c · '
-    + `scout: Luna; no watch; steered into the running turn. No watch armed; pair_poll('6f1e2d3c') for its reply.`])
+    'The user messaged pair scout from the Pairs pane: «Please also check the docs». '
+    + "It joined task 6f1e2d3c (the manager's send) as a follow-up; any watch on that task still applies."])
+  expect(snapshots()).toBeGreaterThan(before) // a send re-reads the card at once
   // A refused send shows the error, keeps the text and tells no one.
   answer = { content: [{ type: 'text', text: 'Unknown pair: scout' }], isError: true }
   await ui.press({ key: 'message-scout' })
@@ -880,7 +915,7 @@ test('a send finishing after the pane closed still tells the manager', async ($,
   reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
   on('mcp.call', async () => {
     await clock.sleep(1000)
-    return { value: text('Async task: 99bb\nscout: Luna; queued.') }
+    return { value: text(queuedReply('99bb', 'Codex pairs cannot be steered yet')) }
   })
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
@@ -890,7 +925,8 @@ test('a send finishing after the pane closed still tells the manager', async ($,
   await ui.press({ key: 'close' })
   await clock.advance(1000)
   expect(session.appended().map(item => (item.message.content[0] as any).text)).toEqual([
-    `The user messaged pair scout from the Pairs pane: «Wrap up». Server reply: Async task: 99bb · scout: Luna; queued. No watch armed; pair_poll('99bb') for its reply.`])
+    'The user messaged pair scout from the Pairs pane: «Wrap up». Not steered (Codex pairs cannot be steered yet); '
+    + `queued as task 99bb. No watch armed for it; pair_poll('99bb') for its reply.`])
   await ui.unmount()
 })
 
@@ -905,7 +941,12 @@ test('a pair only another session watches warns by the send box in All', async (
   await ui.press({ key: 'message-scout' })
   expect(await ui.find({ type: 'Text', text: /Another session manages/ })).toBeUndefined()
   await ui.press({ key: 'message-reviewer' })
-  expect((await ui.find({ type: 'Text', text: /Another session manages/ }))?.text).toContain('gets no note')
+  expect((await ui.find({ type: 'Text', text: /Another session manages/ }))?.text)
+    .toBe("Another session manages this pair: a message from here queues behind that session's turn, and its manager gets no note.")
+  await ui.press({ key: 'message-reviewer' })
+  await ui.press({ key: 'interrupt-reviewer' })
+  expect((await ui.find({ type: 'Text', text: /Another session manages/ }))?.text)
+    .toBe("Another session manages this pair: interrupting stops that session's work, and its manager gets no note.")
   await ui.unmount()
 })
 
@@ -932,7 +973,8 @@ test('interrupt arms a confirm, re-checks the turn, then soft-stops with the nam
   await ui.press({ key: 'interrupt-scout' })
   now = { status: 'busy', turn: { ...turn, task_id: 'task-8' } }
   await ui.press({ key: 'interrupt-scout' })
-  expect(requests.at(-1)).toEqual({ current: { pair: 'scout' } })
+  // The re-check carries the snapshot's task cache so other pairs' task files stay unread.
+  expect(requests.at(-1)).toEqual({ current: { pair: 'scout' }, cache: expect.anything() })
   expect((await ui.find({ type: 'Text', text: /^Not interrupted/ }))?.text).toContain('another turn')
   now = { status: 'idle', turn: null }
   await ui.press({ key: 'interrupt-scout' })
@@ -947,5 +989,120 @@ test('interrupt arms a confirm, re-checks the turn, then soft-stops with the nam
   expect((await ui.find({ type: 'Text', text: /^Stopped scout/ }))?.text).toBe('Stopped scout (task task-7).')
   expect(session.appended().map(item => (item.message.content[0] as any).text))
     .toEqual(['The user interrupted scout from the Pairs pane: Stopped scout (task task-7).'])
+  await ui.unmount()
+})
+
+test('nulls and empties the reader may send render as placeholders, never a failed pane', async ($, on) => {
+  const clock = base(on)
+  const start = '2026-10-26T12:00:00Z'
+  const rows = [
+    { ...row('woken', 'manager-session'), turn: { task_id: null, kind: 'self_woken', started_at: null,
+      woke_after: [{ kind: '', description: '', status: '', ended_at: null }],
+      last_send: { task_id: 'a0', message: null, at: null } } },
+    { ...row('sender', 'manager-session'), turn: { task_id: null, kind: 'send', started_at: null, message: null,
+      steer_count: 1, last_steer: { at: null, preview: '' } },
+      queued: [{ task_id: null, preview: '', at: null }], queued_count: 1 },
+    { ...row('blank', 'manager-session'), turn: { task_id: 'b1', kind: 'task', started_at: start, message: '' },
+      detail: { reply: '', reply_at: null, logs: [], note: null } },
+    { ...row('turnless', 'manager-session'), turn: null, queued: null, queued_count: 0 },
+    { ...row('woken-empty', 'manager-session'), turn: { task_id: 'c1', kind: 'self_woken', started_at: start,
+      woke_after: null, last_send: null } },
+  ]
+  reader(on, request => request.transcript ? { transcript: { lines: [
+    { role: 'user', at: null, text: null }, { role: 'assistant', at: null, text: 'ok', note: null },
+  ], note: null, start: 0, end: 10, size: 10, older: null, newer: false } } : { rows })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(texts).toContain('WORKING · 5')
+    expect(texts).toContain('last send: (message not readable)')
+    expect(texts.filter(item => item === '↳ self-woken after background work')).toHaveLength(2)
+    expect(texts).toContain('↳ send · message not readable')
+    expect(texts).toContain('↳ task b1 · message not readable')
+    expect(texts).toContain('steered ×1 · (message not readable)')
+    expect(texts).toContain('queued: (message not readable)')
+    expect(await ui.find({ key: 'interrupt-turnless' })).toBeUndefined()
+    await ui.press({ key: 'detail-blank' })
+    await clock.advance(1)
+    expect((await ui.find({ type: 'Text', text: /^Latest reply/ }))?.text).toBe('Latest reply · a newer turn is running')
+    await ui.press({ key: 'detail-blank' })
+    await ui.press({ key: 'transcript-woken' })
+    await clock.advance(1)
+    const lines = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(lines).toContain('manager')
+    expect(lines).toContain('pair')
+    expect(lines).toContain('ok')
+    await ui.press({ key: 'back' })
+    await clock.advance(1)
+    await ui.unmount()
+  }
+})
+
+test('a steer after the first click re-arms the confirm with its warning; Codex and Claude say what the stop does', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  const turn = { task_id: 'task-7', kind: 'send', started_at: '2026-10-26T12:00:00Z', message: 'Long job', steer_count: 0 }
+  let shown: any = turn
+  let now: any = { status: 'busy', turn }
+  const requests = reader(on, request => request.current ? { current: now }
+    : { rows: [{ ...row('scout', 'manager-session'), turn: shown }, { ...row('claudia', 'manager-session'), backend: 'claude' }] })
+  const snapshots = () => requests.filter(request => !request.current).length
+  const calls: any[] = []
+  on('mcp.call', (_, e) => { calls.push(e); return { value: text('Interrupted scout.') } })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'interrupt-claudia' })
+  expect((await ui.find({ type: 'Text', text: /^Soft interrupt/ }))?.text)
+    .toBe('Soft interrupt; it becomes a hard stop if not acknowledged in 3 s.')
+  await ui.press({ key: 'interrupt-scout' })
+  expect((await ui.find({ type: 'Text', text: /running exec/ }))?.text).toBe('Interrupt stops the running exec; the thread stays.')
+  expect(await ui.find({ type: 'Text', text: /follow-up message/ })).toBeUndefined()
+  // A pane or manager steer lands between the clicks.
+  const steered = { ...turn, steer_count: 1, last_steer: { at: '2026-10-26T12:01:00Z', preview: 'and the docs' } }
+  now = { status: 'busy', turn: steered }
+  shown = steered
+  await ui.press({ key: 'interrupt-scout' })
+  expect(calls).toHaveLength(0)
+  expect((await ui.find({ key: 'interrupt-scout' }))?.props.label).toBe('Confirm interrupt')
+  expect((await ui.find({ type: 'Text', text: /follow-up message may not have been taken in/ }))?.text).toContain('hard-stops')
+  expect((await ui.find({ type: 'Text', text: /^Not interrupted yet/ }))?.text)
+    .toBe('Not interrupted yet: scout was steered since the click. Confirm again to stop it anyway.')
+  // Left alone, the re-armed confirm lapses and says why nothing stopped.
+  await clock.advance(3000)
+  expect((await ui.find({ key: 'interrupt-scout' }))?.props.label).toBe('Interrupt')
+  expect((await ui.find({ type: 'Text', text: /^Not interrupted/ }))?.text).toBe('Not interrupted: scout was steered since the click.')
+  // The refreshed card now holds the steer: arming warns at once, and the stop goes through.
+  await ui.press({ key: 'interrupt-scout' })
+  expect((await ui.find({ type: 'Text', text: /follow-up message may not have been taken in/ }))?.text).toBeDefined()
+  const before = snapshots()
+  await ui.press({ key: 'interrupt-scout' })
+  expect(calls.filter(call => call.tool === 'pair_stop')).toEqual([{ server: 'pair', tool: 'pair_stop', args: { name: 'scout' } }])
+  await clock.advance(1)
+  expect(snapshots()).toBeGreaterThan(before) // an interrupt re-reads the card at once
+  expect(session.appended()).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a session that ends while a send is in flight gets no note; its successor neither', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
+  on('mcp.call', async () => {
+    await clock.sleep(1000)
+    return { value: text(queuedReply('99bb', COLD)) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'Wrap up' })
+  await $.session.end({ reason: 'clear', sessionId: 'manager-session' } as any)
+  await clock.advance(1000)
+  expect(session.appended()).toHaveLength(0)
+  expect(await ui.find({ type: 'Text', text: /Queued as task/ })).toBeUndefined()
   await ui.unmount()
 })

@@ -3092,6 +3092,8 @@ def pair_send_async(
                         notification=notification_context.get("hint") if "hint" in notification_context else (
                             "No new completion notification was armed for this steer; "
                             "follow the original task with pair_poll."))
+        # The Pairs pane (v0.24) parses "Not steered: <reason>. Instead it was
+        # queued as a normal send"; tests/test_steer.py pins it.
         steer_note = (f"Not steered: {reason}. Instead it was queued as a normal send with a new "
                       "task ID: it runs as its own turn, right away if the pair is idle, "
                       "otherwise after the current turn ends.\n")

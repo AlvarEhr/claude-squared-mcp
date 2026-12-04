@@ -532,6 +532,78 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(row["detail"]["reply_interim"])
         self.assertEqual([item["task_id"] for item in row["queued"]], ["later"])
 
+    def self_woken(self, **changes):
+        return self.activity(turn={"task_id": "woke", "kind": "self_woken", "started_at": self.ago(30)}, **changes)
+
+    def test_last_send_message_is_none_when_its_task_file_cannot_be_read(self):
+        # v0.24: a finished send's file holds its reply and can pass the task
+        # read limit. The send that opened the window still names last_send,
+        # over an older readable send, with message None and no budget notice.
+        self.self_woken(window_task_id="opener", window_started_at=self.ago(100))
+        self.task("earlier", "An older send", status="done", started_at=self.ago(200, naive=True),
+                  finished_at=self.ago(150, naive=True))
+        opener = self.task("opener", "Run the suites", status="done", started_at=self.ago(100, naive=True),
+                           result={"response": "x" * P.TASK_LIMIT})
+        os.utime(opener, (self.now.timestamp() - P.RECENT_SECONDS - 60,) * 2)  # a long self-woken chain
+        data = P.snapshot(self.home)
+        row = data["rows"][0]
+        self.assertEqual(row["status"], "busy")
+        self.assertEqual(row["turn"]["last_send"], {"task_id": "opener", "message": None, "at": None})
+        self.assertIsNone(data["notice"])
+        self.assertFalse(data["budget_limited"])
+        # Recently written, the discovery scan meets it first: its notice is
+        # the scan's, and the row and last_send still render.
+        os.utime(opener, None)
+        row = P.snapshot(self.home)["rows"][0]
+        self.assertEqual(row["turn"]["last_send"], {"task_id": "opener", "message": None, "at": None})
+        # The window's opener is gone and no send is readable.
+        opener.unlink()
+        (self.pairs / "async/earlier.json").unlink()
+        self.self_woken(window_task_id="gone")
+        data = P.snapshot(self.home)
+        self.assertEqual(data["rows"][0]["turn"]["last_send"], {"task_id": "gone", "message": None, "at": None})
+        self.assertIsNone(data["notice"])
+
+    def test_malformed_activity_and_task_fields_keep_their_types(self):
+        junk = {"kind": 5, "description": ["d"], "status": None, "ended_at": self.ago(40), "outlived_turn": "yes"}
+        self.activity(turn={"task_id": 7, "kind": "send", "started_at": "not a time", "steer_count": "3",
+                            "last_steer": {"at": 12, "preview": {"text": "x"}}})
+        self.task("queued", {"not": "a string"}, queued=True, started_at="garbage")
+        data = P.snapshot(self.home)
+        row = data["rows"][0]
+        self.assertEqual(row["turn"], {"task_id": None, "kind": "send", "started_at": None, "steer_count": 0,
+                                       "last_steer": {"at": None, "preview": ""}, "message": None})
+        self.assertEqual(row["queued"], [{"task_id": "queued", "preview": "", "at": None}])
+        self.self_woken(background_finished=[junk], window_task_id=["x"])
+        turn = P.snapshot(self.home)["rows"][0]["turn"]
+        self.assertEqual(turn["woke_after"], [{"kind": "unknown", "description": "", "status": "",
+                                               "ended_at": junk["ended_at"]}])
+        self.assertIsNone(turn["last_send"])
+        json.dumps(data, allow_nan=False)
+
+    def test_woke_after_prefers_work_that_outlived_a_turn(self):
+        def finished(name, ago, outlived):
+            return {"task_id": name, "kind": "Bash", "description": name, "status": "completed",
+                    "ended_at": self.ago(ago), "outlived_turn": outlived}
+        self.self_woken(background_finished=[finished("a", 60, True), finished("b", 40, False),
+                                             finished("c", 50, True)])
+        self.assertEqual([item["description"] for item in P.snapshot(self.home)["rows"][0]["turn"]["woke_after"]],
+                         ["c", "a"])
+        # None outlived a turn (an older writer, or the flag lost): all qualify.
+        self.self_woken(background_finished=[finished("a", 60, False), finished("b", 40, False)])
+        self.assertEqual([item["description"] for item in P.snapshot(self.home)["rows"][0]["turn"]["woke_after"]],
+                         ["b", "a"])
+
+    def test_last_send_started_before_the_self_woken_turn(self):
+        self.self_woken()
+        self.task("before", "Run the suites", status="done", started_at=self.ago(110, naive=True),
+                  finished_at=self.ago(90, naive=True))
+        # Sent after the turn began, then stopped before delivery: not what it continues.
+        self.task("after", "A later send", status="stopped", started_at=self.ago(10, naive=True),
+                  finished_at=self.ago(5, naive=True))
+        last = P.snapshot(self.home)["rows"][0]["turn"]["last_send"]
+        self.assertEqual((last["task_id"], last["message"]), ("before", "Run the suites"))
+
     def test_queued_only_pair_is_queued_not_busy(self):
         for i in range(4):
             self.task(f"q{i}", f"Queued send {i}\nsecond   line", queued=True, started_at=self.ago(-i, naive=True))
@@ -567,6 +639,57 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         current = json.loads(result.stdout)["current"]
         self.assertEqual((current["status"], current["turn"]["task_id"]), ("busy", "task"))
+
+    def test_current_matches_the_snapshot_and_reads_only_that_pair(self):
+        pid = os.getpid()
+        names = ["builder", "waiter", "resting"] + [f"other-{i}" for i in range(6)]
+        self.write("registry.json", {"pairs": {name: {"backend": "claude", "model": "opus"} for name in names}})
+
+        def task(task_id, pair, **extra):
+            data = {"task_id": task_id, "pair_name": pair, "status": "running", "owner_pid": pid,
+                    "started_at": self.ago(0, naive=True), "message": f"Work for {pair}"}
+            self.write(f"async/{task_id}.json", dict(data, **extra))
+
+        for name in ["builder"] + names[3:]:
+            self.write(f"activity/{name}/{pid}.json", {"version": 1, "pair": name, "owner_pid": pid, "state": "live",
+                "window_started_at": self.started, "updated_at": self.now.isoformat(),
+                "turn": {"task_id": f"{name}-task", "kind": "send", "started_at": self.started}})
+            task(f"{name}-task", name)
+        task("waiter-q1", "waiter", queued=True)
+        task("waiter-q2", "waiter", queued=True, started_at=self.ago(-1, naive=True))
+        full = P.snapshot(self.home)
+        rows = {row["name"]: row for row in full["rows"]}
+        self.assertEqual([rows[name]["status"] for name in names[:3]], ["busy", "queued", "idle"])
+        for name in names[:3]:
+            with self.subTest(pair=name):
+                self.assertEqual(P.current_turn(self.home, name),
+                                 {"status": rows[name]["status"], "turn": rows[name].get("turn")})
+        others = set(names) - {"builder"}
+        original_open, original_json = Path.open, P.Reads.json
+        for cache in (None, full["cache"]):
+            opened, parsed = [], []
+
+            def track_open(path, *args, **kwargs):
+                opened.append(Path(path))
+                return original_open(path, *args, **kwargs)
+
+            def track_json(reader, path, *args, **kwargs):
+                parsed.append(Path(path))
+                return original_json(reader, path, *args, **kwargs)
+
+            with self.subTest(cache=cache is not None), patch.object(Path, "open", track_open), \
+                    patch.object(P.Reads, "json", track_json):
+                self.assertEqual(P.current_turn(self.home, "builder", cache)["turn"]["task_id"], "builder-task")
+                foreign = [path for path in opened if others & set(path.parts) or any(
+                    path.name.startswith(other + "-") for other in others)]
+                activity = [path for path in foreign if "activity" in path.parts]
+                self.assertEqual(activity, [])
+                self.assertFalse([path for path in parsed if path in foreign])  # task files: a name check only
+                if cache is not None:
+                    self.assertEqual(foreign, [])  # the snapshot's cache names their pairs
+        scoped = P.snapshot(self.home, only="builder")
+        self.assertLess(scoped["io"]["files"], full["io"]["files"])
+        self.assertLessEqual(scoped["io"]["heads"], len(names) + 1)
 
     def test_codex_transcript_lookup_is_read_only_and_does_not_restore_compressed_files(self):
         codex = self.home / "codex"

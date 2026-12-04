@@ -9,8 +9,9 @@ import re
 import shutil
 import subprocess
 import uuid
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from claude_squared.adapters.base import PairAdapter
 from claude_squared import connectors
@@ -980,13 +981,15 @@ class ClaudeAdapter(PairAdapter):
         from claude_squared.runtime import append_send_log_line, refuse_if_shutting_down
         refuse_if_shutting_down()
         mark_task_executing(task_id)
-        # v0.24: the send's main.log line, like the warm runtime's. A one-shot
-        # turn has no log range of its own (its process writes no main.log),
-        # so the line only feeds the Pairs pane's activity list.
-        append_send_log_line(spec.name, task_id, message)
         baseline = session_cost_baseline(self.transcript_path(spec))  # what --resume restores
+        # v0.24: the send's main.log line, like the warm runtime's, written
+        # only once the --print process ran (a refused or failed spawn
+        # delivered nothing), stamped with its spawn time. A one-shot turn has
+        # no log range of its own (its process writes no main.log), so the
+        # line only feeds the Pairs pane's activity list.
         result_json = self._run_print(args, timeout_seconds=timeout_seconds,
                                       pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,
+                                      on_started=lambda at: append_send_log_line(spec.name, task_id, message, at),
                                       **({"connector_spec": spec} if connectors.effective(spec.mcp_whitelist) else {}))
         if isinstance(result_json, dict) and result_json.get("total_cost_usd") is not None:
             # v0.23.3: a resumed one-shot process reports the session's running total.
@@ -1239,7 +1242,12 @@ class ClaudeAdapter(PairAdapter):
 
     def _run_print(self, args: list[str], *, timeout_seconds: int, pair_name: str,
                    cwd: str | None = None, connector_spec: PairSpec | None = None,
-                   env_spec: PairSpec | None = None, env: dict[str, str] | None = None) -> dict:
+                   env_spec: PairSpec | None = None, env: dict[str, str] | None = None,
+                   on_started: Callable[[datetime], None] | None = None) -> dict:
+        """``on_started(spawned_at)`` (v0.24) runs once the child has run —
+        subprocess.run returned or timed out — and never when the spawn
+        failed. subprocess.run has no post-spawn hook, so it runs after the
+        child; ``spawned_at`` keeps the moment it started. Must not raise."""
         from claude_squared.claude_handoff import guard
         guard(pair_name)
         cli = _claude_executable()
@@ -1251,6 +1259,7 @@ class ClaudeAdapter(PairAdapter):
             args[i + 1] = "stream-json"
             args.insert(i + 2, "--verbose")  # not appended: raw args stay last
         full = [cli] + args
+        spawned_at = datetime.now()
         try:
             proc = subprocess.run(
                 full,
@@ -1264,7 +1273,11 @@ class ClaudeAdapter(PairAdapter):
                 **hidden_process_kwargs(),
             )
         except subprocess.TimeoutExpired as e:
+            if on_started is not None:
+                on_started(spawned_at)  # it ran (and was killed): the prompt was delivered
             raise CommandTimeout(pair_name, timeout_seconds) from e
+        if on_started is not None:
+            on_started(spawned_at)
 
         stdout_txt = proc.stdout.decode("utf-8", errors="replace")
         stderr_txt = proc.stderr.decode("utf-8", errors="replace")

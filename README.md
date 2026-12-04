@@ -770,14 +770,18 @@ send work. It does not replace the completion hook.
 Two controls act on a pair, through this session's own `pair` server.
 **Message** sends your text with `pair_send_async(steer=True)`, prefixed
 `[From the user via the Pairs pane, not your manager]`. It joins a running
-send from this session or queues as a normal send, and the server's reply is
-shown. **Interrupt** is a soft `pair_stop` and needs a confirming second
-click within 3 s. It warns when the turn has received a follow-up (if that
-follow-up was not taken in yet, the stop becomes a hard stop of the runtime).
-It refuses if the pair has moved on to another turn since the first click.
+send from this session or queues as a normal send, and the pane shows which
+(with the task id and, when queued, why it wasn't steered). **Interrupt** is a soft `pair_stop` and needs a confirming second
+click within 3 s. It can still end in a hard stop. On a Claude pair, an
+interrupt the runtime doesn't acknowledge within 3 s becomes a tree-kill, and
+so does one while a follow-up has not been taken in yet (the confirm warns
+then). On a Codex pair any stop kills the running exec; the thread is kept.
+It refuses if the pair has moved on to another turn, or taken a new
+follow-up, since the first click.
 After either action the pane adds a note to this session's next model request
-(it never starts a turn), so the manager knows. A pair driven by another
-session gets no such note. The pane never clears, forgets, rewinds,
+(it never starts a turn), so the manager knows. For a pair another session
+drives, that session's manager gets no note, and a message sent here queues
+behind its turn. The pane never clears, forgets, rewinds,
 force-stops or drains a pair.
 
 Context is the last activity-file report, including for idle pairs. Idle
