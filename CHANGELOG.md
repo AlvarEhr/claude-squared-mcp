@@ -53,9 +53,11 @@ All notable changes to this project are documented here. Format follows
 - A pair whose only work is queued sends shows as **queued**, not busy.
 - Steers show in the activity list, as do sends and self-woken turn starts.
   They were unparsed or dropped.
-- A steer's main.log line is one physical line now. Multi-line steers spread
-  over several lines, and a steer ending in `=== TURN … ===` could be read as
-  the end of the turn when `pair_poll` sliced turn logs.
+- A steer's main.log line is one physical line now, capped at 2,000
+  characters. Multi-line steers spread over several lines, and a steer
+  ending in `=== TURN … ===` could be read as the end of the turn when
+  `pair_poll` sliced turn logs. The pane also keeps the end of a log line
+  longer than its 8 KiB tail, which used to leave the activity list blank.
 - A busy pair's last reply is labelled as an interim reply or as the latest
   reply while a newer turn runs, not as the "previous task".
 - The pane plugin's version is now 0.3.0. 0.2.0 had been reused for two

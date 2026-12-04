@@ -564,6 +564,37 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(data["rows"][0]["turn"]["last_send"], {"task_id": "gone", "message": None, "at": None})
         self.assertIsNone(data["notice"])
 
+    def test_queued_task_without_an_id_reports_null_not_a_string(self):
+        # v0.24 review: str(None) reached the pane as the task id "None".
+        self.activity()
+        self.write("async/noid.json", {"pair_name": "scout", "status": "running", "queued": True,
+                                       "owner_pid": os.getpid(), "started_at": self.ago(0, naive=True),
+                                       "message": "Waiting its turn"})
+        row = P.snapshot(self.home)["rows"][0]
+        self.assertEqual([(item["task_id"], item["preview"]) for item in row["queued"]], [(None, "")])
+
+    def test_one_line_longer_than_the_log_tail_keeps_its_head_and_end(self):
+        # v0.24 review: a line longer than the 8 KiB window was the cut first
+        # line, so it was dropped and the activity list went blank.
+        log = self.pairs / "logs/scout/main.log"
+        log.parent.mkdir(parents=True)
+        head = "[19:44:21] [steer 0f0e0d0c-0b0a-0908-0706-050403020100] "
+        body = "".join(f"word{i} " for i in range(4000)).strip()
+        log.write_text("[19:44:20] [T-1] earlier\n" + head + body + "\n", encoding="utf-8")
+        entries = P.tail(log)
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].startswith(head.rstrip()), entries[0][:120])
+        self.assertTrue(entries[0].endswith(body[-2000:]))
+        self.assertIn(" … ", entries[0])
+        # Its start beyond the 64 KiB search: only the end, marked as cut.
+        log.write_text("[19:44:20] [T-1] earlier\n" + head + "x" * (80 * 1024) + " tail-end\n", encoding="utf-8")
+        entries = P.tail(log)
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].startswith("… ") and entries[0].endswith("tail-end"), entries[0][:40])
+        # Normal case unchanged: a complete line after the cut one wins.
+        log.write_text(head + body + "\n[19:45:00] [T-2] next\n", encoding="utf-8")
+        self.assertEqual(P.tail(log), ["[19:45:00] [T-2] next"])
+
     def test_malformed_activity_and_task_fields_keep_their_types(self):
         junk = {"kind": 5, "description": ["d"], "status": None, "ended_at": self.ago(40), "outlived_turn": "yes"}
         self.activity(turn={"task_id": 7, "kind": "send", "started_at": "not a time", "steer_count": "3",

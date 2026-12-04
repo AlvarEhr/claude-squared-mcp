@@ -232,9 +232,13 @@ The server logs `[send <task id>] <preview>` once a send is delivered:
   time, so it shows only when that turn ends.
 
 A failed delivery writes no line. `[steer <uuid>]` lines are flattened to one
-line and never capped. Both pass through `runtime._log_preview`, which
-rewrites a trailing `===` so it can't end a turn slice. The pane parses both
-lines and the `=== SELF-WOKEN TURN (` marker, which `tail()` now keeps.
+line and capped at 2,000 chars (a send at 300), well inside the pane's
+8 KiB log tail. Both pass through `runtime._log_preview`, which rewrites a
+trailing `===` so it can't end a turn slice. The pane parses both lines and
+the `=== SELF-WOKEN TURN (` marker, which `tail()` now keeps. A line longer
+than the tail window would be the cut first line and leave the list blank,
+so `tail()` keeps its end (2,000 chars) behind the line's head when the
+head starts within 64 KiB.
 
 `{current: {pair}}` (plus the snapshot's `cache`) runs the snapshot with
 `only=<pair>`. It applies the same busy/queued rules but reads only that pair's

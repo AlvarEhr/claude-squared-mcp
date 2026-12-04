@@ -799,6 +799,17 @@ class SteerTests(unittest.TestCase):
         sliced, why = S._read_current_or_last_turn_log(self.spec.name)
         self.assertEqual((sliced, why), ([lines[-1]], "current in-flight turn"))
 
+    def test_long_steer_line_is_capped_inside_the_panes_log_tail(self):
+        # v0.24 review: an uncapped steer line could exceed the Pairs pane's
+        # 8 KiB tail and blank its activity list; the CLI still gets it whole.
+        message = "y" * 20000
+        task, _ = self.rt.steer(message)
+        self.assertEqual(task, "existing-task")
+        self.assertEqual(self.frame()["message"]["content"], message)
+        line = self.rt.main_log_path.read_text(encoding="utf-8").splitlines()[-1]
+        self.assertRegex(line, r"^\[\d\d:\d\d:\d\d\] \[steer [0-9a-f-]{36}\] y{%d}…$" % RT.STEER_LOG_CHARS)
+        self.assertLess(len(line.encode("utf-8")), 8192)
+
     def test_send_loop_discards_pending_input_on_interrupt_or_error(self):
         for interrupted in (True, False):
             with self.subTest(interrupted=interrupted), patch.object(self.rt, "stop") as stop:

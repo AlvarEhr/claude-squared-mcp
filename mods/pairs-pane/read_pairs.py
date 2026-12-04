@@ -290,8 +290,7 @@ def tail(path, size=8192):
             stream.seek(offset)
             data = stream.read(size)
         lines = data.decode("utf-8", "replace").splitlines()
-        if offset:
-            lines = lines[1:]
+        cut = lines.pop(0) if offset and lines else None
         entries = []
         for line in lines:
             line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).rstrip()
@@ -305,9 +304,39 @@ def tail(path, size=8192):
                 entries.append(line)
             elif entries:  # a continuation; one before the first entry was cut by the tail
                 entries[-1] += " / " + line.strip()
+        if not entries and cut is not None:
+            # v0.24: one line longer than the window (a long tool result or
+            # steer) left only its cut end, and dropping it blanked the list.
+            # Keep that end, behind the line's own head when it is near enough.
+            head = _line_head(path, offset)
+            end = cut.strip()[-LONG_LINE_END:]
+            entries.append(f"{head} … {end}" if head else f"… {end}")
         return entries
     except OSError:
         return []
+
+
+LONG_LINE_END = 2000
+LONG_LINE_SEARCH = 64 * 1024
+
+
+def _line_head(path, offset):
+    """The start of the line holding ``offset`` (its time and kind tags), if
+    it begins within LONG_LINE_SEARCH bytes before it; else ''."""
+    try:
+        with path.open("rb") as stream:
+            start = max(0, offset - LONG_LINE_SEARCH)
+            stream.seek(start)
+            before = stream.read(offset - start)
+            newline = before.rfind(b"\n")
+            if newline < 0 and start > 0:
+                return ""
+            stream.seek(start + newline + 1)
+            head = stream.read(200).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    head = head[0].rstrip() if head else ""
+    return head if head.startswith("[") else ""
 
 
 # 0.23.1: a sub-agent's own events carry "[sub-agent #N] " after the time
@@ -535,6 +564,12 @@ def _cut(text, limit):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _task_ref(value):
+    """A task id for the pane, or None: wait.py's merged view names a task
+    file without one "?" (activity.py), and the pane's type is string | null."""
+    return value if isinstance(value, str) and value and value != "?" else None
+
+
 def _one_line(text, limit):
     return _cut(re.sub(r"\s+", " ", " / ".join(part.strip() for part in text.splitlines() if part.strip())), limit)
 
@@ -574,8 +609,7 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
     def newest(items):
         return max(items, key=lambda item: parse(item.get("started_at")) or EPOCH) if items else None
 
-    def ident(value):
-        return value if isinstance(value, str) and value else None
+    ident = _task_ref
 
     summaries = {task.get("task_id"): task for task in tasks}
     running = [item for item in view["running_tasks"] if isinstance(item, dict)]
@@ -648,7 +682,7 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
     queued = []
     for item in waiting[:QUEUED_LIST]:
         message = task_message(pairs, item.get("task_id"), reads)
-        queued.append({"task_id": str(item.get("task_id")),
+        queued.append({"task_id": _task_ref(item.get("task_id")),
                        "preview": _one_line(message, QUEUED_PREVIEW_CHARS) if message is not None else "",
                        "at": iso(item.get("started_at"))})
     return turn, queued, len(waiting)

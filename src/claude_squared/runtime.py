@@ -308,6 +308,10 @@ def find_tool_use_in_jsonl(jsonl_path: Path, tool_use_id: str) -> tuple[dict | N
 
 
 SEND_PREVIEW_CHARS = 300
+# v0.24: a steer's line keeps far more than a send's (its only full record in
+# main.log) but stays well inside the Pairs pane's 8 KiB log tail, where one
+# longer line used to be the cut first line and blanked the activity list.
+STEER_LOG_CHARS = 2000
 
 
 def _log_preview(message: str | None, limit: int | None = None) -> str:
@@ -2411,7 +2415,7 @@ class PairRuntime:
             # but this line is the steer's only full record outside the
             # session transcript (pair_log / pair_poll read it here).
             self._append_main_log_line(
-                f"[{datetime.now().strftime('%H:%M:%S')}] [steer {message_id}] {_log_preview(message)}")
+                f"[{datetime.now().strftime('%H:%M:%S')}] [steer {message_id}] {_log_preview(message, STEER_LOG_CHARS)}")
             with self._scope_lock:
                 ended = (reader_gen != self._reader_gen or self.proc is not proc
                          or self._current_scope is not scope or scope.result_snapshot is not None)
