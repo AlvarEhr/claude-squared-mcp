@@ -307,6 +307,32 @@ def find_tool_use_in_jsonl(jsonl_path: Path, tool_use_id: str) -> tuple[dict | N
     return tool_use, tool_result_block, is_err
 
 
+SEND_PREVIEW_CHARS = 300
+
+
+def send_log_line(task_id: str | None, message: str) -> str:
+    """v0.24: the one main.log line a delivered send writes as its turn opens,
+    ``[HH:MM:SS] [send <task_id>] <preview>`` — the Pairs pane's activity list
+    shows what was sent from it. Shared by every delivery path (warm Claude
+    runtime, one-shot Claude override, Codex exec) so the format is pinned in
+    one place.
+
+    One physical line: line ranges count newlines (``TurnLogScope``), so the
+    message's own newlines become " / ". A preview ending in ``===`` is
+    defused — pair_poll slices turns on lines ending ``=== TURN … ===``, and a
+    send must never read as a turn's closing marker.
+    """
+    text = (message or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", " / ")
+    preview = " ".join(text.split())
+    if len(preview) > SEND_PREVIEW_CHARS:
+        preview = preview[:SEND_PREVIEW_CHARS].rstrip() + "…"
+    if preview.endswith("==="):
+        preview = preview[:-3] + "= = ="
+    # A send with no task id (a direct adapter call outside the task runner)
+    # still logs, under the same placeholder the self-woken marker uses.
+    return f"[{datetime.now().strftime('%H:%M:%S')}] [send {task_id or 'untracked'}] {preview}"
+
+
 def _label_log_line(line: str, label: str) -> str:
     """Insert ``label`` after a main.log line's ``[HH:MM:SS]`` stamp."""
     if line.startswith("[") and line[9:11] == "] ":
@@ -2222,7 +2248,7 @@ class PairRuntime:
 
     def _prepare_solicited_turn(
         self, timeout_seconds: int | None, should_stop: "Callable[[], bool] | None",
-        task_id: str | None = None,
+        task_id: str | None = None, message: str | None = None,
     ) -> float:
         """send() entry. Wait out any self-woken turn (belt — the adapter
         already did), then drain stale stdout and open this turn's scope
@@ -2279,6 +2305,14 @@ class PairRuntime:
                     continue
                 self._last_turn_summary = None
                 self._turn_opened(task_id, "send")
+                if message is not None:
+                    # v0.24: the send's line, written after the commit (a
+                    # blocked commit loops — no line for a turn not opened)
+                    # and inside the scope just published, so it is counted
+                    # in this turn's range and leads pair_poll's turn log.
+                    # promote -> main_log is the order the scope open above
+                    # already takes.
+                    self._append_main_log_line(send_log_line(task_id, message))
                 return waited
 
     def active_task_ids(self) -> set[str]:
@@ -2479,7 +2513,7 @@ class PairRuntime:
             # stale stdout, then open this turn's scope atomically w.r.t. the
             # reader's scope transitions. Returns how long we waited + the
             # self-woken turns that completed since the previous send (footer).
-            waited_s = self._prepare_solicited_turn(timeout_seconds, should_stop, task_id)
+            waited_s = self._prepare_solicited_turn(timeout_seconds, should_stop, task_id, message)
 
             payload = json.dumps({
                 "type": "user",
@@ -3025,6 +3059,28 @@ def install_exit_handler() -> None:
         if not _EXIT_HOOKED[0]:
             _EXIT_HOOKED[0] = True
             atexit.register(_shutdown_runtimes)
+
+
+def append_send_log_line(pair_name: str, task_id: str | None, message: str) -> None:
+    """v0.24: log a send delivered OUTSIDE the warm runtime (a Claude per-call
+    override's one-shot process). If this process holds a runtime for the
+    pair, write through it: it counts main.log's lines once at start and
+    slices every later turn's range from that counter, so a bare append would
+    shift the ranges of its next turns by one. Never creates a registry (no
+    registry, no runtime to keep in step). Best-effort, never raises."""
+    try:
+        line = send_log_line(task_id, message)
+        reg = _REGISTRY
+        rt = reg.get_or_none(pair_name) if reg is not None else None
+        if rt is not None:
+            rt._append_main_log_line(line)
+            return
+        log_dir = logs_dir() / pair_name
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / "main.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 
 def registry() -> RuntimeRegistry:

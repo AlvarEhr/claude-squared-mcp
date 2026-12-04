@@ -656,6 +656,81 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(out["duration_ms"], 200)
         self.assertIsNone(self.rt._current_scope)
 
+    SEND_LINE = r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] first line / / second line$"
+
+    def test_warm_send_logs_one_send_line_leading_its_turn(self):
+        # v0.24: the Pairs pane lists sends from main.log; the line is pinned.
+        self.rt._current_scope = None
+        self.rt._activity.turn_closed("existing-task")
+        before = self.rt._main_log_lines
+        finished = queue.Queue()
+        def run():
+            try:
+                finished.put(self.rt.send("first line\r\n\n  second \t line  ", timeout_seconds=5,
+                                          task_id="send-task-1"))
+            except Exception as exc:
+                finished.put(exc)
+        with patch.object(RT._async_tasks, "mark_task_executing"):
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 3
+            while not (self.rt._current_scope and self.rt._current_scope.input_sent) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertIsNotNone(self.rt._current_scope)
+            self.result(["original"])
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+        out = finished.get_nowait()
+        self.assertIsInstance(out, dict)
+        lines = self.rt.main_log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), self.rt._main_log_lines, "the counter stays in step with the file")
+        scope = out["_log_scope"]
+        self.assertEqual(scope["start_line"], before + 1)
+        turn = lines[scope["start_line"] - 1:scope["end_line"]]
+        self.assertRegex(turn[0], self.SEND_LINE)
+        self.assertEqual(sum("[send " in l for l in lines), 1, lines)
+        self.assertIn("=== TURN SUCCESS", turn[-1])
+        sliced, _ = S._read_current_or_last_turn_log(self.spec.name, task_finished=True)
+        self.assertRegex(sliced[0], self.SEND_LINE)
+
+    def test_send_preview_is_one_line_cut_and_never_a_turn_marker(self):
+        long = RT.send_log_line("t", "x" * 300 + "\ny" * 50)
+        self.assertTrue(long.endswith("] [send t] " + "x" * 300 + "…"), long)
+        self.assertEqual(len(long.split("] ", 2)[2]), RT.SEND_PREVIEW_CHARS + 1)
+        self.assertEqual(len(long.splitlines()), 1)
+        self.assertRegex(RT.send_log_line(None, "hi"), r"^\[\d\d:\d\d:\d\d\] \[send untracked\] hi$")
+        marker = RT.send_log_line("t", "=== TURN SUCCESS (1ms) ===")
+        self.assertFalse(marker.endswith("==="), marker)
+        self.rt.main_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.rt.main_log_path, "a", encoding="utf-8") as f:
+            f.write("[00:00:00] === TURN SUCCESS (5ms) ===\n" + marker + "\n")
+        sliced, why = S._read_current_or_last_turn_log(self.spec.name)
+        self.assertEqual((sliced, why), ([marker], "current in-flight turn"))
+
+    def test_one_shot_send_line_goes_through_the_warm_runtime_counter(self):
+        # A Claude per-call override runs a one-shot process; its line must not
+        # shift the warm runtime's line ranges.
+        with patch.object(RT, "_REGISTRY", SimpleNamespace(get_or_none=lambda name: self.rt)):
+            before = self.rt._main_log_lines
+            RT.append_send_log_line(self.spec.name, "send-task-1", "first line\n\nsecond line")
+        self.assertEqual(self.rt._main_log_lines, before + 1)
+        lines = self.rt.main_log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), self.rt._main_log_lines)
+        self.assertRegex(lines[-1], self.SEND_LINE)
+        with patch.object(RT, "_REGISTRY", None):
+            RT.append_send_log_line(self.spec.name, "send-task-1", "first line\nsecond line")
+        self.assertRegex(self.rt.main_log_path.read_text(encoding="utf-8").splitlines()[-1],
+                         r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] first line / second line$")
+
+    def test_one_shot_override_send_writes_its_line(self):
+        adapter = ClaudeAdapter()
+        with patch.object(RT, "_REGISTRY", None), \
+                patch.object(ClaudeAdapter, "session_exists", return_value=True), \
+                patch.object(ClaudeAdapter, "_run_print", return_value={"result": "ok", "session_id": self.spec.session_id}), \
+                patch("claude_squared.async_tasks.mark_task_executing"):
+            adapter.send(self.spec, "first line\n\nsecond line", model="sonnet", task_id="send-task-1")
+        self.assertRegex(self.rt.main_log_path.read_text(encoding="utf-8").splitlines()[-1], self.SEND_LINE)
+
     def test_send_loop_discards_pending_input_on_interrupt_or_error(self):
         for interrupted in (True, False):
             with self.subTest(interrupted=interrupted), patch.object(self.rt, "stop") as stop:

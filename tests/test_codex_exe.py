@@ -237,6 +237,7 @@ class CodexRunSpawnTests(unittest.TestCase):
         self.assertIn("=== CODEX TURN START (pair=exe-run, model=gpt-6-luna, exe=" + gone, lines[-2])
         self.assertIn("=== TURN ERROR: could not start codex", lines[-1])
         self.assertTrue(lines[-1].endswith("==="))
+        self.assertFalse(any("[send " in l for l in lines), "nothing was delivered: no send line")
         self.assertEqual(list(self.turns.iterdir()), [], "no child ran: nothing to recover")
         # pair_poll(with_turn_log=True) slices the failed attempt as its own turn.
         turn, _ = S._read_current_or_last_turn_log(self.spec.name, task_finished=True)
@@ -257,6 +258,25 @@ class CodexRunSpawnTests(unittest.TestCase):
         log = self.log.read_text(encoding="utf-8")
         self.assertIn(f"exe={sys.executable}) ===", log)
         self.assertIn("=== TURN COMPLETED", log)
+
+    def test_a_send_logs_its_line_first_in_its_turn_range(self):
+        # v0.24: the Pairs pane lists sends from main.log; the line is pinned.
+        script = self.dir / "fake_codex.py"
+        script.write_text("import json, sys\nsys.stdin.read()\n"
+                          f"for e in {EVENTS!r}:\n print(json.dumps(e), flush=True)\n", encoding="utf-8")
+        with patch("claude_squared.async_tasks.mark_codex_child"):
+            events, stderr, code, _ = self.adapter._run(
+                [sys.executable, "-u", str(script), "-m", "gpt-6-luna"], self.spec, timeout_seconds=30,
+                task_label="send", log=True, stdin_text="first line\n\n  second   line", task_id="codex-task-1")
+        self.assertEqual(code, 0, stderr)
+        scope = next(e for e in events if e["type"] == "_log_scope")
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        turn = lines[scope["start_line"] - 1:scope["end_line"]]
+        self.assertRegex(turn[0], r"^\[\d\d:\d\d:\d\d\] \[send codex-task-1\] first line / / second line$")
+        self.assertIn("=== CODEX TURN START", turn[1])
+        self.assertEqual(sum("[send " in l for l in lines), 1, lines)
+        sliced, _ = S._read_current_or_last_turn_log(self.spec.name, task_finished=True)
+        self.assertEqual(sliced[0], turn[0])
 
 
 if __name__ == "__main__":

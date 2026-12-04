@@ -977,9 +977,13 @@ class ClaudeAdapter(PairAdapter):
         args += self._extra_args(spec)
         env = self._spawn_env(spec)  # a missing key refuses before the task starts
         from claude_squared.async_tasks import mark_task_executing
-        from claude_squared.runtime import refuse_if_shutting_down
+        from claude_squared.runtime import append_send_log_line, refuse_if_shutting_down
         refuse_if_shutting_down()
         mark_task_executing(task_id)
+        # v0.24: the send's main.log line, like the warm runtime's. A one-shot
+        # turn has no log range of its own (its process writes no main.log),
+        # so the line only feeds the Pairs pane's activity list.
+        append_send_log_line(spec.name, task_id, message)
         baseline = session_cost_baseline(self.transcript_path(spec))  # what --resume restores
         result_json = self._run_print(args, timeout_seconds=timeout_seconds,
                                       pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,
