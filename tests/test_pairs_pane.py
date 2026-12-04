@@ -85,7 +85,7 @@ class SnapshotTests(unittest.TestCase):
         self.write("async/task.json", {"task_id": "task", "pair_name": "scout", "status": "running",
             "owner_pid": os.getpid(), "queued": True, "started_at": self.now.isoformat()})
         row = P.snapshot(self.home)["rows"][0]
-        self.assertEqual(row["status"], "busy")
+        self.assertEqual(row["status"], "queued")  # v0.24: visible, but not busy before delivery
         self.assertEqual(row["watches"], [])
 
     def test_background_and_pending_wake_are_not_idle(self):
@@ -214,8 +214,17 @@ class SnapshotTests(unittest.TestCase):
         self.assertLessEqual(cold["io"]["files"], P.FILE_BUDGET)
         self.assertLessEqual(len(cold["cache"]["tasks"]), P.TASK_BUDGET)
         self.assertTrue(all(isinstance(item["mtime"], str) for item in cold["cache"]["tasks"].values()))
-        warm = P.snapshot(self.home, cache=cold["cache"])
-        self.assertLess(warm["io"]["bytes"], cold["io"]["bytes"])
+        original = Path.open
+        opened = []
+        def track(path, *args, **kwargs):
+            opened.append(path.name)
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "open", track):
+            warm = P.snapshot(self.home, cache=cold["cache"])
+        # Cached summaries are not re-read; v0.24 reads the current turn's
+        # message on every refresh by design (no prompt bodies in the cache).
+        turn = warm["rows"][0]["turn"]["task_id"] + ".json"
+        self.assertFalse((set(opened) & set(cold["cache"]["tasks"])) - {turn})
         self.assertIn("budget", warm["notice"])
 
     def test_filter_precedes_activity_reads_and_detail_requires_expansion(self):
@@ -292,10 +301,14 @@ class SnapshotTests(unittest.TestCase):
         self.activity()
         log = self.pairs / "logs/scout/main.log"
         log.parent.mkdir(parents=True)
+        woke = ("[19:45:00] === SELF-WOKEN TURN (task abcd1234) — the pair resumed on its own after "
+                "background work completed; no pair_send behind this turn ===")
         log.write_text("[19:44:21] [T-9] Tests passed\n"
-                       "[19:44:22] === TURN COMPLETED (in 36,632,455 / cached 36,319,616) ===\n", encoding="utf-8")
+                       "[19:44:22] === TURN COMPLETED (in 36,632,455 / cached 36,319,616) ===\n"
+                       + woke + "\n", encoding="utf-8")
+        # v0.24: the self-woken marker is the one "===" line kept.
         self.assertEqual(P.snapshot(self.home, expanded=["scout"])["rows"][0]["detail"]["logs"],
-                         ["[19:44:21] [T-9] Tests passed"])
+                         ["[19:44:21] [T-9] Tests passed", woke])
 
     def test_row_aging_into_idle_group_stops_detail_reads(self):
         self.activity(turn=None, window_turns=[{"started_at": self.started,
@@ -349,7 +362,9 @@ class SnapshotTests(unittest.TestCase):
         snapshot = P.snapshot(self.home, expanded=["scout"])
         detail = snapshot["rows"][0]["detail"]
         self.assertEqual(detail["reply"], reply)
-        self.assertEqual(detail["working_on"], "Investigate the failure")
+        self.assertNotIn("working_on", detail)
+        self.assertFalse(detail["reply_interim"])
+        self.assertEqual(snapshot["rows"][0]["turn"]["message"], "Investigate the failure\nMore instructions")
         self.assertEqual(len(detail["logs"]), 21)
         self.assertEqual(detail["logs"][-1], long_line.strip())
         self.assertNotIn(reply, json.dumps(snapshot["cache"]))
@@ -370,23 +385,188 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(data["rows"][0]["partial"])
         self.assertIn("budget", data["notice"])
 
-    def test_transcript_is_explicit_bounded_and_paged(self):
+    def transcript(self, records, trailing=""):
         self.write("registry.json", {"pairs": {"scout": {"backend": "claude", "cwd": "/fixture", "session_id": "thread"}}})
         path = self.home / "projects/-fixture/thread.jsonl"
-        path.parent.mkdir(parents=True)
-        path.write_text("\n".join(json.dumps({"timestamp": self.now.isoformat(), "message": {
-            "role": "assistant", "content": [{"type": "text", "text": f"message {i} " + "words " * 200}]}})
-            for i in range(100)) + "\n", encoding="utf-8")
-        before = path.read_bytes()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records) + trailing, encoding="utf-8")
+        return path
+
+    def said(self, role, text, **extra):
+        return dict({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]},
+                     "timestamp": self.now.isoformat()}, **extra)
+
+    def tool_stretch(self, count):
+        records = []
+        for i in range(count):
+            records.append({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"toolu_{i}", "name": "Bash", "input": {"command": "x" * 400}}]}})
+            records.append({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"toolu_{i}", "content": "y" * 400}]}})
+        return records
+
+    def test_transcript_opens_at_the_end_and_pages_back_without_gaps(self):
+        records = []
+        for i in range(100):
+            records.append(self.said("assistant", f"message {i} " + "words " * 200))
+            if i == 50:
+                records += self.tool_stretch(200)  # ~200 KiB with no message: skipped, not counted
+        path = self.transcript(records)
+        data = path.read_bytes()
         with patch.object(P, "transcript_page", side_effect=AssertionError("implicit transcript read")):
             P.snapshot(self.home)
         page = P.transcript_page(self.home, "scout")
-        self.assertLessEqual(page["bytes"], P.TASK_LIMIT)
-        self.assertTrue(page["lines"][0]["text"].startswith("message 0 "))
-        self.assertIsNotNone(page["next"])
-        second = P.transcript_page(self.home, "scout", page["next"])
-        self.assertNotEqual(second["lines"][0]["text"], page["lines"][-1]["text"])
-        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual((page["end"], page["size"], page["newer"]), (len(data), len(data), False))
+        self.assertEqual([line["text"].split()[1] for line in page["lines"]], [str(i) for i in range(90, 100)])
+        seen, end = [], None
+        while True:
+            page = P.transcript_page(self.home, "scout", end)
+            self.assertTrue(page["start"] == 0 or data[page["start"] - 1:page["start"]] == b"\n")
+            self.assertEqual(data[page["end"] - 1:page["end"]], b"\n")
+            self.assertLessEqual(len(page["lines"]), P.TRANSCRIPT_MESSAGES)
+            seen = page["lines"] + seen
+            if page["older"] is None:
+                break
+            self.assertEqual(page["older"], page["start"])
+            end = page["older"]
+        self.assertEqual(page["start"], 0)
+        self.assertEqual([line["text"] for line in seen], [r["message"]["content"][0]["text"] for r in records
+                                                           if r["message"]["content"][0]["type"] == "text"])
+        self.assertTrue(all(line["role"] == "assistant" for line in seen))
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_transcript_excludes_a_trailing_partial_line(self):
+        partial = json.dumps(self.said("assistant", "still being written"))[:40]
+        path = self.transcript([self.said("user", "Do the thing"), self.said("assistant", "Done")], partial)
+        page = P.transcript_page(self.home, "scout")
+        self.assertEqual([line["text"] for line in page["lines"]], ["Do the thing", "Done"])
+        self.assertEqual((page["end"], page["size"]), (path.stat().st_size - len(partial), path.stat().st_size))
+        self.assertTrue(page["newer"])
+        self.assertIsNone(page["older"])
+
+    def test_transcript_previews_an_oversized_record_and_skips_a_huge_tool_result(self):
+        big = "B" * (200 * 1024)
+        # Claude writes "timestamp" after "message": the preview finds it in the tail.
+        oversized = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": big}]},
+                     "timestamp": "2026-12-04T10:00:00Z"}
+        huge_result = {"type": "user", "message": {"role": "user", "content": [
+            {"tool_use_id": "toolu_1", "type": "tool_result", "content": [{"type": "text", "text": "R" * 300 * 1024}]}]}}
+        self.transcript([self.said("user", "before"), oversized, huge_result, self.said("assistant", "after")])
+        page = P.transcript_page(self.home, "scout")
+        self.assertEqual([line["role"] for line in page["lines"]], ["user", "assistant", "assistant"])
+        first, preview, last = page["lines"]
+        self.assertEqual((first["text"], last["text"]), ("before", "after"))
+        self.assertTrue(preview["text"].startswith("B" * 1000))
+        self.assertIn("more characters", preview["text"])
+        self.assertEqual(preview["note"], "Preview of a 200 KiB record")
+        self.assertEqual(preview["at"], "2026-12-04T10:00:00Z")
+        self.assertNotIn("note", first)
+        self.assertIsNone(page["older"])
+
+    def test_transcript_labels_injected_user_rows_as_notifications(self):
+        self.transcript([
+            self.said("user", "<task-notification>\n<task-id>b1</task-id></task-notification>"),
+            self.said("user", "<system-reminder>Use the tools.</system-reminder>"),
+            self.said("user", "Another Claude session sent a message: status?"),
+            self.said("user", "Plain words, but injected", isMeta=True),
+            {"type": "user", "message": {"role": "user", "content": "Build the parser"}, "timestamp": "t"},
+            self.said("assistant", "<thinking-out-loud> is still the pair"),
+        ])
+        roles = [line["role"] for line in P.transcript_page(self.home, "scout")["lines"]]
+        self.assertEqual(roles, ["notification"] * 4 + ["user", "assistant"])
+
+    def ago(self, seconds, naive=False):
+        at = self.now - timedelta(seconds=seconds)
+        return at.replace(tzinfo=None).isoformat() if naive else at.isoformat()  # task files store naive UTC
+
+    def task(self, task_id, message, status="running", **extra):
+        data = {"task_id": task_id, "pair_name": "scout", "status": status, "owner_pid": os.getpid(),
+                "started_at": self.ago(0, naive=True), "message": message}
+        data.update(extra)
+        return self.write(f"async/{task_id}.json", data)
+
+    def test_send_turn_keeps_its_whole_message_on_a_collapsed_row(self):
+        self.activity()
+        message = "Investigate the failure.\nThen fix it.\n" + "x" * 2500
+        self.task("task", message)
+        row = P.snapshot(self.home)["rows"][0]
+        self.assertIsNone(row["detail"])
+        turn = row["turn"]
+        self.assertEqual((turn["task_id"], turn["kind"]), ("task", "send"))
+        self.assertEqual(turn["message"], message[:2000] + "…")
+        self.assertEqual((turn["steer_count"], turn["last_steer"]), (0, None))
+        self.assertEqual((row["queued"], row["queued_count"]), ([], 0))
+
+    def test_steered_turn_carries_its_latest_steer(self):
+        self.activity(turn={"task_id": "task", "kind": "send", "started_at": self.started, "steer_count": 2,
+                            "last_steer": {"message_id": "m2", "at": self.ago(10), "preview": "Use the other API"}})
+        self.task("task", "Build the client")
+        turn = P.snapshot(self.home)["rows"][0]["turn"]
+        self.assertEqual(turn["message"], "Build the client")
+        self.assertEqual(turn["steer_count"], 2)
+        self.assertEqual(turn["last_steer"], {"at": self.ago(10), "preview": "Use the other API"})
+
+    def test_self_woken_turn_names_the_finished_background_and_the_last_send(self):
+        turn_start = self.ago(30)
+        self.activity(turn={"task_id": "woke", "kind": "self_woken", "started_at": turn_start},
+                      window_turns=[{"task_id": "send", "kind": "send", "started_at": self.ago(110),
+                                     "ended_at": self.ago(90), "status": "done", "interim": True}],
+                      background_finished=[
+                          {"task_id": f"bg{i}", "kind": "Bash", "description": f"suite {i}", "status": "completed",
+                           "started_at": self.ago(100), "ended_at": self.ago(ago)}
+                          for i, ago in enumerate((70, 60, 50, 40, 20))])
+        self.task("send", "Run every suite " + "y" * 700, status="done", started_at=self.ago(110, naive=True),
+                  finished_at=self.ago(90, naive=True), result={"response": "Started them; back when they end."})
+        # Live tasks start after this test process did, or their owner reads as a reused PID.
+        self.task("woke", "<self-woken turn> the pair resumed on its own")
+        self.task("later", "Not delivered yet", queued=True, started_at=self.ago(-5, naive=True))
+        row = P.snapshot(self.home, expanded=["scout"])["rows"][0]
+        turn = row["turn"]
+        self.assertEqual((turn["task_id"], turn["kind"], row["status"]), ("woke", "self_woken", "busy"))
+        self.assertNotIn("message", turn)
+        # Ended at/before the turn start (+2 s), newest first, at most 3; bg4 ended after it began.
+        self.assertEqual([item["description"] for item in turn["woke_after"]], ["suite 3", "suite 2", "suite 1"])
+        self.assertEqual(set(turn["woke_after"][0]), {"kind", "description", "status", "ended_at"})
+        self.assertEqual(turn["last_send"]["task_id"], "send")  # not the queued one, not the self-woken one
+        self.assertEqual(turn["last_send"]["message"], ("Run every suite " + "y" * 700)[:600] + "…")
+        self.assertTrue(row["detail"]["reply_interim"])
+        self.assertEqual([item["task_id"] for item in row["queued"]], ["later"])
+
+    def test_queued_only_pair_is_queued_not_busy(self):
+        for i in range(4):
+            self.task(f"q{i}", f"Queued send {i}\nsecond   line", queued=True, started_at=self.ago(-i, naive=True))
+        row = P.snapshot(self.home)["rows"][0]
+        self.assertEqual(row["status"], "queued")
+        self.assertIsNone(row["turn"])
+        self.assertEqual(row["queued_count"], 4)
+        self.assertEqual([item["task_id"] for item in row["queued"]], ["q0", "q1", "q2"])
+        self.assertEqual(row["queued"][0]["preview"], "Queued send 0 / second line")
+        self.assertTrue(row["queued"][0]["at"].endswith("+00:00"))
+
+    def test_busy_pair_with_a_queued_send_shows_the_executing_turn(self):
+        self.task("task", "Executing work")
+        self.task("waiting", "Later work", queued=True, started_at=self.ago(-10, naive=True))
+        for activity in (False, True):  # no activity turn: the newest executing task
+            with self.subTest(activity=activity):
+                if activity:
+                    self.activity()
+                row = P.snapshot(self.home)["rows"][0]
+                self.assertEqual(row["status"], "busy")
+                self.assertEqual((row["turn"]["task_id"], row["turn"]["message"]), ("task", "Executing work"))
+                self.assertEqual(row["turn"]["kind"], "send" if activity else "task")
+                self.assertEqual([item["preview"] for item in row["queued"]], ["Later work"])
+
+    def test_current_mode_returns_the_pairs_turn(self):
+        self.activity()
+        self.task("task", "Executing work")
+        self.assertEqual(P.current_turn(self.home, "scout")["turn"]["task_id"], "task")
+        self.assertEqual(P.current_turn(self.home, "missing"), {"status": None, "turn": None})
+        result = subprocess.run([sys.executable, "-S", "-B", str(ROOT / "mods/pairs-pane/read_pairs.py"),
+                                 "--home", str(self.home)], capture_output=True, encoding="utf-8",
+                                input=json.dumps({"current": {"pair": "scout"}}), timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current = json.loads(result.stdout)["current"]
+        self.assertEqual((current["status"], current["turn"]["task_id"]), ("busy", "task"))
 
     def test_codex_transcript_lookup_is_read_only_and_does_not_restore_compressed_files(self):
         codex = self.home / "codex"
@@ -439,7 +619,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(row["status"], "busy")
         self.assertEqual(row["context"]["used"], 50000)
         self.assertEqual(row["detail"]["reply"], "Previous reply")
-        self.assertEqual(row["detail"]["working_on"], "Work on this")
+        self.assertEqual(row["turn"]["message"], "Work on this")
         self.assertFalse(any("activity" in path.parts and any(part.startswith("idle-") for part in path.parts) for path in opened))
         self.assertTrue(all(row["compact"] for row in data["rows"][1:]))
 
