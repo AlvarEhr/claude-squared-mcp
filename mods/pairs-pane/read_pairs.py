@@ -7,7 +7,7 @@ No process is stopped, and no registry/task/activity/watch file is changed.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import heapq
 import json
 import os
@@ -29,6 +29,10 @@ WATCH_BUDGET = 24
 TASK_READ_BUDGET = 48
 ASYNC_SCAN_SECONDS = .15
 ASYNC_POSIX_SCAN_CAP = 50000
+# The server writes task files with task_id then pair_name first
+# (AsyncTaskState field order, indent=2): ~100 bytes name the owner.
+TASK_HEAD = 512
+TASK_HEAD_PAIR = re.compile(rb'"pair_name"\s*:\s*"((?:[^"\\]|\\.)*)"')
 RECENT_SECONDS = 2 * 60 * 60
 WATCH_MAX_AGE = 7 * 24 * 3600
 
@@ -43,6 +47,7 @@ class Reads:
         self.issues = set()
         self.budget_limited = False
         self.task_discovery_limited = False
+        self.heads = 0
 
     def json(self, path, limit=JSON_LIMIT):
         path = Path(path)
@@ -69,6 +74,21 @@ class Reads:
             self.issues.add(str(path))
         self.memo[path] = value
         return value
+
+    def head(self, path, size=TASK_HEAD):
+        """The first bytes of a file, counted against the byte budget only: a
+        name check, not a JSON read (v0.24 ``current``)."""
+        if self.bytes + size > BYTE_BUDGET:
+            self.partial = self.budget_limited = True
+            return None
+        try:
+            with Path(path).open("rb") as stream:
+                data = stream.read(size)
+        except OSError:
+            return None
+        self.bytes += len(data)
+        self.heads += 1
+        return data
 
     def entries(self, directory, limit=SCAN_BUDGET):
         try:
@@ -105,7 +125,25 @@ class Reads:
             self.issues.add(str(directory))
 
 
-def task_summaries(pairs, names, references, reader, reads, now, cache, show_all):
+def foreign_task(path, only, previous, reads):
+    """v0.24 ``current``: True when a discovered task file belongs to a pair
+    other than ``only``, known without parsing it. A task's pair never
+    changes, so a cached summary decides it whatever the file's mtime; else
+    its first bytes do. A head that does not name a pair reads in full."""
+    old = previous.get(path.name)
+    pair = old.get("summary", {}).get("pair") if isinstance(old, dict) and isinstance(old.get("summary"), dict) else None
+    if isinstance(pair, str):
+        return pair != only
+    match = TASK_HEAD_PAIR.search(reads.head(path) or b"")
+    if not match:
+        return False
+    try:
+        return json.loads(b'"' + match.group(1) + b'"') != only
+    except ValueError:
+        return False
+
+
+def task_summaries(pairs, names, references, reader, reads, now, cache, show_all, only=None):
     """Recent metadata plus known-running task IDs; never retain result/prompt blobs."""
     folder = pairs / "async"
     previous = cache.get("tasks", {}) if isinstance(cache, dict) else {}
@@ -131,6 +169,7 @@ def task_summaries(pairs, names, references, reader, reads, now, cache, show_all
             candidates[path.name] = (path.stat(), path)
         except OSError:
             pass
+    referenced = set(candidates)  # activity/cache references, before discovery adds recent files
     recent = []
     for entry in reads.task_entries(folder):
         if not entry.name.endswith(".json") or entry.name.startswith("."):
@@ -162,6 +201,8 @@ def task_summaries(pairs, names, references, reader, reads, now, cache, show_all
         if (isinstance(old, dict) and old.get("mtime") == str(stat.st_mtime_ns) and old.get("size") == stat.st_size
                 and isinstance(old.get("summary"), dict)):
             summary = old["summary"]
+        elif only is not None and filename not in referenced and foreign_task(path, only, previous, reads):
+            continue  # another pair's task: never parsed for a one-pair check
         else:
             # Leave capacity for the selected pairs' activity and window data.
             if reads.files - initial_reads >= TASK_READ_BUDGET or reads.files >= FILE_BUDGET - 32:
@@ -249,21 +290,53 @@ def tail(path, size=8192):
             stream.seek(offset)
             data = stream.read(size)
         lines = data.decode("utf-8", "replace").splitlines()
-        if offset:
-            lines = lines[1:]
+        cut = lines.pop(0) if offset and lines else None
         entries = []
         for line in lines:
             line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).rstrip()
             line = "".join(c if c.isprintable() else " " for c in line)
-            if not line.strip() or re.match(r"^(?:\[\d{2}:\d{2}:\d{2}\]\s*)?=== ", line):
+            # v0.24: the self-woken marker is the only "===" line the pane shows
+            # (a turn with no pair_send behind it); other markers are bookkeeping.
+            marker = re.match(r"^(?:\[\d{2}:\d{2}:\d{2}\]\s*)?=== (SELF-WOKEN TURN \()?", line)
+            if not line.strip() or (marker and not marker.group(1)):
                 continue
             if line.startswith("["):
                 entries.append(line)
             elif entries:  # a continuation; one before the first entry was cut by the tail
                 entries[-1] += " / " + line.strip()
+        if not entries and cut is not None:
+            # v0.24: one line longer than the window (a long tool result or
+            # steer) left only its cut end, and dropping it blanked the list.
+            # Keep that end, behind the line's own head when it is near enough.
+            head = _line_head(path, offset)
+            end = cut.strip()[-LONG_LINE_END:]
+            entries.append(f"{head} … {end}" if head else f"… {end}")
         return entries
     except OSError:
         return []
+
+
+LONG_LINE_END = 2000
+LONG_LINE_SEARCH = 64 * 1024
+
+
+def _line_head(path, offset):
+    """The start of the line holding ``offset`` (its time and kind tags), if
+    it begins within LONG_LINE_SEARCH bytes before it; else ''."""
+    try:
+        with path.open("rb") as stream:
+            start = max(0, offset - LONG_LINE_SEARCH)
+            stream.seek(start)
+            before = stream.read(offset - start)
+            newline = before.rfind(b"\n")
+            if newline < 0 and start > 0:
+                return ""
+            stream.seek(start + newline + 1)
+            head = stream.read(200).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    head = head[0].rstrip() if head else ""
+    return head if head.startswith("[") else ""
 
 
 # 0.23.1: a sub-agent's own events carry "[sub-agent #N] " after the time
@@ -449,29 +522,179 @@ def task_outcome(data):
     return status
 
 
-def task_detail(pairs, tasks, reads, parse):
+def task_detail(pairs, tasks, reads, parse, window_turns=()):
     completed = [t for t in tasks if t.get("status") != "running" and parse(t.get("finished_at"))]
-    running = [t for t in tasks if t.get("status") == "running"]
     latest = max(completed, key=lambda t: parse(t["finished_at"])) if completed else None
-    current = min(running, key=lambda t: str(t.get("started_at") or "")) if running else None
-    def payload(task):
-        filename = task.get("filename") if task else None
-        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.json", filename):
-            return {}
+    filename = latest.get("filename") if latest else None
+    data = None
+    if isinstance(filename, str) and re.fullmatch(r"[A-Za-z0-9_-]+\.json", filename):
         data = reads.json(pairs / "async" / filename, TASK_LIMIT)
-        return data if isinstance(data, dict) else {}
-    data = payload(latest)
+    data = data if isinstance(data, dict) else {}
     outcome = (latest.get("outcome") or latest.get("status")) if latest else None
     result = data.get("result")
     reply = result.get("response") if isinstance(result, dict) else None
     if not isinstance(reply, str) or outcome in ("orphaned", "failed", "stopped", "crashed"):
         reply = None  # supervision/error text is never a model reply
-    message = payload(current).get("message")
     at = parse(latest.get("finished_at")) if latest else None
+    # v0.24: a turn that ended with background still pending is an interim
+    # reply in a self-woken chain, not the previous task's final answer.
+    interim = latest is not None and any(
+        item.get("interim") for item in window_turns
+        if isinstance(item, dict) and item.get("task_id") == latest.get("task_id"))
     return {"reply": reply, "reply_at": at.isoformat() if at else None, "outcome": outcome,
-            "working_on": message.splitlines()[0] if isinstance(message, str) and message else None,
+            "reply_interim": interim,
             "logs": [], "note": None if reply is not None or outcome in ("orphaned", "failed", "stopped", "crashed")
             else "Latest reply unavailable within the read limits."}
+
+
+TURN_MESSAGE_CHARS = 2000
+LAST_SEND_CHARS = 600
+QUEUED_PREVIEW_CHARS = 300
+QUEUED_LIST = 3
+WOKE_AFTER_LIST = 3
+WOKE_SLACK_SECONDS = 2
+# Task states whose turn is (or may still be) executing; queued ones wait,
+# the others are finished or dead and are reported as attention instead.
+EXECUTING_STATES = ("running", "detached", "finishing_after_restart", "legacy")
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+FAR_FUTURE = datetime(9999, 1, 1, tzinfo=timezone.utc)
+
+
+def _cut(text, limit):
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _task_ref(value):
+    """A task id for the pane, or None: wait.py's merged view names a task
+    file without one "?" (activity.py), and the pane's type is string | null."""
+    return value if isinstance(value, str) and value and value != "?" else None
+
+
+def _one_line(text, limit):
+    return _cut(re.sub(r"\s+", " ", " / ".join(part.strip() for part in text.splitlines() if part.strip())), limit)
+
+
+def task_message(pairs, task_id, reads):
+    """A task's raw message within the shared read budget; None, never an error."""
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        return None
+    path = pairs / "async" / (task_id + ".json")
+    if path not in reads.memo:
+        try:
+            if path.stat().st_size > TASK_LIMIT:
+                return None  # a huge prompt only costs the message, not a budget notice
+        except OSError:
+            return None
+    data = reads.json(path, TASK_LIMIT)
+    message = data.get("message") if isinstance(data, dict) else None
+    return message if isinstance(message, str) else None
+
+
+def _text(value, limit):
+    """A display string from activity data: malformed (non-string) values
+    read as "" rather than a repr, and the writer's caps are re-applied."""
+    return _cut(value, limit) if isinstance(value, str) else ""
+
+
+def turn_info(pairs, view, tasks, owners, reads, parse):
+    """v0.24: what a busy pair is doing now — the open activity turn (not the
+    oldest running task, which may be a queued send), plus its queued sends.
+
+    Every string field stays a string and every nullable one is None (never a
+    raw non-string) whatever a malformed activity or task file holds."""
+    def iso(stamp):
+        at = parse(stamp)
+        return at.isoformat() if at else None
+
+    def newest(items):
+        return max(items, key=lambda item: parse(item.get("started_at")) or EPOCH) if items else None
+
+    ident = _task_ref
+
+    summaries = {task.get("task_id"): task for task in tasks}
+    running = [item for item in view["running_tasks"] if isinstance(item, dict)]
+    turns = [item for item in view["turns"] if isinstance(item, dict)]
+    open_turn = newest(turns)
+    turn = None
+    if open_turn is not None:
+        kind = open_turn.get("kind")
+        kind = "self_woken" if kind == "self_woken" else "send" if kind in ("send", None) else "task"
+        count = open_turn.get("steer_count")
+        turn = {"task_id": ident(open_turn.get("task_id")), "kind": kind,
+                "started_at": iso(open_turn.get("started_at")),
+                "steer_count": count if type(count) is int and count > 0 else 0, "last_steer": None}
+        steer = open_turn.get("last_steer")
+        if isinstance(steer, dict):
+            turn["last_steer"] = {"at": iso(steer.get("at")), "preview": _text(steer.get("preview"), QUEUED_PREVIEW_CHARS)}
+    else:
+        executing = newest([item for item in running if item.get("state") in EXECUTING_STATES])
+        if executing is not None:
+            # A self-woken task with no activity turn still needs the
+            # self-woken treatment: its message is boilerplate.
+            woken = executing.get("self_woken") or (summaries.get(executing.get("task_id")) or {}).get("self_woken")
+            turn = {"task_id": ident(executing.get("task_id")), "kind": "self_woken" if woken else "task",
+                    "started_at": iso(executing.get("started_at"))}
+    if turn is not None and turn["kind"] == "self_woken":
+        start = parse(turn["started_at"])
+        finished = [(parse(item.get("ended_at")), item) for item in view["background_finished"]
+                    if isinstance(item, dict)]
+        finished = sorted(((at, item) for at, item in finished if at is not None and (
+            start is None or (at - start).total_seconds() <= WOKE_SLACK_SECONDS)),
+            key=lambda entry: entry[0], reverse=True)
+        # v0.24: work that outlived a turn is what wakes the pair; a completion
+        # inside a turn is delivered there. Sub-agent-owned work that never
+        # wakes it (v0.23.5 wakes=False) is not marked in the activity file,
+        # so it cannot be told apart here.
+        finished = [entry for entry in finished if entry[1].get("outlived_turn") is True] or finished
+        turn["woke_after"] = [{"kind": _text(item.get("kind"), 80) or "unknown",
+                               "description": _text(item.get("description"), 160),
+                               "status": _text(item.get("status"), 40), "ended_at": at.isoformat()}
+                              for at, item in finished[:WOKE_AFTER_LIST]]
+        # v0.24: only a send that existed when the turn began preceded it; a
+        # later one is queued behind it, not what it continues.
+        sends = [task for task in tasks if not task.get("self_woken") and ident(task.get("task_id"))
+                 and not (task.get("status") == "running" and task.get("queued"))
+                 and (start is None or (parse(task.get("started_at")) or FAR_FUTURE) <= start)]
+        last = newest(sends)
+        activity = owners.get(open_turn.get("pid")) if open_turn is not None else None
+        opener = ident(activity.get("window_task_id")) if isinstance(activity, dict) else None
+        opened = parse(activity.get("window_started_at")) if isinstance(activity, dict) else None
+        if opener is not None and (last is None or (opener not in summaries and opened is not None
+                                                    and (parse(last.get("started_at")) or EPOCH) < opened)):
+            # The send that opened this window, when its task file could not
+            # be summarized (a finished send holds its reply and can exceed
+            # the task read limit) or the 2-hour scan aged it out of a long
+            # self-woken chain; an older readable send is not the last one.
+            last = {"task_id": opener}
+        task_id = last.get("task_id") if last else None
+        if task_id is not None:
+            message = task_message(pairs, task_id, reads)
+            turn["last_send"] = {"task_id": task_id,
+                                 "message": _cut(message, LAST_SEND_CHARS) if message is not None else None,
+                                 "at": iso(last.get("started_at"))}
+        else:
+            turn["last_send"] = None
+    elif turn is not None:
+        message = task_message(pairs, turn["task_id"], reads)
+        turn["message"] = _cut(message, TURN_MESSAGE_CHARS) if message is not None else None
+    waiting = sorted((item for item in running if item.get("state") == "queued"),
+                     key=lambda item: parse(item.get("started_at")) or FAR_FUTURE)
+    queued = []
+    for item in waiting[:QUEUED_LIST]:
+        message = task_message(pairs, item.get("task_id"), reads)
+        queued.append({"task_id": _task_ref(item.get("task_id")),
+                       "preview": _one_line(message, QUEUED_PREVIEW_CHARS) if message is not None else "",
+                       "at": iso(item.get("started_at"))})
+    return turn, queued, len(waiting)
+
+
+def queued_only(view):
+    """v0.24: busy solely because sends wait in the queue — nothing executes."""
+    handoff = view.get("claude_handoff")
+    return (view["verdict"] == "busy" and not view["turns"] and not view["background"]
+            and not view["wake_pending"] and bool(view["running_tasks"])
+            and all(item.get("state") == "queued" for item in view["running_tasks"])
+            and not (isinstance(handoff, dict) and handoff.get("detached") and handoff.get("alive")))
 
 
 def context_fill(reader, view, spec, defaults):
@@ -523,7 +746,10 @@ def display_model(spec, view, tasks, parse):
     return max(candidates, key=lambda item: item[0])[1] if candidates else requested
 
 
-def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=None):
+def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=None, only=None):
+    """``only`` (v0.24 ``current``): one pair by the same rules, opening no
+    other pair's activity or task file (task files are told apart by a
+    cached summary or their first bytes), so the interrupt's re-check is short."""
     pairs = Path(home).expanduser().resolve() / "pairs"
     script = pairs / "wait.py"
     if not script.is_file():
@@ -576,6 +802,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         record = reads.json(path, 8192)
         if not isinstance(record, dict) or record.get("version") != 1 or not safe_pair(record.get("pair")):
             continue
+        if only is not None and record["pair"] != only:
+            continue
         if not show_all and record.get("session_id") != session:
             continue
         done = reads.json(path.with_suffix(".done"), 8192)
@@ -595,7 +823,11 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
             "verified": alive is True,
         })
     names = set(specs) | set(watches) if show_all else set(watches)
-    if show_all:
+    if only is not None:
+        # Kept even with no registry entry or activity directory: a forgotten
+        # pair's running task makes it a row in the full snapshot too.
+        names = {only} if safe_pair(only) else set()
+    elif show_all:
         names.update(e.name for e in reads.entries(pairs / "activity") if e.is_dir())
     names = sorted(n for n in names if safe_pair(n))
     # Task summaries and stat hints rank work before we spend the shared file
@@ -621,7 +853,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
                 activity_busy.add(name)
             if isinstance(turn, dict) and isinstance(turn.get("task_id"), str):
                 activity_references.add(turn["task_id"])
-    tasks, saved = task_summaries(pairs, set(names), activity_references, reader, reads, now, cache, show_all) if names else ([], {})
+    tasks, saved = task_summaries(pairs, set(names), activity_references, reader, reads, now, cache,
+                                  show_all and only is None, only) if names else ([], {})
     tasks_by_pair = {}
     for task in tasks:
         if safe_pair(task.get("pair")):
@@ -719,6 +952,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         status = "orphaned" if orphaned else "needs attention" if attention else view["verdict"]
         if status in ("idle", "settling") and outcome in ("orphaned", "failed", "stopped", "crashed"):
             status = outcome
+        if status == "busy" and queued_only(view):
+            status = "queued"  # v0.24: an undelivered send is not work in progress
         # Idle Claude runtimes can have no current context record. Reuse a
         # bounded stored SendResult, but never restore pre-compaction usage or
         # Codex cumulative usage. The merged view already keeps old owner reports.
@@ -749,7 +984,7 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         detail = name in expanded and (not show_all or waiting or attention or view["verdict"] == "busy"
                                       or status in ("orphaned", "crashed")
                                       or (finished and (now - finished).total_seconds() <= RECENT_SECONDS))
-        details = task_detail(pairs, pair_tasks, reads, parse) if detail else None
+        details = task_detail(pairs, pair_tasks, reads, parse, view["window_turns"]) if detail else None
         if details is not None:
             if orphaned:
                 details.update(reply=None, outcome="orphaned", note=None)
@@ -763,10 +998,16 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
                     details["focus"] = sub
             size = len(json.dumps(details).encode("utf-8"))
             if detail_bytes + size > 1024 * 1024:
-                details = {"reply": None, "reply_at": None, "working_on": None, "logs": [],
+                details = {"reply": None, "reply_at": None, "reply_interim": False, "logs": [],
                            "note": "Collapse another expanded row to load these details."}
             else:
                 detail_bytes += size
+        # v0.24: every busy/queued row, expanded or not, says what runs now.
+        work = {}
+        if status in ("busy", "queued"):
+            owners = {int(path.stem): reads.memo.get(path) for path in owner_files[name]}
+            turn, queued, queued_count = turn_info(pairs, view, pair_tasks, owners, reads, parse)
+            work = {"turn": turn, "queued": queued, "queued_count": queued_count}
         activity_path = str(pairs / "activity" / name)
         affected = any(issue == activity_path or issue.startswith(activity_path + os.sep) for issue in reads.issues)
         affected = affected or any(str(pairs / "async" / (str(item.get("task_id")) + ".json")) in reads.issues
@@ -782,16 +1023,40 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
             "detail": details, "context": fill, "watches": waiting,
             "partial": bool(affected and (view["verdict"] == "busy" or waiting
                              or (finished and (now - finished).total_seconds() <= RECENT_SECONDS))),
+            "turn": work.get("turn"), **{key: value for key, value in work.items() if key != "turn"},
         })
     return {"rows": rows, "error": error, "updated_at": now.isoformat(), "cache": saved,
             "budget_limited": reads.budget_limited,
             "notice": "Details skipped (budget); all known registry pairs are still listed." if reads.budget_limited else
                       "Some working/recent pair details are unavailable within the read limits." if any(r["partial"] for r in rows) else None,
-            "io": {"bytes": reads.bytes, "files": reads.files}}
+            "io": {"bytes": reads.bytes, "files": reads.files, "heads": reads.heads}}
 
 
-def transcript_page(home, name, offset=0):
-    """An explicit user read: at most 64 KiB of a transcript per page."""
+def current_turn(home, name, cache=None):
+    """v0.24: one pair's status and turn, by the snapshot's own code, so the
+    pane's interrupt can refuse when the running task changed since a click.
+    Scoped to that pair (``only``); ``cache`` (the last snapshot's) lets it
+    skip other pairs' task files without opening them."""
+    if not safe_pair(name):
+        return {"status": None, "turn": None}
+    data = snapshot(home, show_all=True, cache=cache, only=name)
+    row = next((row for row in data.get("rows", []) if row.get("name") == name), None)
+    return {"status": row.get("status") if row else None, "turn": row.get("turn") if row else None}
+
+
+TRANSCRIPT_CHUNK = 64 * 1024
+TRANSCRIPT_MESSAGES = 10
+TRANSCRIPT_TEXT = 64 * 1024
+TRANSCRIPT_SCAN = 2 * 1024 * 1024
+TRANSCRIPT_RECORD_EXTRA = 4 * 1024 * 1024
+TRANSCRIPT_CHARS = 8000
+TEXT_BLOCKS = ("text", "input_text", "output_text")
+# v0.24: text the harness injects as a "user" turn (task notifications, system
+# reminders, other sessions' messages, Codex context) is not the manager speaking.
+INJECTED = re.compile(r"<[a-z][\w:-]*[\s/>]|Another Claude session sent a message|\[Request interrupted|Caveat:")
+
+
+def _transcript_path(home, name):
     reads = Reads()
     root = Path(home).expanduser().resolve()
     registry = reads.json(root / "pairs" / "registry.json", 2 * 1024 * 1024) or {}
@@ -799,7 +1064,7 @@ def transcript_page(home, name, offset=0):
     session = spec.get("session_id")
     path = None
     if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session):
-        return {"lines": [], "note": "No transcript is recorded for this pair.", "next": None}
+        return None, "No transcript is recorded for this pair."
     if spec.get("backend") == "codex":
         codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         databases = sorted(Path(e.path) for e in reads.entries(codex) if re.fullmatch(r"state_\d+\.sqlite", e.name))
@@ -816,42 +1081,193 @@ def transcript_page(home, name, offset=0):
     elif isinstance(spec.get("cwd"), str):
         path = root / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", spec["cwd"]) / (session + ".jsonl")
     if path is None or path.suffix != ".jsonl" or not path.is_file():
-        return {"lines": [], "note": "Transcript unavailable (it may be archived or compressed).", "next": None}
-    offset = max(0, offset) if type(offset) is int else 0
+        return None, "Transcript unavailable (it may be archived or compressed)."
+    return path, None
+
+
+def _transcript_line(role, at, text, meta, note=None):
+    if role == "user" and (meta is True or INJECTED.match(text.strip())):
+        role = "notification"
+    if len(text) > TRANSCRIPT_CHARS:
+        text = text[:TRANSCRIPT_CHARS] + f"\n… ({len(text) - TRANSCRIPT_CHARS:,} more characters)"
+    line = {"role": role, "at": at if isinstance(at, str) and at else None, "text": text}
+    if note:
+        line["note"] = note
+    return line
+
+
+def _transcript_record(raw):
+    """A message record as a line; None for tool use/results and metadata."""
+    event = json.loads(raw)
+    message = (event.get("message") or event.get("payload") or event) if isinstance(event, dict) else None
+    if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
+        return None
+    content = message.get("content")
+    text = content if isinstance(content, str) else "\n".join(
+        block.get("text", "") for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") in TEXT_BLOCKS and isinstance(block.get("text"), str))
+    if not text.strip():
+        return None
+    return _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
+
+
+def _json_fragment(raw):
+    raw = re.sub(r"\\(?:u[0-9a-fA-F]{0,3})?$", "", raw)  # an escape cut by the head
+    try:
+        return json.loads('"' + raw + '"')
+    except ValueError:
+        return raw
+
+
+def _transcript_preview(head, tail, size):
+    """A record too large to parse: role, time and first text from its head
+    (Claude writes the timestamp last, so the tail is searched too)."""
+    text = head.decode("utf-8", "replace")
+    role = re.search(r'"role"\s*:\s*"(\w+)"', text)
+    if not role or role.group(1) not in ("user", "assistant"):
+        return None
+    content = re.compile(r'"content"\s*:\s*([\["])').search(text, role.end())
+    if not content:
+        return None
+    if content.group(1) == "[":
+        block = re.compile(r'"type"\s*:\s*"(\w+)"').search(text, content.end())
+        if not block or block.group(1) not in TEXT_BLOCKS:
+            return None  # a tool result or tool call, however large, is not a message
+        body = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)(")?').search(text, content.end())
+    else:
+        body = re.compile(r'((?:[^"\\]|\\.)*)(")?').match(text, content.end())
+    if not body:
+        return None
+    value = _json_fragment(body.group(1))
+    if not body.group(2) and len(value) <= TRANSCRIPT_CHARS:
+        value += "\n…"
+    stamp = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
+    first = stamp.search(text)
+    last = stamp.findall(tail.decode("utf-8", "replace"))
+    meta = bool(re.search(r'"isMeta"\s*:\s*true', text) or re.search(rb'"isMeta"\s*:\s*true', tail))
+    return _transcript_line(role.group(1), first.group(1) if first else last[-1] if last else None, value,
+                            meta or None, note=f"Preview of a {max(1, round(size / 1024)):,} KiB record")
+
+
+def _record_start(read, position, budget):
+    """The offset just after the newline before ``position`` (0 at the file's
+    start), scanning back at most ``budget`` bytes: (offset or None, scanned)."""
+    scanned = 0
+    while position > 0 and scanned < budget:
+        at = max(0, position - TRANSCRIPT_CHUNK)
+        chunk = read(at, position - at)
+        scanned += len(chunk)
+        cut = chunk.rfind(b"\n")
+        if cut >= 0:
+            return at + cut + 1, scanned
+        position = at
+    return (0, scanned) if position == 0 else (None, scanned)
+
+
+def transcript_page(home, name, end=None):
+    """An explicit user read, tail-first (v0.24): the messages before ``end``
+    (None = the file's end), newest page first, at record boundaries."""
+    def empty(note, size=None):
+        return {"lines": [], "note": note, "start": None, "end": None, "size": size, "older": None, "newer": False}
+
+    path, note = _transcript_path(home, name)
+    if path is None:
+        return empty(note)
     try:
         with path.open("rb") as stream:
-            size = stream.seek(0, 2)
-            stream.seek(min(offset, size))
-            data = stream.read(TASK_LIMIT)
+            def read(at, count):
+                stream.seek(at)
+                return stream.read(count)
+            return _transcript_page(read, stream.seek(0, 2), end)
     except OSError:
-        return {"lines": [], "note": "Transcript could not be read.", "next": None}
-    end = len(data)
+        return empty("Transcript could not be read.")
+
+
+def _unfound_record():
+    return _transcript_line("notification", None, "An oversized transcript record continues before this point; "
+                            "Older keeps looking for its start.", None,
+                            note="Record start not found within the read limit")
+
+
+def _transcript_page(read, size, end):
+    end = max(0, min(end, size)) if type(end) is int else size
+    scanned = 0
     note = None
-    if offset + end < size:
-        boundary = data.rfind(b"\n")
-        if boundary >= 0:
-            end = boundary + 1
-        else:
-            note = "An oversized transcript record was skipped within this page's read limit."
-    lines = []
-    for raw in data[:end].splitlines():
+    lines = []  # newest first
+    if end and read(end - 1, 1) != b"\n":
+        # A trailing partial line at EOF is still being written; any other
+        # end is moved back to the record boundary before it.
+        found, scanned = _record_start(read, end, TRANSCRIPT_SCAN + TRANSCRIPT_RECORD_EXTRA)
+        if found is None:
+            start = end - scanned
+            return {"lines": [_unfound_record()], "note": None, "start": start, "end": end, "size": size, "older": start or None,
+                    "newer": end < size}
+        end = found
+    cursor, pending = end, b""  # pending: bytes [cursor, cursor + len) of a record whose start is unknown
+    count = text = 0
+    start = None
+    malformed = False
+
+    def take(raw, length, tail=None):
+        nonlocal count, text, malformed
+        if not raw.strip():
+            return False
         try:
-            event = json.loads(raw)
-            message = event.get("message") or event.get("payload") or event
-            role = message.get("role")
-            content = message.get("content")
-            if role not in ("user", "assistant"):
+            line = (_transcript_preview(raw[:TRANSCRIPT_CHUNK], raw[-4096:] if tail is None else tail, length)
+                    if length > TRANSCRIPT_CHUNK else _transcript_record(raw))
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            # RecursionError: a deeply nested record must cost its line, not the page.
+            malformed = True
+            return False
+        if line is None:
+            return False  # tool use/results and metadata are skipped, not counted
+        lines.append(line)
+        count += 1
+        text += len(line["text"].encode("utf-8"))
+        return count >= TRANSCRIPT_MESSAGES or text >= TRANSCRIPT_TEXT
+
+    while start is None and cursor > 0 and scanned < TRANSCRIPT_SCAN:
+        at = max(0, cursor - TRANSCRIPT_CHUNK)
+        chunk = read(at, cursor - at)
+        scanned += len(chunk)
+        cut = chunk.find(b"\n") if at else -1
+        if at and cut < 0:
+            pending, cursor = chunk + pending, at
+            if len(pending) <= TRANSCRIPT_CHUNK:
                 continue
-            text = content if isinstance(content, str) else "\n".join(
-                block.get("text", "") for block in (content or []) if isinstance(block, dict)
-                and block.get("type") in ("text", "input_text", "output_text"))
-            if text:
-                stamp = event.get("timestamp") or ""
-                lines.append({"role": role, "at": stamp, "text": text})
-        except (ValueError, TypeError, AttributeError):
-            note = "Some transcript records could not be displayed within this page's read limit."
-    return {"lines": lines, "note": note, "next": offset + end if offset + end < size else None,
-            "offset": offset, "bytes": len(data)}
+            # A record larger than a chunk: find its start within the page's
+            # scan budget plus a one-record allowance, then preview its head.
+            record_end, tail = cursor + len(pending), pending[-4096:]
+            found, used = _record_start(read, cursor, max(0, TRANSCRIPT_SCAN - scanned) + TRANSCRIPT_RECORD_EXTRA)
+            scanned += used
+            if found is None:
+                start = cursor - used
+                lines.append(_unfound_record())
+                break
+            cursor, pending = found, b""
+            if take(read(found, TRANSCRIPT_CHUNK), record_end - found, tail):
+                start = found
+            continue
+        body = chunk[cut + 1:] + pending
+        base = at + cut + 1
+        pending, cursor = (chunk[:cut + 1] if at else b""), at
+        records, position = [], base
+        for raw in body.split(b"\n")[:-1]:
+            records.append((position, raw))
+            position += len(raw) + 1
+        for offset, raw in reversed(records):
+            if take(raw, len(raw) + 1):
+                start = offset
+                break
+    if start is None:
+        start = cursor + len(pending)
+    if malformed:
+        note = "Some transcript records could not be parsed."
+    elif not lines and start:
+        note = f"No messages in the {scanned // 1024:,} KiB read; Older continues further back."
+    lines.reverse()
+    return {"lines": lines, "note": note, "start": start, "end": end, "size": size,
+            "older": start if start > 0 else None, "newer": end < size}
 
 
 DETAIL_CHARS = 6000
@@ -984,7 +1400,9 @@ def main():
             raise ValueError("snapshot request must be an object")
         if isinstance(request.get("transcript"), dict):
             target = request["transcript"]
-            result = {"transcript": transcript_page(args.home, target.get("pair"), target.get("offset", 0))}
+            result = {"transcript": transcript_page(args.home, target.get("pair"), target.get("end"))}
+        elif isinstance(request.get("current"), dict):
+            result = {"current": current_turn(args.home, request["current"].get("pair"), request.get("cache"))}
         elif isinstance(request.get("tool"), dict):
             target = request["tool"]
             result = {"tool": tool_detail(args.home, target.get("pair"), target.get("tag"), target.get("sub"))}

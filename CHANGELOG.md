@@ -4,6 +4,65 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pairs pane controls** (pane 0.3.0). Each card has a **Message** box that
+  sends to the pair with `pair_send_async(steer=True)`, prefixed
+  `[From the user via the Pairs pane, not your manager]`. It joins a running
+  send from this session as a steer, or else queues as a normal send. The pane
+  shows which, with the task id. Busy cards also have an **Interrupt**
+  (`pair_stop` with no options) that needs a second click within 3 s. The
+  confirm says when the stop may become a hard one: on a Claude pair, an
+  interrupt not acknowledged within 3 s, or a follow-up not yet taken in; on
+  a Codex pair any stop ends the running exec. It refuses if the running turn
+  changed since the first click, and re-asks if the turn was steered
+  meanwhile. After each action the pane adds a note to the manager session's
+  next request (`session.append`). The note gives the task id and whether the
+  send was steered or queued, and it never starts a turn. The pane never
+  clears, forgets, rewinds, force-stops, drains a queue or overrides anything.
+- The server writes one `[HH:MM:SS] [send <task id>] <preview>` line to the
+  pair's main.log for each delivered send (warm runtime, one-shot override and
+  Codex), so the pane's activity list shows what was sent. A send that fails
+  before delivery writes none. For warm-runtime and Codex sends the line falls
+  inside that turn's `pair_poll(with_turn_log=True)` log. A one-shot override
+  turn has no log range of its own; its line is written when the process
+  ends, stamped with its start time.
+
+### Fixed
+
+- Pairs pane transcripts open at the newest message, not the first page of
+  the file (often the creation probe, with the newest message dozens of pages
+  in). **Older** / **Newer** / **Latest** page by records, and tool-only
+  stretches are skipped instead of showing empty pages. Records larger than a
+  page show a preview instead of "could not be displayed". Notifications and
+  reminders injected as user rows are labelled as such. The view at
+  **Latest** keeps refreshing.
+- The pane's "working on" line is accurate. It used to show the oldest running
+  task's first sentence, which could be a queued send, the original brief of a
+  steered turn, or self-woken boilerplate. It now follows the pair's open turn:
+  - a send shows its message, a few lines, expandable;
+  - a self-woken turn shows the background work that woke it and the last
+    real send;
+  - the latest steer shows as "steered ×N";
+  - queued sends are listed separately.
+
+  It shows on collapsed cards too, and a card drops detail from a previous
+  turn.
+- A pair whose only work is queued sends shows as **queued**, not busy.
+- Steers show in the activity list, as do sends and self-woken turn starts.
+  They were unparsed or dropped.
+- A steer's main.log line is one physical line now, capped at 2,000
+  characters. Multi-line steers spread over several lines, and a steer
+  ending in `=== TURN … ===` could be read as the end of the turn when
+  `pair_poll` sliced turn logs. The pane also keeps the end of a log line
+  longer than its 8 KiB tail, which used to leave the activity list blank.
+- A busy pair's last reply is labelled as an interim reply or as the latest
+  reply while a newer turn runs, not as the "previous task".
+- The pane plugin's version is now 0.3.0. 0.2.0 had been reused for two
+  different builds, so an install could keep the older cached copy.
+
 ## [0.23.5] — 2026-12-03
 
 ### Fixed

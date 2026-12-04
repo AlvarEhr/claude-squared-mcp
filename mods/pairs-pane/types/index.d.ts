@@ -3,11 +3,26 @@ export type PairWatch = {
   started_at: string; elapsed_s: number; verified: boolean;
 }
 export type SubAgent = { id: number; type: string; description?: string; status: string; at?: string | null }
+// The turn a busy pair is on: its activity turn, else its newest executing task.
+export type PairTurn = {
+  task_id: string | null; kind: 'send' | 'self_woken' | 'task'; started_at: string | null;
+  message?: string | null;
+  woke_after?: { kind: string; description: string; status: string; ended_at: string | null }[];
+  // message: null when the task file is over the read limit or budget, or gone.
+  last_send?: { task_id: string; message: string | null; at: string | null } | null;
+  steer_count?: number; last_steer?: { at: string | null; preview: string } | null;
+}
+// preview: "" when the task's message could not be read.
+export type QueuedSend = { task_id: string | null; preview: string; at: string | null }
 export type PairRow = {
-  name: string; backend: string; model: string; status: string;
+  name: string; backend: string; model: string;
+  // 'queued': waiting only on undelivered sends, not working.
+  status: string;
   elapsed_s: number | null;
+  turn?: PairTurn | null;
+  queued?: QueuedSend[]; queued_count?: number;
   detail?: { reply: string | null; reply_at: string | null; outcome?: string | null;
-    working_on: string | null; logs: string[]; note: string | null;
+    reply_interim?: boolean; logs: string[]; note: string | null;
     subagents?: SubAgent[]; focus?: { id: number; type: string; description: string; status: string } } | null;
   partial?: boolean;
   compact?: boolean; details_skipped?: boolean;
@@ -21,13 +36,23 @@ export type PairRow = {
 export type PairsView = { rows: PairRow[]; error: string | null; notice: string | null; session: string; home: string; budget_limited?: boolean }
 export type EntryView = { pair: string; key: string; tag: string | null; loading: boolean;
   input?: string; output?: string; language?: string; status?: string | null; note?: string | null }
-export type TranscriptView = { pair: string; offset: number; next: number | null; loading: boolean;
-  lines: { role: string; at: string; text: string }[]; note: string | null }
+export type TranscriptLine = { role: 'user' | 'assistant' | 'notification'; at: string | null; text: string; note?: string }
+// `end` is the page asked for (null = the file's end, refreshed on the timer);
+// `history` the ends of the newer pages left behind by Older, newest last.
+export type TranscriptView = { pair: string; end: number | null; history: (number | null)[]; loading: boolean;
+  lines: TranscriptLine[]; note: string | null; older: number | null; newer: boolean;
+  start?: number; size?: number }
+// A pair card's send box and interrupt, by pair.
+export type ControlView = {
+  composing?: boolean; draft?: string; sending?: boolean;
+  armed?: { steered: boolean } | null; stopping?: boolean;
+  hint?: string | null; reply?: { text: string; error: boolean } | null;
+}
 
 declare module 'claude-code' {
   interface PluginState {
     'pairs-pane': { view: PairsView; all: boolean; expanded: string[]; idle: boolean;
-      replies: string[]; logs: string[]; transcript: TranscriptView | null;
-      entry: EntryView | null; focus: Record<string, number> }
+      replies: string[]; logs: string[]; transcript: Shaped<TranscriptView | null>;
+      entry: EntryView | null; focus: Record<string, number>; controls: Record<string, ControlView> }
   }
 }

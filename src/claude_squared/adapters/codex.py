@@ -54,7 +54,7 @@ from claude_squared.models import (
 )
 from claude_squared.registry import logs_dir
 from claude_squared.process_spawn import hidden_process_kwargs
-from claude_squared.runtime import ToolCounter
+from claude_squared.runtime import ToolCounter, send_log_line
 from claude_squared.tool_details import save_codex_item
 
 
@@ -3068,8 +3068,13 @@ class CodexAdapter(PairAdapter):
         reader = threading.Thread(target=_reader, daemon=True)
         try:
             ts = datetime.now().strftime("%H:%M:%S")
-            _log([f"[{ts}] === CODEX TURN START (pair={spec.name}, model={model_used}, "
-                  f"thread={spec.session_id[:8] if spec.session_id else 'new'}, exe={args[0]}) ==="])
+            # v0.24: a send's line leads its turn (the Pairs pane lists what
+            # was sent); written only once the child is running — a spawn
+            # failure delivered nothing — and through _log, so it sits in the
+            # receipt's line range and a crash replays it with the rest.
+            sent = [send_log_line(task_id, stdin_text or "")] if task_label == "send" and log else []
+            _log(sent + [f"[{ts}] === CODEX TURN START (pair={spec.name}, model={model_used}, "
+                         f"thread={spec.session_id[:8] if spec.session_id else 'new'}, exe={args[0]}) ==="])
             reader.start()
             # Keep supervision independent of on_event: a slow consumer must
             # not delay cancellation or the hard timeout (same as PIPE reader).
