@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
-import type { EntryView, PairRow, PairsView, TranscriptView } from '../types'
-import { localTime } from './time'
+import type { ControlView, EntryView, PairRow, PairTurn, PairsView, TranscriptView } from '../types'
+import { instant, localTime } from './time'
 
 const PANE = 'pairs'
 const view = atom({ plugin: 'pairs-pane', key: 'view' } as const,
@@ -11,10 +11,41 @@ const expanded = atom({ plugin: 'pairs-pane', key: 'expanded' } as const, [] as 
 const idle = atom({ plugin: 'pairs-pane', key: 'idle' } as const, false)
 const replies = atom({ plugin: 'pairs-pane', key: 'replies' } as const, [] as string[])
 const logs = atom({ plugin: 'pairs-pane', key: 'logs' } as const, [] as string[])
-const transcript = atom({ plugin: 'pairs-pane', key: 'transcript' } as const, null as TranscriptView | null)
+// The tag declines an offset-paged view an earlier version stored, which outlives a reload.
+const transcript = atom({ plugin: 'pairs-pane', key: 'transcript' } as const, null as TranscriptView | null,
+  { shape: 'transcript-end-1' })
 const entry = atom({ plugin: 'pairs-pane', key: 'entry' } as const, null as EntryView | null)
 // The sub-agent whose activity a pair's card shows instead of the pair's own, by pair.
 const focus = atom({ plugin: 'pairs-pane', key: 'focus' } as const, {} as Record<string, number>)
+const controls = atom({ plugin: 'pairs-pane', key: 'controls' } as const, {} as Record<string, ControlView>)
+
+// Pane sends carry this so the pair, and anyone reading its log, can tell them
+// from its manager's. Pinned: the server and the pair see these exact words.
+export const PANE_PREFIX = '[From the user via the Pairs pane, not your manager] '
+// pair_send_async names its task on a line of its own: first, or after the reason.
+export const TASK_RE = /^Async task: (\S+)/m
+
+function fromPane(text: string): string {
+  return text.startsWith(PANE_PREFIX) ? `you (pane): ${text.slice(PANE_PREFIX.length)}` : text
+}
+
+function oneLine(text: string, limit: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat
+}
+
+// What a turn is, for telling a new turn from the one a card (or an armed interrupt) saw.
+function turnKey(turn: PairTurn | null | undefined): string {
+  return turn ? `${turn.task_id ?? ''}|${turn.started_at ?? ''}` : ''
+}
+
+// A steer is news only when it came after the turn's own message.
+function steered(turn: PairTurn): boolean {
+  if (!turn.last_steer) return false
+  const steer = instant(turn.last_steer.at)
+  const start = instant(turn.started_at)
+  return steer == null || start == null || steer > start
+}
 
 function tokens(value: number | null | undefined): string {
   if (value == null) return '—'
@@ -60,7 +91,7 @@ function modelLabel(row: PairRow): string {
 }
 
 function foreground(row: PairRow): boolean {
-  return row.status === 'busy' || row.status === 'needs attention' || row.status === 'orphaned'
+  return row.status === 'busy' || row.status === 'queued' || row.status === 'needs attention' || row.status === 'orphaned'
     || row.status === 'crashed' || row.watches.length > 0
 }
 
@@ -73,14 +104,16 @@ function recent(row: PairRow): boolean {
 }
 
 function orderRows(a: PairRow, b: PairRow): number {
-  const group = (row: PairRow) => row.status === 'busy' ? 0 : foreground(row) ? 1 : recent(row) ? 2 : 3
-  return group(a) - group(b) || (group(a) === 2 ? (a.finished_ago_s || 0) - (b.finished_ago_s || 0) : 0)
+  const group = (row: PairRow) => row.status === 'busy' ? 0 : row.status === 'queued' ? 1 : foreground(row) ? 2 : recent(row) ? 3 : 4
+  return group(a) - group(b) || (group(a) === 3 ? (a.finished_ago_s || 0) - (b.finished_ago_s || 0) : 0)
     || a.name.localeCompare(b.name)
 }
 
 function statusLabel(row: PairRow): string {
   if (row.details_skipped) return `${row.status === 'busy' ? 'working · ' : ''}details skipped (budget)`
   if (row.status === 'busy') return `working${row.elapsed_s == null ? '' : ` · ${duration(row.elapsed_s)}`}`
+  // Undelivered sends only: the pair has not started on them.
+  if (row.status === 'queued') return `queued${row.queued_count ? ` · ${row.queued_count}` : ''}`
   if (interrupted(row.status) || interrupted(row.outcome)) {
     const at = localTime(row.finished_at)
     return `${interrupted(row.status) ? row.status : row.outcome}${at ? ` · ${at}` : ''}`
@@ -121,15 +154,18 @@ function replyHeading(row: PairRow): string {
   const d = row.detail!
   const at = localTime(d.reply_at)
   if (interrupted(d.outcome)) return `No reply (turn ${d.outcome})${at ? ` · ${at}` : ''}`
-  // A busy pair's last reply belongs to the task before the one now running.
-  if (row.status === 'busy') return `Previous task done${at ? ` · ${at}` : ''} · next task running`
+  // A busy pair's last reply is not the running turn's: either that turn's own
+  // interim answer (background work continued) or an earlier turn's.
+  if (row.status === 'busy') return d.reply_interim ? `Interim reply${at ? ` · ${at}` : ''} · background work continued`
+    : `Latest reply${at ? ` · ${at}` : ''} · a newer turn is running`
   return `Latest reply${at ? ` · ${at}` : ''}`
 }
 
-// A brief's opening, short enough for one caption line.
-function brief(message: string): string {
-  const first = message.split(/(?<=[.!?])\s/)[0]
-  return first.length > 140 ? `${first.slice(0, 139)}…` : first
+// A turn's message as a card shows it collapsed: a few lines, never a wall.
+function excerpt(message: string): string {
+  const lines = message.split('\n')
+  const head = lines.slice(0, 3).join('\n')
+  return head.length > 300 ? `${head.slice(0, 299)}…` : lines.length > 3 ? `${head} …` : head
 }
 
 // The first lines of a markdown reply, closing a code fence the cut left open.
@@ -157,6 +193,11 @@ function tidy(text: string): string {
 const SUB_LABEL = String.raw`(?:\[sub-agent(?: #\d+)?\]\s*)?`
 const TAG_RE = new RegExp(String.raw`^(?:\[\d\d:\d\d:\d\d\]\s*)?` + SUB_LABEL + String.raw`\[(T-\d+|toolu_\w+)\]`)
 const LAUNCH_RE = new RegExp(String.raw`^(?:\[(\d\d:\d\d):\d\d\]\s*)?` + SUB_LABEL + String.raw`(?:\[T-\d+\]\s*)?\[(->|<-) sub-agent #(\d+)(?:: ([^\]]+))?(?: returned)?\]\s*(?:launching:\s*)?([\s\S]*)$`)
+// The server's own lines (claude-squared 0.24): "[steer <uuid>] message" when a
+// message joined the running turn, "[send <task_id>] preview" when a send's turn
+// opened, and the self-woken banner. Ids are bookkeeping; the words are the news.
+const MARK_RE = new RegExp(String.raw`^(?:\[(\d\d:\d\d):\d\d\]\s*)?` + SUB_LABEL + String.raw`(?:\[T-\d+\]\s*)?\[(steer|send) [^\]\s]+\]\s*([\s\S]*)$`)
+const WOKE_RE = /^(?:\[(\d\d:\d\d):\d\d\]\s*)?=== SELF-WOKEN TURN \(/
 const LINE_RE = new RegExp(String.raw`^(?:\[(\d\d:\d\d):\d\d\]\s*)?` + SUB_LABEL + String.raw`(?:\[(?:T-\d+|toolu_\w+)\]\s*)?(?:\[(?:sub-)?([a-z_]+(?::[a-z_]+)?)( ERR)?\]\s*)?([\s\S]*)$`)
 
 export function parseLog(line: string): LogEntry {
@@ -166,6 +207,13 @@ export function parseLog(line: string): LogEntry {
 }
 
 function parseRaw(line: string): LogEntry {
+  const woke = WOKE_RE.exec(line)
+  if (woke) return { at: woke[1] || '', kind: 'woke', text: 'resumed on its own after background work', dim: true }
+  const mark = MARK_RE.exec(line)
+  if (mark) {
+    const [, at = '', kind = 'send', body = ''] = mark
+    return kind === 'steer' ? { at, kind, text: fromPane(body), color: 'permission' } : { at, kind, text: fromPane(body) }
+  }
   const launch = LAUNCH_RE.exec(line)
   if (launch) {
     const [, at = '', arrow, id, type, body = ''] = launch
@@ -203,6 +251,14 @@ let scheduled: (() => void) | undefined
 let pending = false
 // Set by open, cleared by close and session end: whether a drawing may restart reads.
 let wanted = false
+// Bumped by session end only: a send or interrupt still in flight then must not
+// write its outcome into the cleared view. Closing the pane does not bump it.
+let epoch = 0
+// Synchronous guards: an atom read is async, so a quick second Enter or click
+// would pass a check made through one.
+const sending = new Set<string>()
+const stopping = new Set<string>()
+const arms = new Map<string, { key: string; cancel: () => void }>()
 
 function requestRefresh($: EngineInterface) {
   if (!active) return
@@ -242,8 +298,9 @@ async function refresh($: EngineInterface) {
     const details = (await read($, expanded)).filter(name => previousView.rows.some(row => row.name === name
       && (showAll || row.watches.some(w => w.session_id === session)) && (foreground(row) || recent(row))))
     const page = await read($, transcript)
-    if (page && !page.loading) return
-    const request = page ? { transcript: { pair: page.pair, offset: page.offset } }
+    // The newest page follows the pair as it works; an older page stays put.
+    if (page && !page.loading && page.end !== null) return
+    const request = page ? { transcript: { pair: page.pair, end: page.end } }
       : { session, all: showAll, expanded: details, cache: readerCache, focus: await read($, focus) }
     const result = await $.process.run([
       String(options.python || 'python'), '-B', `${$.plugin.root}/read_pairs.py`, '--home', home,
@@ -254,8 +311,11 @@ async function refresh($: EngineInterface) {
     const data = JSON.parse(result.stdout)
     if (page) {
       if (!data.transcript) throw new Error('Transcript unavailable.')
+      const got = data.transcript
+      // `end` stays the page asked for: the reader's own end is a number even at Latest.
       if (active && generation === currentGeneration) await update($, transcript, current => current?.pair === page.pair
-        && current.offset === page.offset ? { ...current, ...data.transcript, loading: false } : current)
+        && current.end === page.end ? { ...current, lines: got.lines || [], note: got.note ?? null, older: got.older ?? null,
+          newer: !!got.newer, start: got.start, size: got.size, loading: false } : current)
       return
     }
     if (!Array.isArray(data.rows)) throw new Error('The pair reader returned an invalid snapshot.')
@@ -266,7 +326,8 @@ async function refresh($: EngineInterface) {
         // that could not be refreshed must never retain an old physical tail.
         detail: row.detail || (!details.includes(row.name) && previousView.home === home
           ? previousView.rows.find(old => old.name === row.name && old.finished_at === row.finished_at
-            && old.status === row.status && old.outcome === row.outcome)?.detail : null) }))
+            && old.status === row.status && old.outcome === row.outcome && turnKey(old.turn) === turnKey(row.turn))?.detail
+          : null) }))
       const snapshot = { rows, error: data.error || null, notice: data.notice || null, session, home,
         budget_limited: !!data.budget_limited }
       scopeCache[String(showAll)] = snapshot
@@ -326,9 +387,36 @@ async function toggleMore($: EngineInterface, name: string, kind: 'reply' | 'log
   else await update($, logs, value => value.includes(name) ? value.filter(item => item !== name) : [...value, name])
 }
 
-async function openTranscript($: EngineInterface, name: string, offset = 0) {
-  await update($, transcript, () => ({ pair: name, offset, next: null, loading: true, lines: [], note: null }))
+const PAGE = { loading: true, lines: [], note: null, older: null, newer: false } as const
+
+// Opens at the newest messages, where the pair's work is.
+async function openTranscript($: EngineInterface, name: string) {
+  await update($, transcript, () => ({ pair: name, end: null, history: [], ...PAGE, lines: [] }))
   requestRefresh($)
+}
+
+// Older pushes the page left behind so Newer can walk back; Latest forgets the walk.
+async function pageTranscript($: EngineInterface, to: 'older' | 'newer' | 'latest') {
+  await update($, transcript, page => {
+    if (!page) return page
+    if (to === 'older' && page.older != null) return { ...page, ...PAGE, lines: [], end: page.older, history: [...page.history, page.end] }
+    if (to === 'newer' && page.history.length) return { ...page, ...PAGE, lines: [],
+      end: page.history[page.history.length - 1] ?? null, history: page.history.slice(0, -1) }
+    if (to === 'latest') return { ...page, ...PAGE, lines: [], end: null, history: [] }
+    return page
+  })
+  requestRefresh($)
+}
+
+// A one-off reader request beside the snapshot queue (a tool call's detail,
+// the interrupt's re-check); the snapshot's own reads stay one at a time.
+async function readOnce($: EngineInterface, request: unknown): Promise<any> {
+  const home = cacheHome || String(options.claudeHome || '') || await $.env.get('CLAUDE_HOME')
+    || `${await $.env.get('USERPROFILE') || await $.env.get('HOME')}/.claude`
+  const result = await $.process.run([String(options.python || 'python'), '-B', `${$.plugin.root}/read_pairs.py`, '--home', home],
+    { timeoutMs: 5000, stdin: JSON.stringify(request) })
+  if (result.exitCode !== 0 || result.isStdoutTruncated) throw new Error('the pair reader failed')
+  return JSON.parse(result.stdout)
 }
 
 // One activity entry open at a time; a tool call's full input and output
@@ -340,11 +428,7 @@ async function toggleEntry($: EngineInterface, pair: string, key: string, tag: s
   if (!tag) return
   let detail: Partial<EntryView> = { note: 'Detail unavailable.' }
   try {
-    const home = cacheHome || String(options.claudeHome || '') || await $.env.get('CLAUDE_HOME')
-      || `${await $.env.get('USERPROFILE') || await $.env.get('HOME')}/.claude`
-    const result = await $.process.run([String(options.python || 'python'), '-B', `${$.plugin.root}/read_pairs.py`, '--home', home],
-      { timeoutMs: 5000, stdin: JSON.stringify({ tool: { pair, tag, ...(sub == null ? {} : { sub }) } }) })
-    if (result.exitCode === 0 && !result.isStdoutTruncated) detail = JSON.parse(result.stdout).tool || detail
+    detail = (await readOnce($, { tool: { pair, tag, ...(sub == null ? {} : { sub }) } })).tool || detail
   } catch { /* the note above stands */ }
   await update($, entry, value => value?.pair === pair && value.key === key ? { ...value, ...detail, loading: false } : value)
 }
@@ -364,6 +448,108 @@ async function focusSub($: EngineInterface, pair: string, id: number | null) {
 async function closeTranscript($: EngineInterface) {
   await update($, transcript, () => null)
   requestRefresh($)
+}
+
+// A card's control state; a write from a call that outlived its session is dropped.
+async function setControl($: EngineInterface, name: string, change: (value: ControlView) => ControlView, since = epoch) {
+  if (since !== epoch) return
+  await update($, controls, value => ({ ...value, [name]: change(value[name] || {}) }))
+}
+
+function replyText(result: { content?: { type: string; text?: string }[] }): string {
+  return (result.content || []).filter(block => block.type === 'text' && block.text).map(block => block.text).join('\n').trim()
+}
+
+// The manager reads this at its next request; it starts no turn. One line per
+// reply line, and no doubled full stop where a reply line ends a sentence.
+function joined(reply: string): string {
+  return reply.split('\n').map(line => line.trim()).filter(Boolean).join(' · ').replace(/\.$/, '')
+}
+
+export function sendNote(name: string, text: string, reply: string): string {
+  const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
+  const task = TASK_RE.exec(reply)?.[1]
+  return `The user messaged pair ${name} from the Pairs pane: «${quoted}». Server reply: ${joined(reply)}. `
+    + `No watch armed; ${task ? `pair_poll('${task}') for its reply.` : 'the reply named no task.'}`
+}
+
+// Tells the manager what the person did behind its back. Never gated on the
+// pane: closing it mid-call must not lose the note.
+function tellManager($: EngineInterface, text: string) {
+  void $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => {})
+}
+
+async function toggleCompose($: EngineInterface, name: string) {
+  await setControl($, name, value => ({ ...value, composing: !value.composing, hint: null }))
+}
+
+async function sendMessage($: EngineInterface, name: string, value: string) {
+  const text = value.trim()
+  if (!text) { await setControl($, name, current => ({ ...current, hint: 'Type a message first; nothing was sent.' })); return }
+  if (sending.has(name)) return
+  sending.add(name)
+  const since = epoch
+  try {
+    await setControl($, name, current => ({ ...current, sending: true, hint: null, reply: null }), since)
+    let reply = ''
+    let ok = false
+    try {
+      const result = await $.mcp.call('pair', 'pair_send_async', { name, message: PANE_PREFIX + text, steer: true })
+      ok = !result.isError
+      reply = replyText(result) || (ok ? 'Sent.' : 'The send failed.')
+    } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+    // Success closes the box, which drops the typed text; a failure keeps it to retry.
+    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: reply, error: false } }
+      : { ...current, sending: false, draft: value, reply: { text: reply, error: true } }, since)
+    if (ok) tellManager($, sendNote(name, text, reply))
+  } finally { sending.delete(name) }
+}
+
+// First click arms for three seconds and remembers the turn it saw; the second
+// stops it only if that turn is still the one running (pair_stop names no task).
+async function interrupt($: EngineInterface, row: PairRow) {
+  const name = row.name
+  if (stopping.has(name)) return
+  const arm = arms.get(name)
+  if (!arm) {
+    if (!row.turn) return
+    const since = epoch
+    const armed = { key: turnKey(row.turn), cancel: () => {} }
+    const timer = $.clock.after(3000, () => {
+      if (arms.get(name) !== armed) return
+      arms.delete(name)
+      void setControl($, name, value => ({ ...value, armed: null }), since)
+    })
+    armed.cancel = () => timer.cancel()
+    arms.set(name, armed)
+    await setControl($, name, value => ({ ...value, armed: { steered: (row.turn!.steer_count || 0) > 0 }, hint: null }))
+    return
+  }
+  arms.delete(name)
+  arm.cancel()
+  stopping.add(name)
+  const since = epoch
+  try {
+    await setControl($, name, value => ({ ...value, armed: null, stopping: true, hint: null }), since)
+    let abort: string | null = null
+    try {
+      const now = (await readOnce($, { current: { pair: name } })).current
+      if (now?.status !== 'busy') abort = `Not interrupted: ${name} is ${now?.status || 'not found'} now.`
+      else if (turnKey(now.turn) !== arm.key) abort = `Not interrupted: ${name} moved on to another turn since the click.`
+    } catch (error) {
+      abort = `Not interrupted: could not re-check ${name} (${error instanceof Error ? error.message : String(error)}).`
+    }
+    if (abort) { await setControl($, name, value => ({ ...value, stopping: false, hint: abort }), since); return }
+    let reply = ''
+    let ok = false
+    try {
+      const result = await $.mcp.call('pair', 'pair_stop', { name })
+      ok = !result.isError
+      reply = replyText(result) || (ok ? 'Stopped.' : 'The interrupt failed.')
+    } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+    await setControl($, name, value => ({ ...value, stopping: false, reply: { text: reply, error: !ok } }), since)
+    if (ok) tellManager($, `The user interrupted ${name} from the Pairs pane: ${joined(reply)}.`)
+  } finally { stopping.delete(name) }
 }
 
 export const register: Register = (on, configured) => {
@@ -386,6 +572,9 @@ export const register: Register = (on, configured) => {
   on('session.end', async ($, e, next) => {
     wanted = false
     stopPolling()
+    epoch++
+    for (const arm of arms.values()) arm.cancel()
+    arms.clear()
     readerCache = {}
     scopeCache = {}
     await update($, expanded, () => [])
@@ -396,12 +585,13 @@ export const register: Register = (on, configured) => {
     await update($, transcript, () => null)
     await update($, entry, () => null)
     await update($, focus, () => ({}))
+    await update($, controls, () => ({}))
     await update($, view, () => ({ rows: [], error: null, notice: null, session: '', home: '' }))
     return next(e)
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Input } = $.ui.resolve(e)
     const resolved = $.ui.resolve(e) as unknown as Record<string, any>
     const desktop = e.surface !== 'terminal'
     const Svg = desktop ? resolved.Svg : undefined
@@ -423,22 +613,34 @@ export const register: Register = (on, configured) => {
     const page = await read($, transcript)
     const opened = await read($, entry)
     const focused = await read($, focus)
+    const control = await read($, controls)
     // A pane opened before any surface attached stopped polling; the first
     // drawing after a surface places it starts the reads again.
     if (wanted && !cancel) { start($); requestRefresh($) }
     if (page) return <Box flexDirection="column" gap={1}>
       <Box gap={1}>
         <Button key="back" label="‹ Pairs" onPress={() => { void closeTranscript($) }} />
-        {page.offset > 0 && <Button key="transcript-first" label="Start" dimColor onPress={() => { void openTranscript($, page.pair) }} />}
-        {page.next !== null && <Button key="transcript-next" label="Next page" dimColor onPress={() => { void openTranscript($, page.pair, page.next!) }} />}
+        {page.older != null && <Button key="transcript-older" label="Older" dimColor onPress={() => { void pageTranscript($, 'older') }} />}
+        {page.history.length > 0 && <Button key="transcript-newer" label="Newer" dimColor onPress={() => { void pageTranscript($, 'newer') }} />}
+        {page.end !== null && <Button key="transcript-latest" label="Latest" dimColor onPress={() => { void pageTranscript($, 'latest') }} />}
       </Box>
       <Text {...heading} {...semi}>{page.pair}</Text>
+      <Text {...cap} dimColor>{page.end === null ? 'Newest messages · updates as the pair works' : 'Earlier messages'}</Text>
       {page.loading && <Text dimColor>Loading transcript…</Text>}
       {page.note && <Text dimColor>{page.note}</Text>}
-      {!page.loading && page.lines.length === 0 && !page.note && <Text dimColor>No messages on this page.</Text>}
-      {page.lines.map(line => <Box flexDirection="column" marginTop={1}>
-        <Text {...cap} dimColor {...semi}>{line.role} · {localTime(line.at)}</Text><Text wrap="wrap">{line.text}</Text>
-      </Box>)}
+      {!page.loading && page.lines.length === 0 && !page.note && <Text dimColor>No messages here.</Text>}
+      {page.lines.map((line, index) => {
+        // Who wrote it: the manager, the person through this pane, the pair,
+        // or the harness (notifications, reminders), which is no one's words.
+        const pane = line.role === 'user' && line.text.startsWith(PANE_PREFIX)
+        const who = line.role === 'assistant' ? 'pair' : line.role === 'notification' ? 'notification' : pane ? 'you (pane)' : 'manager'
+        const dim = line.role === 'notification'
+        return <Box key={`line-${index}`} flexDirection="column" marginTop={1}>
+          <Text {...cap} dimColor {...semi}>{who}{line.at ? ` · ${localTime(line.at)}` : ''}</Text>
+          <Text wrap="wrap" dimColor={dim}>{pane ? line.text.slice(PANE_PREFIX.length) : line.text}</Text>
+          {line.note && <Text {...cap} dimColor>{line.note}</Text>}
+        </Box>
+      })}
     </Box>
     const rows = current.rows.filter(row => showAll || row.watches.some(w => w.session_id === current.session)).sort(orderRows)
     const skipped = rows.filter(row => row.details_skipped)
@@ -522,6 +724,61 @@ export const register: Register = (on, configured) => {
       </Box>
     }
 
+    // What the pair is on now, on every busy card: the running turn's message,
+    // or what woke it; the latest steer; and what waits behind it.
+    const working = (row: PairRow) => {
+      const turn = row.status === 'busy' ? row.turn : null
+      const queued = row.queued || []
+      const total = Math.max(row.queued_count || 0, queued.length)
+      if (!turn && queued.length === 0) return null
+      const line = (text: string, extra: Record<string, unknown> = {}) =>
+        <Text {...cap} dimColor wrap="truncate-end" {...extra}>{text}</Text>
+      const parts: any[] = []
+      if (turn?.kind === 'self_woken') {
+        const [first, ...rest] = turn.woke_after || []
+        const what = first ? [first.kind, first.description].filter(Boolean).join(' · ') : 'background work'
+        parts.push(line(`↳ self-woken after ${oneLine(what, 160)}${rest.length ? ` (+${rest.length} more)` : ''}`, { italic: true }))
+        if (turn.last_send) parts.push(line(`last send: ${oneLine(fromPane(turn.last_send.message), 200)}`))
+      } else if (turn) {
+        const message = turn.message ? fromPane(turn.message) : null
+        const short = message ? excerpt(message) : null
+        const full = moreLogs.includes(`${row.name}#turn`)
+        parts.push(message
+          ? <Text {...cap} italic dimColor wrap="wrap">↳ {full ? message : short}</Text>
+          : line(`↳ ${turn.kind}${turn.task_id ? ` ${turn.task_id.slice(0, 8)}` : ''} · message not readable`, { italic: true }))
+        if (message && short !== message) parts.push(<Button key={`turn-more-${row.name}`} plain dimColor
+          label={full ? 'less' : 'more'} onPress={() => { void toggleMore($, `${row.name}#turn`, 'log') }} />)
+      }
+      if (turn && steered(turn)) {
+        const at = localTime(turn.last_steer!.at)
+        parts.push(line(`steered ×${turn.steer_count || 1}${at ? ` · ${at}` : ''} · ${oneLine(fromPane(turn.last_steer!.preview), 200)}`,
+          { color: 'permission', dimColor: false }))
+      }
+      queued.forEach((item, index) => parts.push(line(
+        `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${oneLine(fromPane(item.preview), 200)}`)))
+      if (total > queued.length) parts.push(line(`+${total - queued.length} more queued`))
+      return <Box flexDirection="column" minWidth={0}>{parts}</Box>
+    }
+
+    // The send box, the interrupt's confirm, and what the server said back.
+    const controlsOf = (row: PairRow) => {
+      const c = control[row.name] || {}
+      // Only another session watches it: that manager hears nothing from here.
+      const foreign = row.watches.length > 0 && row.watches.every(w => w.session_id !== current.session)
+      return <Box flexDirection="column" minWidth={0}>
+        {c.armed && c.armed.steered && <Text {...cap} color="warning" wrap="wrap">
+          A follow-up message may not have been taken in yet: interrupting now hard-stops the runtime and discards it.</Text>}
+        {c.composing && <Input key={`send-${row.name}`} placeholder={`Message ${row.name}`} submitLabel={c.sending ? 'sending…' : 'send'}
+          {...(c.draft != null ? { value: c.draft } : {})} onSubmit={value => { void sendMessage($, row.name, value) }} />}
+        {c.composing && foreign && <Text {...cap} dimColor wrap="wrap">
+          Another session manages this pair: it gets no note of this, and the message queues behind its work unless that session's server runs the turn.</Text>}
+        {c.sending && <Text {...cap} dimColor>Sending…</Text>}
+        {c.stopping && <Text {...cap} dimColor>Checking the turn, then interrupting…</Text>}
+        {c.hint && <Text {...cap} color="warning" wrap="wrap">{c.hint}</Text>}
+        {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : undefined} dimColor={!c.reply.error}>{c.reply.text}</Text>}
+      </Box>
+    }
+
     const card = (row: PairRow) => {
       const open = details.includes(row.name)
       const d = row.detail
@@ -544,12 +801,17 @@ export const register: Register = (on, configured) => {
           {row.watches.length > 0 && <Text {...cap} dimColor>{watchLabel(row, current.session)}</Text>}
         </Box>
         {!desktop && knownContext(row) && <Text color={contextColor(row)}>{contextBar(row)}</Text>}
-        {row.status === 'busy' && d?.working_on && <Text {...cap} italic dimColor wrap="truncate-end">↳ {brief(d.working_on)}</Text>}
-        <Box gap={2}>
+        {working(row)}
+        <Box gap={2} flexWrap="wrap">
           <Button key={`detail-${row.name}`} plain dimColor label={open ? '▾ Hide details' : '▸ Details'}
             onPress={() => { void toggleDetail($, row.name) }} />
           <Button key={`transcript-${row.name}`} plain dimColor label="Transcript" onPress={() => { void openTranscript($, row.name) }} />
+          <Button key={`message-${row.name}`} plain dimColor label={control[row.name]?.composing ? 'Cancel message' : 'Message'}
+            onPress={() => { void toggleCompose($, row.name) }} />
+          {row.status === 'busy' && row.turn && <Button key={`interrupt-${row.name}`} plain dimColor={!control[row.name]?.armed}
+            label={control[row.name]?.armed ? 'Confirm interrupt' : 'Interrupt'} onPress={() => { void interrupt($, row) }} />}
         </Box>
+        {controlsOf(row)}
         {open && <Box flexDirection="column" gap={1} marginBottom={1}>
           {!d && <Text {...cap} dimColor>Loading reply and activity…</Text>}
           {d && <Box flexDirection="column" gap={1}>
@@ -592,7 +854,8 @@ export const register: Register = (on, configured) => {
         {current.error && <Box marginTop={1}><Text color="error">{current.error}</Text></Box>}
         {!current.error && rows.length === 0 && <Box marginTop={1}><Text dimColor>{showAll ? 'No pairs found.' : 'No recorded waits for this session. Choose All to see running pairs. Enable auto-watch on a current server to track waits here.'}</Text></Box>}
         {section('Working', prominent.filter(row => row.status === 'busy'))}
-        {section('Needs attention', prominent.filter(row => row.status !== 'busy' && foreground(row)))}
+        {section('Queued', prominent.filter(row => row.status === 'queued'))}
+        {section('Needs attention', prominent.filter(row => row.status !== 'busy' && row.status !== 'queued' && foreground(row)))}
         {section('Recently finished', prominent.filter(row => row.status !== 'busy' && !foreground(row)))}
         {skipped.map(row => <Box key={`skipped-${row.name}`} gap={1} marginTop={1}>
           <Text {...semi}>{row.name}</Text><Text {...cap} dimColor>{modelLabel(row)} · {statusLabel(row)}</Text>
