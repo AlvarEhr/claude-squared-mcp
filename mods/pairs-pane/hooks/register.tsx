@@ -483,12 +483,42 @@ export function sendOutcome(reply: string): SendOutcome {
   return { task, steered: false, reason: reason ? oneLine(reason, 300) : null }
 }
 
+// pair_send_async's "Not steered" reasons (runtime.steer / server.py, pinned
+// in tests/test_steer.py) in a few words for the pane's one line; the note to
+// the manager keeps the full text. Some reasons cover several cases, which the
+// card's last snapshot tells apart: "no send from this MCP server is running"
+// is an idle pair, a self-woken turn, or a send this server did not start.
+export type SendContext = { kind?: string | null; busy?: boolean; queued?: boolean }
+
+// What the card showed, for a reason the server words the same for several
+// cases: a running send this server can't join, another kind of turn, a busy
+// pair with no turn (background work or a pending wake), sends already queued.
+function whyQueued(context: SendContext): string {
+  if (context.kind === 'self_woken') return 'self-woken turn'
+  if (context.busy && context.kind === 'send') return 'busy with a send it cannot join'
+  if (context.busy && context.kind) return 'pair busy'
+  if (context.busy) return 'between turns, background running'
+  if (context.queued) return 'behind queued sends'
+  return 'pair idle'
+}
+
+export function shortReason(reason: string, context: SendContext = {}): string {
+  if (/^no send from this MCP server is running/.test(reason)) return whyQueued(context)
+  if (/^this MCP server has no warm runtime/.test(reason)) return whyQueued(context)
+  if (/^Codex pairs/.test(reason)) return 'Codex'
+  if (/has not confirmed steering support/.test(reason)) return 'first turn'
+  if (/is being stopped/.test(reason)) return 'turn being stopped'
+  if (/maximum of 64 messages/.test(reason)) return 'follow-up limit reached'
+  if (/no longer alive/.test(reason)) return 'runtime gone'
+  return reason.split(/[:;(]/)[0]?.trim() || reason
+}
+
 // The pane's own line for a successful send.
-export function sendLine(reply: string): string {
+export function sendLine(reply: string, context: SendContext = {}): string {
   const { task, steered, reason } = sendOutcome(reply)
-  if (steered) return `Steered into the running turn${task ? ` · task ${task}` : ''}`
+  if (steered) return `Steered into the running turn${task ? ` · task ${task.slice(0, 8)}` : ''}`
   if (!task) return 'Sent; the reply named no task.'
-  return `Queued as task ${task}${reason ? ` · not steered: ${reason}` : ''}`
+  return `Queued as task ${task.slice(0, 8)}${reason ? ` · ${shortReason(reason, context)}` : ''}`
 }
 
 export function sendNote(name: string, text: string, reply: string): string {
@@ -500,7 +530,7 @@ export function sendNote(name: string, text: string, reply: string): string {
     : 'It joined the running turn as a follow-up; any watch on that turn still applies.')
   if (!task) return `${head}The reply named no task.`
   return head + (reason ? `Not steered (${reason}); queued as task ${task}.` : `Queued as task ${task}.`)
-    + ` No watch armed for it; pair_poll('${task}') for its reply.`
+    + ` pair_poll('${task}') for its reply (the auto-watch hook reports it if this session has one).`
 }
 
 // Tells the manager what the person did behind its back. Closing the pane
@@ -523,6 +553,11 @@ async function sendMessage($: EngineInterface, name: string, value: string) {
   const since = epoch
   try {
     await setControl($, name, current => ({ ...current, sending: true, hint: null, reply: null }), since)
+    // What the card showed when the person sent: it names the case behind a
+    // reason the server words the same for several (see shortReason).
+    const shown = (await read($, view)).rows.find(row => row.name === name)
+    const context: SendContext = {
+      kind: shown?.turn?.kind ?? null, busy: shown?.status === 'busy', queued: shown?.status === 'queued' }
     let reply = ''
     let ok = false
     try {
@@ -531,7 +566,7 @@ async function sendMessage($: EngineInterface, name: string, value: string) {
       reply = replyText(result) || (ok ? 'Sent.' : 'The send failed.')
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     // Success closes the box, which drops the typed text; a failure keeps it to retry.
-    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: sendLine(reply), error: false } }
+    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: sendLine(reply, context), error: false } }
       : { ...current, sending: false, draft: value, reply: { text: reply, error: true } }, since)
     if (ok) tellManager($, sendNote(name, text, reply), since)
     // A steer moves the card's steer count, which an armed interrupt checks.
@@ -678,11 +713,13 @@ export const register: Register = (on, configured) => {
         {page.end !== null && <Button key="transcript-latest" label="Latest" dimColor onPress={() => { void pageTranscript($, 'latest') }} />}
       </Box>
       <Text {...heading} {...semi}>{page.pair}</Text>
-      <Text {...cap} dimColor>{page.end === null ? 'Newest messages · updates as the pair works' : 'Earlier messages'}</Text>
+      <Text {...cap} dimColor>{page.end === null ? 'Newest first · updates as the pair works' : 'Earlier messages · newest first'}</Text>
       {page.loading && <Text dimColor>Loading transcript…</Text>}
       {page.note && <Text dimColor>{page.note}</Text>}
       {!page.loading && page.lines.length === 0 && !page.note && <Text dimColor>No messages here.</Text>}
-      {page.lines.map((line, index) => {
+      {/* Newest first, like the activity list: the latest message is on top
+          without scrolling, and Older continues below the page's oldest. */}
+      {page.lines.slice().reverse().map((line, index) => {
         // Who wrote it: the manager, the person through this pane, the pair,
         // or the harness (notifications, reminders), which is no one's words.
         const body = typeof line.text === 'string' ? line.text : ''
@@ -847,12 +884,18 @@ export const register: Register = (on, configured) => {
       return <Box key={`row-${row.name}`} flexDirection="column" marginTop={1} paddingX={1} minWidth={0} overflow="hidden"
         borderStyle="round" borderDimColor={row.status !== 'busy'} borderColor={row.status === 'busy' ? 'claude' : undefined}>
         <Box justifyContent="space-between" gap={1}>
-          <Box gap={1} alignItems="center" flexShrink={1} minWidth={0}>
+          {/* The name keeps its width: the status gives way four times faster and
+              wraps (a long "finished … (just now)" once cut the name to
+              "pane..."), the model label shrinks first; a name truncates only
+              below ~16 columns. */}
+          <Box key={`head-${row.name}`} gap={1} alignItems="center" flexShrink={1} minWidth={Math.min(row.name.length, 16) + 3}>
             {indicator(row)}
             <Text {...semi} wrap="truncate-end">{row.name}</Text>
-            <Text {...cap} dimColor wrap="truncate-end">{modelLabel(row)}</Text>
+            <Box flexShrink={1} minWidth={0}><Text {...cap} dimColor wrap="truncate-end">{modelLabel(row)}</Text></Box>
           </Box>
-          <Text {...cap} {...num} color={statusColor(row)} dimColor={!statusColor(row)}>{statusLabel(row)}</Text>
+          <Box key={`status-${row.name}`} flexShrink={4} minWidth={10} justifyContent="flex-end">
+            <Text {...cap} {...num} color={statusColor(row)} dimColor={!statusColor(row)} wrap="wrap">{statusLabel(row)}</Text>
+          </Box>
         </Box>
         <Box justifyContent="space-between" gap={1} flexWrap="wrap">
           {knownContext(row)
