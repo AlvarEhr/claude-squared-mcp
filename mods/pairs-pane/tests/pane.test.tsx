@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { PANE_PREFIX, TASK_RE, parseLog, sendLine, sendNote } from '../hooks/register'
+import { PANE_PREFIX, TASK_RE, parseLog, sendLine, sendNote, shortReason } from '../hooks/register'
 import { localTime } from '../hooks/time'
 
 const PANE = {
@@ -700,7 +700,7 @@ test('the async-task handle is read from either reply layout, and the note quote
   expect(TASK_RE.exec('No handle here')).toBeNull()
   const note = sendNote('scout', 'x'.repeat(600), 'Async task: 77aa\nscout: Luna; something new')
   expect(note).toBe(`The user messaged pair scout from the Pairs pane: «${'x'.repeat(499)}…». Queued as task 77aa. `
-    + `No watch armed for it; pair_poll('77aa') for its reply.`)
+    + `pair_poll('77aa') for its reply (the auto-watch hook reports it if this session has one).`)
 })
 
 test('notes and the pane line say steered or queued (and why), never the hook config the reply reports', async () => {
@@ -710,16 +710,42 @@ test('notes and the pane line say steered or queued (and why), never the hook co
   expect(sendLine(steered)).toBe('Steered into the running turn · task 6f1e2d3c')
   const queued = queuedReply('77aa-01', COLD)
   expect(sendNote('scout', 'Also the docs', queued)).toBe('The user messaged pair scout from the Pairs pane: «Also the docs». '
-    + `Not steered (${COLD}); queued as task 77aa-01. No watch armed for it; pair_poll('77aa-01') for its reply.`)
-  expect(sendLine(queued)).toBe(`Queued as task 77aa-01 · not steered: ${COLD}`)
+    + `Not steered (${COLD}); queued as task 77aa-01. pair_poll('77aa-01') for its reply (the auto-watch hook reports it if this session has one).`)
+  expect(sendLine(queued)).toBe('Queued as task 77aa-01 · pair idle')
+  expect(sendLine(queued, { busy: true })).toBe('Queued as task 77aa-01 · another session runs it')
   const codex = queuedReply('88cc', 'Codex pairs cannot be steered yet', 'Codex completion notification armed')
-  expect(sendLine(codex)).toBe('Queued as task 88cc · not steered: Codex pairs cannot be steered yet')
+  expect(sendLine(codex)).toBe('Queued as task 88cc · Codex')
   expect(sendLine('Async task: 99dd\nscout: Luna; auto-watch hook armed')).toBe('Queued as task 99dd')
   expect(sendNote('scout', 'hi', 'Done.')).toBe('The user messaged pair scout from the Pairs pane: «hi». The reply named no task.')
   for (const reply of [steered, queued, codex]) {
-    expect(sendNote('scout', 'hi', reply)).not.toMatch(/auto-watch|completion notification|claude-opus/)
+    // The note names the hook in its own words (it may report the reply), never the server's config line.
+    expect(sendNote('scout', 'hi', reply)).not.toMatch(/auto-watch hook armed|completion notification|claude-opus/)
     expect(sendLine(reply)).not.toMatch(/auto-watch|completion notification|claude-opus/)
   }
+})
+
+test('the pane line shortens each server reason and the task id; the note keeps the full reason', async () => {
+  // The reasons exactly as runtime.steer / server.py word them (pinned in tests/test_steer.py).
+  const IDLE = 'no send from this MCP server is running on the pair: it is idle, or in a self-woken turn '
+    + '(one it started itself when background work finished)'
+  const cases: [string, Record<string, unknown>, string][] = [
+    [IDLE, {}, 'pair idle'],
+    [IDLE, { kind: 'self_woken', busy: true }, 'self-woken turn'],
+    [IDLE, { kind: 'send', busy: true }, 'another session runs it'],
+    [COLD, {}, 'pair idle'],
+    [COLD, { kind: 'send', busy: true }, 'another session runs it'],
+    ['Codex pairs cannot be steered yet', {}, 'Codex'],
+    ['this runtime has not confirmed steering support yet (the first turn after each start cannot be steered)', {}, 'first turn'],
+    ['the running turn is being stopped', {}, 'turn being stopped'],
+    ["the running turn already holds the CLI's maximum of 64 messages (the original plus 63 follow-ups)", {}, 'follow-up limit reached'],
+    ["the pair's runtime is no longer alive", {}, 'runtime gone'],
+    ['some new reason: with detail (and more)', {}, 'some new reason'],
+  ]
+  for (const [reason, context, short] of cases) expect(shortReason(reason, context)).toBe(short)
+  const reply = queuedReply('0123456789abcdef', IDLE)
+  expect(sendLine(reply, { kind: 'self_woken', busy: true })).toBe('Queued as task 01234567 · self-woken turn')
+  expect(sendNote('scout', 'hi', reply)).toContain(`Not steered (${IDLE}); queued as task 0123456789abcdef.`)
+  expect(sendLine(steeredReply('0123456789abcdef'))).toBe('Steered into the running turn · task 01234567')
 })
 
 test('busy cards say what the turn is on, collapsed too; queued-only pairs are not working', async ($, on) => {
@@ -820,6 +846,10 @@ test('the transcript opens at the newest messages, follows them, and pages Older
   expect(requests.at(-1)?.transcript).toEqual({ pair: 'scout', end: null })
   const time = localTime(at)
   const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+  // Newest first, like the activity list: the reader's oldest-first page is drawn reversed.
+  expect(texts).toContain('Newest first · updates as the pair works')
+  expect(texts.indexOf('Done.')).toBeLessThan(texts.indexOf('stop after this file'))
+  expect(texts.indexOf('stop after this file')).toBeLessThan(texts.indexOf('Run the tests'))
   expect(texts).toContain(`manager · ${time}`)
   expect(texts).toContain(`you (pane) · ${time}`)
   expect(texts).toContain('stop after this file')
@@ -926,7 +956,24 @@ test('a send finishing after the pane closed still tells the manager', async ($,
   await clock.advance(1000)
   expect(session.appended().map(item => (item.message.content[0] as any).text)).toEqual([
     'The user messaged pair scout from the Pairs pane: «Wrap up». Not steered (Codex pairs cannot be steered yet); '
-    + `queued as task 99bb. No watch armed for it; pair_poll('99bb') for its reply.`])
+    + `queued as task 99bb. pair_poll('99bb') for its reply (the auto-watch hook reports it if this session has one).`])
+  await ui.unmount()
+})
+
+test('the card header keeps the name: the status shrinks first and wraps', async ($, on) => {
+  // The kit draws no widths, so this pins the layout props that give the name
+  // priority (a long "finished … (just now)" once cut a name to "pane...").
+  const clock = base(on)
+  reader(on, () => ({ rows: [{ ...row('a-pair-with-a-long-name', 'manager-session'), status: 'idle',
+    finished_at: '2026-10-26T20:30:00Z', finished_ago_s: 5 }] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const head = await ui.find({ key: 'head-a-pair-with-a-long-name' })
+  const status = await ui.find({ key: 'status-a-pair-with-a-long-name' })
+  expect(head?.props.minWidth).toBe(19)
+  expect(status?.props.flexShrink).toBeGreaterThan(head?.props.flexShrink)
+  expect((await ui.find({ type: 'Text', text: /finished .* \(just now\)/ }))?.props.wrap).toBe('wrap')
   await ui.unmount()
 })
 

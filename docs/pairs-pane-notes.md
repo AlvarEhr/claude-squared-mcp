@@ -171,7 +171,11 @@ stopped. User rows that are injected (any leading `<tag>` such as
 `<task-notification>` or `<system-reminder>`, "Another Claude session sent a
 message", "[Request interrupted", "Caveat:", `isMeta`) are role
 `notification`. The mod keeps its own Newer stack, because `newer` is only
-`end < size`. Log timestamps are already local (runtime.py's
+`end < size`. Pages are drawn newest first (the reader's oldest-first lines
+reversed). 0.3.0 drew them oldest first, so the newest message sat out of
+view at the bottom of the page. The newest-first order was chosen over a
+`$.ui.scroll` to the end, which would have needed care not to yank a reader
+on every refresh. Log timestamps are already local (runtime.py's
 datetime.now); ISO reply/transcript times are formatted locally in the mod.
 
 Recovery and pane skip watch JSON older than the seven-day hook timeout by
@@ -253,12 +257,19 @@ override or cwd.
   with the prefix `[From the user via the Pairs pane, not your manager] `.
   Empty text is refused client-side; a second submit while one is in flight is
   ignored (Input/Button have no `disabled` prop in 2.1.335). The pane parses
-  the reply and shows only the task id and the outcome:
+  the reply and shows the outcome with the task id (first 8 chars):
   - steered: "Follow-up written to the running Claude turn";
   - queued: "Not steered: <reason>. Instead it was queued as a normal send".
 
-  tests/test_steer.py pins both phrases. The server's "auto-watch hook armed"
-  reflects the hook config, not the caller, so it is never shown. A success
+  tests/test_steer.py pins both phrases. A queued send's reason is shortened
+  (`shortReason`): "pair idle", "self-woken turn", "another session runs it",
+  "Codex", "first turn", "turn being stopped", "follow-up limit reached" or
+  "runtime gone", else its first clause. Two server reasons cover several
+  cases ("no send from this MCP server is running": idle, self-woken, or a send
+  this server did not start; "no warm runtime": cold, or another session's).
+  The card's last snapshot (turn kind, busy) picks the case. The server's
+  "auto-watch hook armed" reflects the hook config, not the caller, so it is
+  never shown. A success
   closes the box (the only reliable way to clear an Input); a failure keeps
   the text.
 - **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s and
@@ -273,13 +284,14 @@ override or cwd.
   kills the exec (the thread stays). Sends and interrupts request a refresh.
 - **Notes**: after a successful send or interrupt, a `type: "user"`
   `$.session.append` row tells the manager. A steer says it joined the
-  manager's task and any watch on that task still applies. A queued send says
-  no watch is armed for its task and gives the `pair_poll`. The model reads
+  manager's task and any watch on that task still applies. A queued send gives
+  the full reason and the `pair_poll`, and says the auto-watch hook reports
+  the reply if this session has one. The model reads
   the note at its next request, and it never starts a turn. Closing the pane
   mid-call still delivers it; a session end (clear/resume) meanwhile drops it.
 
-Pane sends are expected not to arm the auto-watch hook (`mcp.call` raises
-`mcp.call`, not `tool.call`). The server's reply text may still say "auto-watch
-hook armed", because `_format_async_handle` reads the hook config, not the
-caller (the pane no longer shows that text). Verify live that no watch record
-appears.
+Verified live 2026-12-05 (Desktop, pane 0.3.0): a pane
+`$.mcp.call("pair", "pair_send_async", …)` does fire the session's PostToolUse
+auto-watch hook, and the hook reported the pane-sent task's reply to the
+manager. The 0.3.0 design had expected `mcp.call` to bypass `tool.call` hooks,
+which is why its note said "No watch armed".

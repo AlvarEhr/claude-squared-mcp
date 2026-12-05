@@ -757,8 +757,9 @@ Replies initially show 12 lines. Timestamps use the local time zone for each
 date, including DST; naive task timestamps are interpreted as UTC. Interrupted
 turns show **orphaned**, **failed**, **stopped**, or **crashed** and **No reply**,
 instead of treating an error message as a reply. Log lines follow physical file
-order across days. **Transcript** opens at the newest messages, with
-**Older** / **Newer** / **Latest** pages. Tool-only stretches are skipped,
+order across days. **Transcript** shows the newest messages first (the
+latest on top). **Older** continues further back, and **Newer** / **Latest**
+return toward the newest. Tool-only stretches are skipped,
 oversized records are previewed, and injected notifications are labelled. At
 **Latest** it keeps refreshing. Compressed/unavailable transcripts are
 reported, never restored.

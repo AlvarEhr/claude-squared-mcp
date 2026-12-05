@@ -8,11 +8,13 @@ All notable changes to this project are documented here. Format follows
 
 ### Added
 
-- **Pairs pane controls** (pane 0.3.0). Each card has a **Message** box that
+- **Pairs pane controls** (pane 0.3.1). Each card has a **Message** box that
   sends to the pair with `pair_send_async(steer=True)`, prefixed
   `[From the user via the Pairs pane, not your manager]`. It joins a running
   send from this session as a steer, or else queues as a normal send. The pane
-  shows which, with the task id. Busy cards also have an **Interrupt**
+  shows which in one short line: the task id and, when queued, why in a few
+  words ("pair idle", "self-woken turn", "another session runs it", "Codex",
+  "first turn" …). Busy cards also have an **Interrupt**
   (`pair_stop` with no options) that needs a second click within 3 s. The
   confirm says when the stop may become a hard one: on a Claude pair, an
   interrupt not acknowledged within 3 s, or a follow-up not yet taken in; on
@@ -20,7 +22,10 @@ All notable changes to this project are documented here. Format follows
   changed since the first click, and re-asks if the turn was steered
   meanwhile. After each action the pane adds a note to the manager session's
   next request (`session.append`). The note gives the task id and whether the
-  send was steered or queued, and it never starts a turn. The pane never
+  send was steered or queued (with the server's full reason), and it never
+  starts a turn. A pane send fires the session's auto-watch hook like the
+  manager's own sends, so a queued send's reply is reported if this session
+  has the hook. The pane never
   clears, forgets, rewinds, force-stops, drains a queue or overrides anything.
 - The server writes one `[HH:MM:SS] [send <task id>] <preview>` line to the
   pair's main.log for each delivered send (warm runtime, one-shot override and
@@ -32,9 +37,11 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
-- Pairs pane transcripts open at the newest message, not the first page of
-  the file (often the creation probe, with the newest message dozens of pages
-  in). **Older** / **Newer** / **Latest** page by records, and tool-only
+- Pairs pane transcripts show the newest messages first, newest at the top
+  like the activity list, instead of the file's first page (often the creation
+  probe, with the newest message dozens of pages in). **Older** continues
+  further back, and **Newer** / **Latest** return toward the newest. Pages
+  break on record boundaries, and tool-only
   stretches are skipped instead of showing empty pages. Records larger than a
   page show a preview instead of "could not be displayed". Notifications and
   reminders injected as user rows are labelled as such. The view at
@@ -51,6 +58,9 @@ All notable changes to this project are documented here. Format follows
   It shows on collapsed cards too, and a card drops detail from a previous
   turn.
 - A pair whose only work is queued sends shows as **queued**, not busy.
+- A card's status text ("idle · finished 10:59 (just now)") no longer
+  truncates the pair's name. The status shrinks and wraps first, and a name is
+  cut only below about 16 columns.
 - Steers show in the activity list, as do sends and self-woken turn starts.
   They were unparsed or dropped.
 - A steer's main.log line is one physical line now, capped at 2,000
@@ -60,7 +70,7 @@ All notable changes to this project are documented here. Format follows
   longer than its 8 KiB tail, which used to leave the activity list blank.
 - A busy pair's last reply is labelled as an interim reply or as the latest
   reply while a newer turn runs, not as the "previous task".
-- The pane plugin's version is now 0.3.0. 0.2.0 had been reused for two
+- The pane plugin's version is now 0.3.1. 0.2.0 had been reused for two
   different builds, so an install could keep the older cached copy.
 
 ## [0.23.5] — 2026-12-03
