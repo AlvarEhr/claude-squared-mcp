@@ -488,13 +488,23 @@ export function sendOutcome(reply: string): SendOutcome {
 // the manager keeps the full text. Some reasons cover several cases, which the
 // card's last snapshot tells apart: "no send from this MCP server is running"
 // is an idle pair, a self-woken turn, or a send this server did not start.
-export type SendContext = { kind?: string | null; busy?: boolean }
+export type SendContext = { kind?: string | null; busy?: boolean; queued?: boolean }
+
+// What the card showed, for a reason the server words the same for several
+// cases: a running send this server can't join, another kind of turn, a busy
+// pair with no turn (background work or a pending wake), sends already queued.
+function whyQueued(context: SendContext): string {
+  if (context.kind === 'self_woken') return 'self-woken turn'
+  if (context.busy && context.kind === 'send') return 'busy with a send it cannot join'
+  if (context.busy && context.kind) return 'pair busy'
+  if (context.busy) return 'between turns, background running'
+  if (context.queued) return 'behind queued sends'
+  return 'pair idle'
+}
 
 export function shortReason(reason: string, context: SendContext = {}): string {
-  if (/^no send from this MCP server is running/.test(reason)) {
-    return context.kind === 'self_woken' ? 'self-woken turn' : context.busy ? 'busy with a send it cannot join' : 'pair idle'
-  }
-  if (/^this MCP server has no warm runtime/.test(reason)) return context.busy ? 'busy with a send it cannot join' : 'pair idle'
+  if (/^no send from this MCP server is running/.test(reason)) return whyQueued(context)
+  if (/^this MCP server has no warm runtime/.test(reason)) return whyQueued(context)
   if (/^Codex pairs/.test(reason)) return 'Codex'
   if (/has not confirmed steering support/.test(reason)) return 'first turn'
   if (/is being stopped/.test(reason)) return 'turn being stopped'
@@ -546,7 +556,8 @@ async function sendMessage($: EngineInterface, name: string, value: string) {
     // What the card showed when the person sent: it names the case behind a
     // reason the server words the same for several (see shortReason).
     const shown = (await read($, view)).rows.find(row => row.name === name)
-    const context: SendContext = { kind: shown?.turn?.kind ?? null, busy: shown?.status === 'busy' }
+    const context: SendContext = {
+      kind: shown?.turn?.kind ?? null, busy: shown?.status === 'busy', queued: shown?.status === 'queued' }
     let reply = ''
     let ok = false
     try {
@@ -882,7 +893,7 @@ export const register: Register = (on, configured) => {
             <Text {...semi} wrap="truncate-end">{row.name}</Text>
             <Box flexShrink={1} minWidth={0}><Text {...cap} dimColor wrap="truncate-end">{modelLabel(row)}</Text></Box>
           </Box>
-          <Box key={`status-${row.name}`} flexShrink={4} minWidth={0} justifyContent="flex-end">
+          <Box key={`status-${row.name}`} flexShrink={4} minWidth={10} justifyContent="flex-end">
             <Text {...cap} {...num} color={statusColor(row)} dimColor={!statusColor(row)} wrap="wrap">{statusLabel(row)}</Text>
           </Box>
         </Box>

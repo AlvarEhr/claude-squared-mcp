@@ -267,9 +267,12 @@ override or cwd.
   "runtime gone", else its first clause. Two server reasons cover several
   cases ("no send from this MCP server is running": idle, self-woken, or a send
   this server did not start; "no warm runtime": cold, or another session's).
-  The card's last snapshot (turn kind, busy) picks the case. The server's
-  "auto-watch hook armed" reflects the hook config, not the caller, so it is
-  never shown. A success
+  The card's last snapshot (turn kind, busy, queued) picks the case: a send
+  it can't join, another kind of turn ("pair busy"), no turn while background
+  work runs ("between turns, background running"), or sends already waiting
+  ("behind queued sends"). The server's "auto-watch hook armed" is not shown:
+  the pane prints its own line (the hook does fire for pane sends, verified
+  live 2026-12-05). A success
   closes the box (the only reliable way to clear an Input); a failure keeps
   the text.
 - **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s and

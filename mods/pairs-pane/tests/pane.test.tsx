@@ -712,7 +712,7 @@ test('notes and the pane line say steered or queued (and why), never the hook co
   expect(sendNote('scout', 'Also the docs', queued)).toBe('The user messaged pair scout from the Pairs pane: «Also the docs». '
     + `Not steered (${COLD}); queued as task 77aa-01. pair_poll('77aa-01') for its reply (the auto-watch hook reports it if this session has one).`)
   expect(sendLine(queued)).toBe('Queued as task 77aa-01 · pair idle')
-  expect(sendLine(queued, { busy: true })).toBe('Queued as task 77aa-01 · busy with a send it cannot join')
+  expect(sendLine(queued, { kind: 'send', busy: true })).toBe('Queued as task 77aa-01 · busy with a send it cannot join')
   const codex = queuedReply('88cc', 'Codex pairs cannot be steered yet', 'Codex completion notification armed')
   expect(sendLine(codex)).toBe('Queued as task 88cc · Codex')
   expect(sendLine('Async task: 99dd\nscout: Luna; auto-watch hook armed')).toBe('Queued as task 99dd')
@@ -732,6 +732,9 @@ test('the pane line shortens each server reason and the task id; the note keeps 
     [IDLE, {}, 'pair idle'],
     [IDLE, { kind: 'self_woken', busy: true }, 'self-woken turn'],
     [IDLE, { kind: 'send', busy: true }, 'busy with a send it cannot join'],
+    [IDLE, { kind: 'task', busy: true }, 'pair busy'],
+    [IDLE, { kind: null, busy: true }, 'between turns, background running'],
+    [IDLE, { queued: true }, 'behind queued sends'],
     [COLD, {}, 'pair idle'],
     [COLD, { kind: 'send', busy: true }, 'busy with a send it cannot join'],
     ['Codex pairs cannot be steered yet', {}, 'Codex'],
