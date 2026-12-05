@@ -492,9 +492,9 @@ export type SendContext = { kind?: string | null; busy?: boolean }
 
 export function shortReason(reason: string, context: SendContext = {}): string {
   if (/^no send from this MCP server is running/.test(reason)) {
-    return context.kind === 'self_woken' ? 'self-woken turn' : context.busy ? 'another session runs it' : 'pair idle'
+    return context.kind === 'self_woken' ? 'self-woken turn' : context.busy ? 'busy with a send it cannot join' : 'pair idle'
   }
-  if (/^this MCP server has no warm runtime/.test(reason)) return context.busy ? 'another session runs it' : 'pair idle'
+  if (/^this MCP server has no warm runtime/.test(reason)) return context.busy ? 'busy with a send it cannot join' : 'pair idle'
   if (/^Codex pairs/.test(reason)) return 'Codex'
   if (/has not confirmed steering support/.test(reason)) return 'first turn'
   if (/is being stopped/.test(reason)) return 'turn being stopped'

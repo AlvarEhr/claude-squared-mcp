@@ -13,7 +13,7 @@ All notable changes to this project are documented here. Format follows
   `[From the user via the Pairs pane, not your manager]`. It joins a running
   send from this session as a steer, or else queues as a normal send. The pane
   shows which in one short line: the task id and, when queued, why in a few
-  words ("pair idle", "self-woken turn", "another session runs it", "Codex",
+  words ("pair idle", "self-woken turn", "busy with a send it cannot join", "Codex",
   "first turn" …). Busy cards also have an **Interrupt**
   (`pair_stop` with no options) that needs a second click within 3 s. The
   confirm says when the stop may become a hard one: on a Claude pair, an

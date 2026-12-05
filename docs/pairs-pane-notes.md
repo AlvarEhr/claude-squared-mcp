@@ -262,7 +262,7 @@ override or cwd.
   - queued: "Not steered: <reason>. Instead it was queued as a normal send".
 
   tests/test_steer.py pins both phrases. A queued send's reason is shortened
-  (`shortReason`): "pair idle", "self-woken turn", "another session runs it",
+  (`shortReason`): "pair idle", "self-woken turn", "busy with a send it cannot join",
   "Codex", "first turn", "turn being stopped", "follow-up limit reached" or
   "runtime gone", else its first clause. Two server reasons cover several
   cases ("no send from this MCP server is running": idle, self-woken, or a send
