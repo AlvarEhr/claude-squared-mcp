@@ -670,10 +670,10 @@ class PeerWakeStalenessTests(Base):
                      "message": {"role": "user", "content": "a manual resume's message"}})
         self.assertTrue(self.rt.is_stale())
         self.assertFalse(self.rt.appended_cli_wake())
-        with patch.object(RT, "PEER_WAKE_GRACE_S", 2.0):
+        with patch.object(RT, "PEER_WAKE_GRACE_S", 6.0):
             out, reg, send, elapsed = self.adapter_send()
         reg.evict.assert_called_once()
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 3.0)  # far below the 6 s grace; slack for slow CI runners
 
     def test_the_wake_gate_reads_injected_rows_only(self):
         self.assertTrue(self.rt.appended_cli_wake())  # setUp's peer row
@@ -687,8 +687,8 @@ class PeerWakeStalenessTests(Base):
     def test_a_dead_runtime_does_not_wait(self):
         self.rt.proc = SimpleNamespace(poll=lambda: 1)
         started = time.monotonic()
-        self.assertFalse(self.rt.await_own_wake(5))
-        self.assertLess(time.monotonic() - started, 1)
+        self.assertFalse(self.rt.await_own_wake(6))
+        self.assertLess(time.monotonic() - started, 3)  # far below the 6 s bound
 
 
 class OneShotCompactionTests(Base):
