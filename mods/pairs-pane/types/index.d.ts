@@ -36,7 +36,7 @@ export type PairRow = {
 export type PairsView = { rows: PairRow[]; error: string | null; notice: string | null; session: string; home: string; budget_limited?: boolean }
 export type EntryView = { pair: string; key: string; tag: string | null; loading: boolean;
   input?: string; output?: string; language?: string; status?: string | null; note?: string | null }
-export type TranscriptLine = { role: 'user' | 'assistant' | 'notification'; at: string | null; text: string; note?: string }
+export type TranscriptLine = { role: 'user' | 'assistant' | 'notification'; at: string | null; text: string; note?: string; label?: string }
 // `end` is the page asked for (null = the file's end, refreshed on the timer);
 // `history` the ends of the newer pages left behind by Older, newest last.
 export type TranscriptView = { pair: string; end: number | null; history: (number | null)[]; loading: boolean;

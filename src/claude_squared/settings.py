@@ -104,6 +104,10 @@ class PairDefaults(BaseModel):
     # v0.23: advisory on send acks/completion notices for ALL pairs. None =
     # 0.40 of the window; 0 disables. Does not change wait.py's alert threshold.
     context_advisory_at: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    # v0.25: append a one-time note to a Claude pair's pair_send_async message
+    # telling it how to SendMessage this server's manager session mid-turn
+    # (manager_messages). None = on; False = never. Applies to ALL pairs.
+    manager_messages: bool | None = None
 
     @field_validator("interim_triage")
     @classmethod

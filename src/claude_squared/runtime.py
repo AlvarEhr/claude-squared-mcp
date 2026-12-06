@@ -40,7 +40,7 @@ from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_p
 from claude_squared.errors import CLIError, CommandTimeout, ServerShuttingDown, TaskStopped
 from claude_squared import activity as _activity
 from claude_squared import async_tasks as _async_tasks
-from claude_squared import claude_handoff, process_identity
+from claude_squared import claude_handoff, manager_messages, process_identity
 from claude_squared.models import SPAWN_PINNED_FIELDS, AsyncTaskState, PairSpec
 from claude_squared.registry import claude_home, logs_dir
 from claude_squared.process_spawn import hidden_process_kwargs
@@ -123,6 +123,23 @@ def is_conversation_row(row: object) -> bool:
 # a few hundred bytes each, but background sub-agents write one per API
 # response (CLI 2.1.332), so hours of them between two sends add up.
 _BOOKKEEPING_SCAN_LIMIT = 8 * 1024 * 1024
+
+# 2026-12-06: how long a send that finds the session file changed waits for
+# this runtime's reader to announce a self-woken turn before treating the
+# write as foreign (PairRuntime.await_own_wake). A peer message wakes an idle
+# pair with a JSONL row that lands before the turn's first stdout event.
+PEER_WAKE_GRACE_S = 2.0
+_PEER_WAKE_POLL_S = 0.05
+# A result refused as not the send's own while the send's frame read "queued"
+# is handed to the send after all once the frame is still queued and the CLI
+# has emitted nothing for this long (PairRuntime._release_quiet_hold). Probe
+# 2026-12-06: a queued frame starts within ~1 s of the previous result.
+HELD_QUIET_RELEASE_S = 30.0
+# Put on a send's result (SendResult.notes) whenever its reply may be another
+# turn's: a held result released to it, or a result that consumed only its
+# steer while its own message was still queued.
+ATTRIBUTION_NOTE = ("This reply may belong to another turn: {reason}. This send's own message "
+                    "may still run, and its reply would then arrive as a self-woken turn.")
 
 
 def _claude_executable() -> str:
@@ -555,6 +572,23 @@ class TurnLogScope:
         self.steer_error: str | None = None
         self.steer_stop_done = threading.Event()
         self.steer_stop_outcome: str | None = None
+        # v0.25 result attribution (the "millisecond race at send entry"): a
+        # self-woken turn the CLI started just before it took our frame ends
+        # FIRST, and its result used to be taken as this send's reply. The
+        # uuid of the frame send() wrote (None for a scope no send() opened:
+        # no check then), every uuid written into this turn (that one plus
+        # its steers), the latest command_lifecycle state of the send's own
+        # frame, and the latest result judged NOT this turn's, kept so the
+        # lifecycle "completed" safety net can still hand send() a reply.
+        self.payload_uuid: str | None = None
+        self.own_uuids: set[str] = set()
+        self.payload_state: str | None = None
+        self.held_result: dict[str, Any] | None = None
+        self.held_at: float | None = None  # monotonic, when held_result was set
+        # A top-level init/assistant/user event arrived since the hold: a
+        # turn is running ahead of our frame, so the quiet release waits for
+        # its result (which re-holds) instead of firing on its silence.
+        self.turn_seen_since_hold = False
 
 
 class PairRuntime:
@@ -721,6 +755,9 @@ class PairRuntime:
         # the second as its reply.
         self._stale_notices: list[str] = []
         self._assistant_since_result = False
+        # Monotonic time of the reader's latest stdout line, whatever it was:
+        # the quiet clock for a refused result (_release_quiet_hold).
+        self._last_event_at = 0.0
         # v0.16.0: monotonic time of the latest sign that a self-woken turn is
         # starting with no scope open yet — a background completion, or a
         # system:init after this runtime's first result (CLI 2.1.280 emits
@@ -981,6 +1018,27 @@ class PairRuntime:
             except ValueError:
                 return None
         return rows
+
+    def appended_cli_wake(self) -> bool:
+        """True when the rows appended since the watermark include a user row
+        the CLI injected itself (claude_handoff._is_cli_injected: origin.kind
+        ``peer`` or ``task-notification``, the shapes seen in real transcripts
+        on 2026-12-06), the row an idle pair's self-woken turn starts with.
+        Decides only WHETHER a send waits for this runtime's reader to
+        announce that turn (ClaudeAdapter.send, PEER_WAKE_GRACE_S), never
+        whether the runtime is kept: an unreadable or unknown shape answers
+        False and the send respawns at once, as before."""
+        try:
+            rows = self._appended_rows(self._jsonl_path.stat().st_size)
+        except OSError:
+            return False
+        for row in rows or ():
+            if isinstance(row, dict) and row.get("type") == "user":
+                message = row.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if claude_handoff._is_cli_injected(row, content):  # noqa: SLF001
+                    return True
+        return False
 
     def appended_conversation(self) -> bool:
         """v0.23.4: True when what was appended since the watermark holds a
@@ -1447,6 +1505,7 @@ class PairRuntime:
         line = raw_line.strip()
         if not line:
             return None
+        self._last_event_at = time.monotonic()
         try:
             ev = json.loads(line)
         except Exception:
@@ -1462,6 +1521,12 @@ class PairRuntime:
         # kept working for 10 min after a result with no init in between).
         ev_type = ev.get("type")
         top_level = not ev.get("parent_tool_use_id")
+        if top_level and (ev_type in ("assistant", "user")
+                          or (ev_type == "system" and ev.get("subtype") == "init")):
+            with self._scope_lock:
+                scope = self._current_scope
+                if scope is not None and scope.held_result is not None:
+                    scope.turn_seen_since_hold = True
         if top_level:
             served = ((ev.get("message") or {}).get("model") if ev_type == "assistant"
                       else ev.get("model") if ev_type == "system" and ev.get("subtype") == "init" else None)
@@ -1508,6 +1573,7 @@ class PairRuntime:
             meta = ev.get("compact_metadata") or {}
             self._activity.note_compaction(meta.get("trigger"), meta.get("pre_tokens"),
                                            meta.get("post_tokens"), session_id=self.spec.session_id)
+            self._forget_manager_note()
         elif ev_type == "system" and top_level and ev.get("subtype") == "post_turn_summary":
             # v0.16.0: the CLI's own per-turn classification (status_category,
             # status_detail, needs_action) — the primary interim-triage input.
@@ -1521,6 +1587,10 @@ class PairRuntime:
             # knows what's still out. Best-effort field reads — the shape isn't
             # contractual.
             self._log_task_lifecycle_event(ev)
+        elif ev_type == "command_lifecycle":
+            # No main.log line (format_event has none for it): it only feeds
+            # result attribution (_note_command_lifecycle).
+            self._note_command_lifecycle(ev)
 
         if ev_type == "result" and self._is_stale_resume_result(ev):
             ts = datetime.now().strftime("%H:%M:%S")
@@ -1975,6 +2045,19 @@ class PairRuntime:
             f"after background work completed; no pair_send behind this turn ==="
         )
 
+    def _forget_manager_note(self) -> None:
+        """v0.25: a compaction may have summarized the manager note away, so
+        the next eligible send repeats it. A registry write from the reader
+        thread with no runtime lock held, like _record_self_woken. A
+        solicited send's runner stores its key only after the turn's result
+        and sees this compaction itself (``_compacted``), so it stores none.
+        Never raises."""
+        try:
+            if getattr(_reg_get_pair(self.spec.name), "manager_note_key", None) is not None:
+                _reg_update_pair(self.spec.name, manager_note_key=None)
+        except Exception:
+            pass
+
     def _record_self_woken(self, record: dict[str, Any]) -> None:
         """Park a completed/aborted self-woken turn on the spec for the next
         send's ⏮ footer. Registry RMW under its filelock; newest 25 kept.
@@ -2026,7 +2109,10 @@ class PairRuntime:
     def _after_result(self, ev: dict) -> bool | None:
         """Reader thread, on EVERY result event. Solicited → snapshot the exact
         log range for send(). Otherwise → close the self-woken turn (or record
-        an unattributed completion). Never CREATES state on the result path."""
+        an unattributed completion). Never CREATES state on the result path.
+        v0.25: a result the open send provably did not cause (see
+        _foreign_result_reason_locked) is recorded as unattributed and
+        returns False, like a result held open for a late steer."""
         if self.spec.mcp_whitelist:
             ev["_mcp_servers"] = (self._init_event or {}).get("mcp_servers")
         self._result_seq += 1
@@ -2048,55 +2134,236 @@ class PairRuntime:
         else:
             ev["_turn_cost_usd"] = total - self._cost_seen if total >= self._cost_seen else total
             self._cost_seen = total
+        foreign: str | None = None
+        late = False
         with self._scope_lock:
             self._wake_at = None  # any result ends what a wake announced
             solicited = self._current_scope
-            if solicited is not None:
-                if solicited.steer_count:
-                    consumed = ev.get("user_message_uuids") or []
-                    solicited.pending_steers.difference_update(
-                        value for value in consumed if isinstance(value, str))
-                    solicited.steer_cost_usd += ev["_turn_cost_usd"]
-                    solicited.steer_duration_ms += ev.get("duration_ms") or 0
-                    solicited.steer_denials.extend(ev.get("permission_denials") or [])
-                    if solicited.pending_steers and not (
-                            solicited.interrupt_sent or ev.get("is_error")
-                            or ev.get("subtype") != "success"):
-                        # The CLI may finish its original turn before taking a
-                        # late follow-up. Keep the SAME task/activity open until
-                        # a result accounts for every message we wrote.
+            if solicited is not None and solicited.result_snapshot is not None:
+                # The send's reply is already taken (send() is about to
+                # return it, e.g. a released held result still on the
+                # queue): never overwrite its snapshot or re-close its
+                # activity turn. Recorded like a refusal, nothing held.
+                foreign, late = "this send's reply was already taken", True
+            elif solicited is not None:
+                foreign = self._foreign_result_reason_locked(solicited, ev)
+                if foreign is not None:
+                    # A copy: _close_implicit_turn below books its cost.
+                    solicited.held_result = dict(ev)
+                    solicited.held_at = time.monotonic()
+                    solicited.turn_seen_since_hold = False
+                else:
+                    solicited.held_result = None
+                    if not self._accept_solicited_locked(
+                            solicited, ev, note=self._steer_only_note_locked(solicited, ev)):
                         return False
-                    ev["_turn_cost_usd"] = solicited.steer_cost_usd
-                    ev["duration_ms"] = solicited.steer_duration_ms
-                    ev["permission_denials"] = solicited.steer_denials
-                solicited.result_snapshot = {
-                    "_resolved_model": ev.get("_resolved_model"),
-                    "turn_cost_usd": ev["_turn_cost_usd"],
-                    "duration_ms": ev.get("duration_ms"),
-                    "permission_denials": ev.get("permission_denials"),
-                    "steer_abort": bool(solicited.pending_steers),
-                    "end_line": solicited.end_line,
-                    "subagent_logs": list(solicited.subagent_logs),
-                    "background_launches": list(solicited.background_launches),
-                }
-                if solicited.pending_steers:
-                    self._last_steer_stop_scope = solicited
             else:
                 scope, task = self._implicit_scope, self._implicit_task
                 self._implicit_scope = None
                 self._implicit_task = None
-        if solicited is not None:
-            subtype = ev.get("subtype") or ""
-            self._turn_closed(
-                solicited.task_id, preview=str(ev.get("result") or ""),
-                status=("stopped" if solicited.interrupt_sent else "failed")
-                if solicited.pending_steers else (
-                    "done" if subtype == "success" else (
-                        "stopped" if solicited.interrupt_sent else subtype or "failed")))
+        if foreign is not None:
+            # Another turn's end inside this send's scope: record it the way a
+            # self-woken turn's result is recorded when no turn is open
+            # (unattributed: its events already ran inside this scope, so
+            # there is no implicit task to finalize), and keep the scope open
+            # for the send's own result — False keeps the line from send().
             self._last_turn_summary = None
+            try:
+                ts = datetime.now().strftime("%H:%M:%S")
+                self._append_main_log_line(
+                    f"[{ts}] === ANOTHER TURN ENDED INSIDE A SEND: the result above is not the "
+                    f"send's reply ({foreign}); recorded as an unattributed self-woken turn"
+                    + ("" if late else ", still waiting for the send's own result") + " ===")
+            except Exception:
+                pass
+            self._close_implicit_turn(ev, None, None)
+            return False
+        if solicited is not None:
+            self._close_solicited_activity(solicited, ev)
             return None
         self._close_implicit_turn(ev, scope, task)
         return None
+
+    @staticmethod
+    def _foreign_result_reason_locked(scope: TurnLogScope, ev: dict) -> str | None:
+        """Caller holds _scope_lock. Why this result is NOT the open send's
+        own, or None when it is. Probe 2026-12-06 (CLI 2.1.332): a result
+        that consumed our frame always lists its uuid in
+        ``user_message_uuids`` (normal turns, slash commands, hook-blocked
+        prompts, a frame folded into a woken turn's tool round), while a
+        peer-message or task-notification wake's result has no such key; in
+        the race the wake's result comes first while our frame's
+        command_lifecycle still reads "queued". Anything less certain keeps
+        the old answer (the result is the send's): a CLI with neither lists
+        nor lifecycle events behaves exactly as before."""
+        if scope.payload_uuid is None or scope.interrupt_sent:
+            # No send() frame to match; or a stop is under way, and its ack
+            # ends the send as it always did (a held result must not turn a
+            # stop into waiting for a queued message to run).
+            return None
+        listed = ev.get("user_message_uuids")
+        if isinstance(listed, list) and listed:
+            if any(isinstance(v, str) and v in scope.own_uuids for v in listed):
+                return None
+            return "it consumed none of this send's messages (user_message_uuids)"
+        if scope.payload_state == "queued":
+            return "this send's message was still queued (command_lifecycle) and the result consumed none"
+        return None
+
+    @staticmethod
+    def _steer_only_note_locked(scope: TurnLogScope, ev: dict) -> str | None:
+        """Caller holds _scope_lock. The accepted result lists only steer
+        uuids while the send's own frame still reads "queued": the CLI took
+        the follow-up without the message (never seen in the 2026-12-06
+        probe, where both started together; accepted, but flagged)."""
+        listed = ev.get("user_message_uuids")
+        if (scope.payload_uuid is None or scope.payload_state != "queued"
+                or not isinstance(listed, list) or not listed or scope.payload_uuid in listed):
+            return None
+        return ATTRIBUTION_NOTE.format(reason=(
+            "the result consumed only this send's follow-up (steer) while its original "
+            "message was still queued"))
+
+    def _accept_solicited_locked(self, solicited: TurnLogScope, ev: dict, *,
+                                 force: bool = False, note: str | None = None) -> bool:
+        """Caller holds _scope_lock. ``ev`` is the open send's result: fold
+        steer accounting and publish the snapshot send() reads. False when a
+        late steer is still pending and the scope stays open (never with
+        ``force``: the lifecycle safety net must release the send).
+        ``note``: ATTRIBUTION_NOTE text send() puts on its result."""
+        if solicited.steer_count:
+            consumed = ev.get("user_message_uuids") or []
+            solicited.pending_steers.difference_update(
+                value for value in consumed if isinstance(value, str))
+            solicited.steer_cost_usd += ev["_turn_cost_usd"]
+            solicited.steer_duration_ms += ev.get("duration_ms") or 0
+            solicited.steer_denials.extend(ev.get("permission_denials") or [])
+            if solicited.pending_steers and not (
+                    force or solicited.interrupt_sent or ev.get("is_error")
+                    or ev.get("subtype") != "success"):
+                # The CLI may finish its original turn before taking a
+                # late follow-up. Keep the SAME task/activity open until
+                # a result accounts for every message we wrote.
+                return False
+            ev["_turn_cost_usd"] = solicited.steer_cost_usd
+            ev["duration_ms"] = solicited.steer_duration_ms
+            ev["permission_denials"] = solicited.steer_denials
+        solicited.result_snapshot = {
+            "_resolved_model": ev.get("_resolved_model"),
+            "turn_cost_usd": ev["_turn_cost_usd"],
+            "duration_ms": ev.get("duration_ms"),
+            "permission_denials": ev.get("permission_denials"),
+            "steer_abort": bool(solicited.pending_steers),
+            "end_line": solicited.end_line,
+            "subagent_logs": list(solicited.subagent_logs),
+            "background_launches": list(solicited.background_launches),
+            "attribution_note": note,
+        }
+        if solicited.pending_steers:
+            self._last_steer_stop_scope = solicited
+        return True
+
+    def _close_solicited_activity(self, solicited: TurnLogScope, ev: dict) -> None:
+        """Reader thread, after _accept_solicited_locked: close the send's
+        activity turn (outside _scope_lock)."""
+        subtype = ev.get("subtype") or ""
+        self._turn_closed(
+            solicited.task_id, preview=str(ev.get("result") or ""),
+            status=("stopped" if solicited.interrupt_sent else "failed")
+            if solicited.pending_steers else (
+                "done" if subtype == "success" else (
+                    "stopped" if solicited.interrupt_sent else subtype or "failed")))
+        self._last_turn_summary = None
+
+    def _note_command_lifecycle(self, ev: dict) -> None:
+        """Reader thread. Track the open send's own frame through the CLI's
+        ``command_lifecycle`` events (probe 2026-12-06, CLI 2.1.332: queued
+        and started ~0.7 s after the write, completed right after the
+        frame's result; a frame folded into a running turn reads started
+        mid-turn). Other frames (steers, a peer wake's foreign command) are
+        ignored. Safety net, so no send can hang on a misjudged result: when
+        the send's frame leaves the queued/started states (completed, or a
+        state the probe never saw: dropped, cancelled, failed, ...) and no
+        result was accepted since the last one judged foreign, that one
+        becomes the send's reply. Before this release existed, the same
+        unprobed CLI behaviour gave a misattributed reply, never a hang."""
+        cmd, state = ev.get("command_uuid"), ev.get("state")
+        if not isinstance(cmd, str) or not isinstance(state, str):
+            return
+        with self._scope_lock:
+            scope = self._current_scope
+            if scope is None or scope.payload_uuid is None or cmd != scope.payload_uuid:
+                return
+            if state == "queued" and scope.payload_state is not None:
+                return  # never back to "queued" once it moved on
+            scope.payload_state = state
+            why = (f"the CLI reported this send's message as {state!r} with no result of its "
+                   f"own, so the result of a turn that ended while it waited is returned instead")
+            held = (self._release_held_locked(scope, why)
+                    if state not in ("queued", "started") else None)
+        if held is not None:
+            # The reader queues this lifecycle line after the held result,
+            # so the send returns on the held result.
+            self._deliver_released(scope, held, why)
+
+    def _release_held_locked(self, scope: TurnLogScope, why: str) -> dict[str, Any] | None:
+        """Caller holds _scope_lock. Hand the scope's held (refused) result
+        to the send: forced accept, so neither a pending steer nor anything
+        else can keep it open; ``why`` goes on the send's result as an
+        ATTRIBUTION_NOTE. None when nothing is held or a result was accepted
+        already."""
+        held = scope.held_result
+        if held is None or scope.result_snapshot is not None:
+            return None
+        scope.held_result = None
+        # Its cost was booked with the unattributed record already.
+        held["_turn_cost_usd"] = 0.0
+        self._accept_solicited_locked(scope, held, force=True,
+                                      note=ATTRIBUTION_NOTE.format(reason=why))
+        return held
+
+    def _deliver_released(self, scope: TurnLogScope, held: dict[str, Any], why: str) -> None:
+        """After _release_held_locked, outside _scope_lock: log it, close the
+        send's activity turn, and queue the result — send() reads results
+        only off the queue."""
+        try:
+            ts = datetime.now().strftime("%H:%M:%S")
+            self._append_main_log_line(
+                f"[{ts}] === HELD RESULT RELEASED TO THE SEND: {why}; the result recorded "
+                f"above as unattributed is taken as the send's reply after all ===")
+        except Exception:
+            pass
+        self._close_solicited_activity(scope, held)
+        self._stdout_q.put(json.dumps(held, default=str) + "\n")
+
+    def _release_quiet_hold(self) -> None:
+        """send()'s read loop, on an empty poll. A result was refused, the
+        send's frame has not started (lifecycle "queued", or no lifecycle
+        event at all on a CLI that lists uuids without them), no turn has
+        begun since the hold (no top-level init/assistant/user event), and
+        the CLI has emitted nothing at all for HELD_QUIET_RELEASE_S (any
+        stdout line resets the clock, via _last_event_at): release the held
+        result rather than wait on a frame the CLI may have dropped (probe
+        2026-12-06: a queued frame starts within ~1 s of the previous
+        result). A turn begun since the hold — a second wake running ahead
+        of our frame, or our own frame on a CLI without lifecycle events —
+        may go quiet for long (a long tool call): wait for its result, which
+        re-holds and restarts the clock, or is ours. Decided under
+        _scope_lock; log, activity and queue I/O outside."""
+        with self._scope_lock:
+            scope = self._current_scope
+            if (scope is None or scope.held_result is None or scope.result_snapshot is not None
+                    or scope.payload_state not in (None, "queued") or scope.turn_seen_since_hold):
+                return
+            quiet_since = max(scope.held_at or 0.0, self._last_event_at)
+            if time.monotonic() - quiet_since < HELD_QUIET_RELEASE_S:
+                return
+            why = (f"this send's message was still waiting in the CLI's queue after "
+                   f"{HELD_QUIET_RELEASE_S:.0f}s with no output, so the result of a turn that "
+                   f"ended while it waited is returned instead")
+            held = self._release_held_locked(scope, why)
+        if held is not None:
+            self._deliver_released(scope, held, why)
 
     def _close_implicit_turn(
         self, ev: dict, scope: TurnLogScope | None, task: AsyncTaskState | None,
@@ -2261,6 +2528,28 @@ class PairRuntime:
                         raise TaskStopped("send cancelled while waiting for a self-woken turn")
             self._implicit_done.wait(timeout=1.0)
 
+    def await_own_wake(self, bound_s: float | None = None) -> bool:
+        """Wait up to ``bound_s`` (default PEER_WAKE_GRACE_S) for this
+        runtime's reader to show a self-woken turn: one open, a wake within
+        its bound, or a result (a turn that opened and closed in between).
+        True when it did — the caller waits that turn out and re-checks
+        is_stale; False when nothing came or the process is gone. Polls,
+        taking _scope_lock only for each look, so the reader, which needs that
+        lock to open the turn, is never held up."""
+        deadline = time.monotonic() + (PEER_WAKE_GRACE_S if bound_s is None else bound_s)
+        seq = self._result_seq
+        while True:
+            if not self.is_alive():
+                return False
+            with self._scope_lock:
+                if self._implicit_scope is not None or self._wake_live_locked():
+                    return True
+            if self._result_seq != seq:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_PEER_WAKE_POLL_S)
+
     def _prepare_solicited_turn(
         self, timeout_seconds: int | None, should_stop: "Callable[[], bool] | None",
         task_id: str | None = None,
@@ -2400,6 +2689,9 @@ class PairRuntime:
                     return None, "the pair's runtime is no longer alive"
                 message_id = str(uuid.uuid4())
                 scope.pending_steers.add(message_id)
+                # A later result may list only this uuid (the original's
+                # result came first and was held open): still this turn's.
+                scope.own_uuids.add(message_id)
                 scope.steer_count += 1
                 task_id = scope.task_id
                 reader_gen = self._reader_gen
@@ -2491,7 +2783,7 @@ class PairRuntime:
     def send(self, message: str, timeout_seconds: int | None = 300,
              on_event: Callable[[dict], None] | None = None,
              should_stop: "Callable[[], bool] | None" = None,
-             task_id: str | None = None) -> dict[str, Any]:
+             task_id: str | None = None, note: str | None = None) -> dict[str, Any]:
         """Push a user message; return the result event dict (mirrors --print JSON).
 
         Augments the result dict with `_log_scope` containing this turn's main.log
@@ -2509,6 +2801,8 @@ class PairRuntime:
                 marked the task stopped), we write an in-band interrupt and let
                 the loop catch the ack. Default None = no stop polling (zero
                 behavior change to existing sends).
+            note: v0.25 manager note, appended to what the CLI receives
+                (manager_messages.with_note) but not to the main.log line.
         """
         with self.send_lock:
             if not self.is_alive():
@@ -2530,11 +2824,20 @@ class PairRuntime:
             # self-woken turns that completed since the previous send (footer).
             waited_s = self._prepare_solicited_turn(timeout_seconds, should_stop, task_id)
 
+            payload_uuid = str(uuid.uuid4())
             payload = json.dumps({
                 "type": "user",
-                "uuid": str(uuid.uuid4()),
-                "message": {"role": "user", "content": message},
+                "uuid": payload_uuid,
+                "message": {"role": "user", "content": manager_messages.with_note(message, note)},
             }) + "\n"
+            # Before the write: the CLI's "queued" lifecycle event for this
+            # frame can be read before the write call returns.
+            with self._scope_lock:
+                self._current_scope.payload_uuid = payload_uuid
+                self._current_scope.own_uuids.add(payload_uuid)
+            # v0.25: an auto-compaction during this turn may drop a note this
+            # send delivered; the runner then stores no "told" key.
+            compacted = False
             # Scope cleanup is via the outer try/finally below — every exit path
             # (normal return, CLIError, CommandTimeout, any unhandled exception)
             # is guaranteed to clear ``_current_scope``. Without this, an
@@ -2623,6 +2926,10 @@ class PairRuntime:
                                 stderr=stderr_snapshot,
                                 exit_code=returncode,
                             )
+                        # A refused result must never wait forever on a
+                        # frame the CLI went quiet on (the queue is empty,
+                        # so nothing else will release it).
+                        self._release_quiet_hold()
                         continue
                     try:
                         ev = json.loads(line.strip())
@@ -2633,6 +2940,8 @@ class PairRuntime:
                             on_event(ev)
                         except Exception:
                             pass
+                    if ev.get("type") == "system" and ev.get("subtype") == "compact_boundary":
+                        compacted = True
                     if ev.get("type") == "result":
                         if self.spec.mcp_whitelist:
                             ev["_mcp_servers"] = (self._init_event or {}).get("mcp_servers")
@@ -2660,6 +2969,9 @@ class PairRuntime:
                                     "runtime stopped to discard pending input (including background work). "
                                     "Inspect pair_log before retrying.", stderr=self._collect_stderr())
                             ev["_turn_cost_usd"] = snap.get("turn_cost_usd")
+                            if snap.get("attribution_note"):
+                                # adapters/claude.py puts it in SendResult.notes.
+                                ev["_attribution_note"] = snap["attribution_note"]
                             if scope.steer_count:
                                 ev["duration_ms"] = snap.get("duration_ms")
                                 ev["permission_denials"] = snap.get("permission_denials")
@@ -2675,6 +2987,8 @@ class PairRuntime:
                         # Completed self-woken turns are popped from the spec by
                         # the server's send runner, not carried here (respawn-safe).
                         ev["_self_woken"] = {"waited_s": waited_s}
+                        if compacted:
+                            ev["_compacted"] = True
                         return ev
                 raise CommandTimeout(self.spec.name, timeout_seconds)
             finally:

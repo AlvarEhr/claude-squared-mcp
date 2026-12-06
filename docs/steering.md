@@ -84,6 +84,84 @@ names the reason (`Not steered: …`). `main.log` labels sub-agent events
 `[sub-agent #N]`: unlabelled, a background agent's tool calls looked like
 the pair still busy in the foreground.
 
+## Peer messages into and out of a pair — 2026-12-06
+
+Any Claude session can `SendMessage` a warm Claude pair, and the message
+bypasses the send queue entirely. A busy pair gets it at its next tool round as
+a `<cross-session-message>` reminder, with no `[steer]` line in `main.log`,
+no steer count and no task. An idle pair starts a turn on its own, which the
+server tracks as a self-woken turn. The Pairs pane labels both forms
+"message from another session (<from-name>)". Between the CLI writing an
+idle pair's wake row and the reader seeing that turn start, `is_stale()` reads
+True. So when the appended rows include a user row the CLI injected itself
+(`origin.kind` `peer` or `task-notification`), a send that finds a stale,
+idle, live runtime first waits up to 2 s (`PEER_WAKE_GRACE_S`) for its own
+reader to announce a self-woken turn. Any other write respawns at once. If one
+comes, the send waits that turn out and checks again. If none comes, the write
+is foreign and the runtime is respawned as before. The rows' structure is not
+trusted, because another CLI resuming the same session writes identical rows.
+A send that landed just before a wake (a peer message or a background
+task notification) used to take that turn's result as its own. Probed
+2026-12-06 with Haiku on CLI 2.1.332, using runtime-style uuid frames and
+several offsets per race:
+- The wake and the send were always two separate turns. When the wake came
+  first, its result arrived first.
+- A wake's result has no `user_message_uuids` key.
+- Every result that consumed our frame lists our uuid. That covers normal turns,
+  `/cost`, `/context`, a prompt blocked by a UserPromptSubmit hook, and a frame
+  folded into a woken turn's tool round (one result, listing only ours). An
+  interrupt result lists the original (2.1.296).
+- Stdout also carries `command_lifecycle` events (`command_uuid`, state
+  `queued` / `started` / `completed`). In the race our frame still reads
+  `queued` when the wake's result arrives. A peer wake has its own foreign
+  `started`; a task-notification wake has none.
+
+So a send's scope now refuses a result in two cases: the result lists uuids
+and none of them is the send's or its steers', or it lists none and our frame
+is still `queued`. Anything less certain is accepted as before, so a CLI
+without lists or lifecycle events behaves as it did. A refused result is
+recorded as an unattributed self-woken turn (a main.log line says so), and the
+send keeps waiting. A refused result is never held forever. It becomes the
+send's reply when our frame's lifecycle reaches any state other than `queued`
+or `started` (`completed` included). It is also released when our frame is
+still `queued`, or has no lifecycle state at all (a CLI with uuid lists but no
+lifecycle events), and the CLI has emitted nothing for 30 s since the refusal.
+If another turn starts meanwhile (an `init`, `assistant` or `user` event), the
+send waits for that turn's result instead, and the 30 s clock restarts. A
+released reply, or one accepted while our frame is queued and listing only a
+steer, carries a note on the send's result. The note says the reply may
+belong to another turn, and that the send's own message may still run and
+arrive as a self-woken turn. A scope that already has its reply refuses any
+later result. A stop skips the check, so its ack still ends the send. `tests/test_attribution.py` covers each
+case, including sends with no timeout.
+
+Steers: a steer written while our frame is queued behind a wake does not get
+folded in alone. Probed the same day (2 trials): our frame and the steer were
+both `queued`, the CLI started both at the wake's next tool-round boundary, and
+one result listed both. That result is the send's reply. A result listing only
+the steer has not been seen. If it happened, it would be accepted as the reply,
+a misattribution but no hang (pinned by a test).
+
+Still as before: a wake whose result arrives before our frame's first `queued`
+event (about 0.7 s after the write on an idle CLI) is accepted as the send's
+reply. A send stopped while its frame is queued behind a wake ends on the
+wake's interrupted result. Whether the interrupt also clears the CLI's queue is
+unprobed: if not, the stopped message runs afterwards as a self-woken turn.
+Also not probed: API-error and max-turns results, and lifecycle events on CLIs
+before 2.1.332.
+
+The other direction is the
+`<claude-squared-note>` on `pair_send_async` (README, "Pairs messaging their
+manager mid-turn"), which gives a pair its manager's address. Probed live on
+2026-12-06 with Haiku from a stream-json `--print` session on CLI 2.1.332.
+The model loaded `SendMessage` through `ToolSearch` first. It copied the
+backslashed `uds:\\.\pipe\…` address correctly, and the message reached a
+2.1.335 Desktop session. It arrived while that session was idle and started a
+turn there. The sender's `from-name` is cwd-derived (`<dir>-<2 hex>`), which is
+why the note asks the pair to start with `[pair <name>]`. Senders at
+`--permission-mode manual` and `plan` with no `--allowedTools` also delivered
+(same day, same CLI), so the note is given at every permission level.
+
 ## Bookkeeping and locks
 
 `_input_lock` serializes complete stdin frames (send, steer, interrupt). It is

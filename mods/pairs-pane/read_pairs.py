@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import heapq
+import html
 import json
 import os
 from pathlib import Path
@@ -1054,6 +1055,21 @@ TEXT_BLOCKS = ("text", "input_text", "output_text")
 # v0.24: text the harness injects as a "user" turn (task notifications, system
 # reminders, other sessions' messages, Codex context) is not the manager speaking.
 INJECTED = re.compile(r"<[a-z][\w:-]*[\s/>]|Another Claude session sent a message|\[Request interrupted|Caveat:")
+# Another session's SendMessage (probed 2026-12-06, CLI 2.1.332/2.1.335): to a
+# busy pair it is an ``attachment`` row (queued_command) whose prompt is the
+# <cross-session-message from-name="…"> block; to an idle pair an isMeta
+# ``user`` row, "Another Claude session sent a message:" then the same block.
+# The busy case is also in the next ``api-request-blob`` row (role user), in a
+# <system-reminder> "...sent a message while you were working:" (same probe).
+PEER = re.compile(r"Another Claude session sent a message")
+PEER_TAG = re.compile(r"<cross-session-message\b[^>]*>")
+PEER_END = "</cross-session-message>"
+# The probe's closing tag repeats the id: </system-reminder id="…">.
+REMINDER_OPEN, REMINDER_CLOSE = "<system-reminder", "</system-reminder"
+PEER_NAME = re.compile(r'\bfrom-name="([^"]*)"')
+# The server may end a message it sends with this trailer for the pair; the
+# pane shows the caller's words only.
+NOTE_OPEN, NOTE_CLOSE = "<claude-squared-note>", "</claude-squared-note>"
 
 
 def _transcript_path(home, name):
@@ -1085,30 +1101,108 @@ def _transcript_path(home, name):
     return path, None
 
 
-def _transcript_line(role, at, text, meta, note=None):
-    if role == "user" and (meta is True or INJECTED.match(text.strip())):
-        role = "notification"
+def _strip_note(text):
+    """``text`` without a trailing claude-squared-note block (and the space
+    before it); a note anywhere else, or one with nothing before it, stays."""
+    body = text.rstrip()
+    at = body.rfind(NOTE_OPEN)
+    if at < 0 or body.find(NOTE_CLOSE, at) != len(body) - len(NOTE_CLOSE):
+        return text
+    head = body[:at].rstrip()
+    return head or text
+
+
+def _peer_name(tag):
+    name = PEER_NAME.search(tag.group(0))
+    return _one_line(html.unescape(name.group(1)), 80) if name and name.group(1).strip() else None
+
+
+def _peer_label(text):
+    """The label for a notification holding another session's message;
+    None for any other notification."""
+    tag = PEER_TAG.search(text)
+    if not tag:
+        return "message from another session" if PEER.match(text.lstrip()) else None
+    name = _peer_name(tag)
+    return f"message from another session ({name})" if name else "message from another session"
+
+
+def _peer_parts(text):
+    """Each complete peer message in ``text`` as ((sender, message), part):
+    the part is its enclosing <system-reminder> when there is one, else the
+    <cross-session-message> block itself."""
+    parts = []
+    for tag in PEER_TAG.finditer(text):
+        end = text.find(PEER_END, tag.end())
+        if end < 0:
+            continue
+        first, last = tag.start(), end + len(PEER_END)
+        opened = text.rfind(REMINDER_OPEN, 0, first)
+        closed = text.find(REMINDER_CLOSE, last)
+        closed = text.find(">", closed) if closed >= 0 else -1
+        if opened >= 0 and text.rfind(REMINDER_CLOSE, opened, first) < 0 and closed >= 0 \
+                and text.find(REMINDER_OPEN, last, closed) < 0:
+            first, last = opened, closed + 1
+        parts.append(((_peer_name(tag), text[tag.end():end].strip()), text[first:last]))
+    return parts
+
+
+def _shown(text):
     if len(text) > TRANSCRIPT_CHARS:
         text = text[:TRANSCRIPT_CHARS] + f"\n… ({len(text) - TRANSCRIPT_CHARS:,} more characters)"
-    line = {"role": role, "at": at if isinstance(at, str) and at else None, "text": text}
+    return text
+
+
+def _transcript_line(role, at, text, meta, note=None):
+    if role == "user":
+        text = _strip_note(text)
+        if meta is True or INJECTED.match(text.strip()):
+            role = "notification"
+    label = _peer_label(text) if role == "notification" else None
+    line = {"role": role, "at": at if isinstance(at, str) and at else None, "text": _shown(text)}
+    if label:
+        line["label"] = label
     if note:
         line["note"] = note
     return line
 
 
+def _joined_text(content):
+    return content if isinstance(content, str) else "\n".join(
+        block.get("text", "") for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") in TEXT_BLOCKS and isinstance(block.get("text"), str))
+
+
 def _transcript_record(raw):
     """A message record as a line; None for tool use/results and metadata."""
     event = json.loads(raw)
+    if isinstance(event, dict) and event.get("type") == "attachment":
+        # Only another session's message is shown from an attachment: it is
+        # the one record of a message delivered while the pair was busy.
+        attachment = event.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+            return None
+        text = _joined_text(attachment.get("prompt"))
+        if not text.lstrip().startswith("<cross-session-message"):
+            return None
+        line = _transcript_line("notification", event.get("timestamp") or attachment.get("timestamp"), text, True)
+        parts = _peer_parts(text)
+        if parts:
+            line["_queued"] = parts[0][0]  # internal: removed by the page
+        return line
     message = (event.get("message") or event.get("payload") or event) if isinstance(event, dict) else None
     if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
         return None
-    content = message.get("content")
-    text = content if isinstance(content, str) else "\n".join(
-        block.get("text", "") for block in (content if isinstance(content, list) else [])
-        if isinstance(block, dict) and block.get("type") in TEXT_BLOCKS and isinstance(block.get("text"), str))
+    text = _joined_text(message.get("content"))
     if not text.strip():
         return None
-    return _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
+    line = _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
+    if event.get("type") == "api-request-blob" and line["role"] == "notification":
+        full = _strip_note(text) if message["role"] == "user" else text
+        parts = _peer_parts(full)
+        if parts:
+            line["_blob"], line["_full"] = parts, full  # internal: removed by the page
+    return line
 
 
 def _json_fragment(raw):
@@ -1207,6 +1301,34 @@ def _transcript_page(read, size, end):
     count = text = 0
     start = None
     malformed = False
+    # A peer message sent mid-turn is a queued_command attachment and again,
+    # in the next api-request-blob row, a system reminder (2026-12-06). Read
+    # backwards, a blob's copies wait here until their attachment comes;
+    # each attachment takes the nearest one, once. Pages are separate reads,
+    # so a pair split across two pages shows both copies.
+    copies = {}  # (sender, message) -> [(blob line, part), ...], file order reversed
+
+    def drop_copy(blob, part):
+        nonlocal count, text
+        full = blob["_full"]
+        at = full.find(part)
+        if at < 0:
+            return
+        full = full[:at].rstrip() + ("\n\n" if full[:at].strip() and full[at + len(part):].strip() else "") \
+            + full[at + len(part):].lstrip()
+        blob["_full"] = full
+        text -= len(blob["text"].encode("utf-8"))
+        if not full.strip():
+            lines[:] = [line for line in lines if line is not blob]
+            count -= 1
+            return
+        blob["text"] = _shown(full)
+        text += len(blob["text"].encode("utf-8"))
+        label = _peer_label(full)
+        if label:
+            blob["label"] = label
+        else:
+            blob.pop("label", None)
 
     def take(raw, length, tail=None):
         nonlocal count, text, malformed
@@ -1221,6 +1343,11 @@ def _transcript_page(read, size, end):
             return False
         if line is None:
             return False  # tool use/results and metadata are skipped, not counted
+        for key, part in reversed(line.pop("_blob", ())):
+            copies.setdefault(key, []).append((line, part))
+        queued = line.pop("_queued", None)
+        if queued is not None and copies.get(queued):
+            drop_copy(*copies[queued].pop())
         lines.append(line)
         count += 1
         text += len(line["text"].encode("utf-8"))
@@ -1265,6 +1392,8 @@ def _transcript_page(read, size, end):
         note = "Some transcript records could not be parsed."
     elif not lines and start:
         note = f"No messages in the {scanned // 1024:,} KiB read; Older continues further back."
+    for line in lines:
+        line.pop("_full", None)
     lines.reverse()
     return {"lines": lines, "note": note, "start": start, "end": end, "size": size,
             "older": start if start > 0 else None, "newer": end < size}

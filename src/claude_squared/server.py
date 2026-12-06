@@ -30,6 +30,7 @@ from claude_squared import async_tasks
 from claude_squared import task_retention
 from claude_squared import codex_models
 from claude_squared import connectors
+from claude_squared import manager_messages
 from claude_squared import completion
 from claude_squared import claude_handoff
 from claude_squared import registry as reg_mod
@@ -1139,7 +1140,8 @@ def pair_create(
             alert fires at this or the global level (pair_settings
             ``context_alert_headroom``), whichever comes first: wait.py exits 8, the
             send result warns, pair_status flags it. Omit for the global default.
-        initial_message: If set, sent as the first turn (as an async task).
+        initial_message: If set, sent as the first turn (as an async task). A
+            Claude pair's copy carries the manager note, as pair_send_async does.
         session_id: Claude: caller-supplied UUID (auto-generated if omitted). Codex
             names its own thread — ignored.
         parent_model: Explicit hint for ``model="match-parent"`` (skips detection).
@@ -1369,6 +1371,9 @@ def pair_create(
                 override_permission_mode=None,
                 on_event=None,
                 lock_acquire_timeout_s=3600.0,
+                # Always async, like pair_send_async: the first briefing is
+                # where a pair most needs its manager's address.
+                manager_note=True,
             )
             state = async_tasks.start_task(name, initial_message, runner, queued=True)
             notification = completion.arm(state, ctx, notification_context)
@@ -2061,6 +2066,7 @@ def _build_send_runner(
     override_permission_mode: str | None,
     on_event: "Callable[[dict], None] | None" = None,
     lock_acquire_timeout_s: float | None = None,
+    manager_note: bool = False,
 ) -> "Callable[[], SendResult]":
     """Construct the closure that performs one pair send under the cross-process lock.
 
@@ -2072,6 +2078,11 @@ def _build_send_runner(
 
     ``on_event`` (if given) receives every non-result stream-json event observed
     during the send — used by sync path to forward to MCP ``ctx.info()``.
+
+    ``manager_note`` (v0.25, pair_send_async only): a Claude pair that hasn't
+    been told how to message this server's manager session gets the note
+    appended (manager_messages). Never for a blocking pair_send — its caller
+    is stuck in the tool call and can't read a message mid-turn.
     """
     if lock_acquire_timeout_s is None:
         # Generous default. If a hard timeout is set, base on it; otherwise 1 hour.
@@ -2132,6 +2143,21 @@ def _build_send_runner(
             one_shot = (isinstance(adapter, ClaudeAdapter) and not (
                 override_model is None and override_effort is None and eff_perm is None))
             writer = activity_mod.writer(name, current.backend) if one_shot else None
+            # v0.25: decided here, under the pair lock, so a clear/rewind/compact
+            # queued ahead of this send counts; the spec is re-read because the
+            # reader may have reset the key (auto-compaction in a self-woken
+            # turn) while this runner waited above. A self-woken turn the
+            # adapter still waits out below can compact too: the next send
+            # then carries the note. Override sends carry it as well: their
+            # one-shot process resumes the same session, with SendMessage.
+            # The registry read sits inside the try: the note must never fail
+            # a send.
+            note, note_key = None, None
+            if manager_note and isinstance(adapter, ClaudeAdapter):
+                try:
+                    note, note_key = manager_messages.pending_note(reg_mod.get_pair(name), message)
+                except Exception:
+                    note, note_key = None, None
             if writer is not None:
                 writer.turn_opened(task_id, "send")
             try:
@@ -2144,6 +2170,7 @@ def _build_send_runner(
                     on_event=on_event,
                     should_stop=should_stop,
                     task_id=task_id,
+                    **({"note": note} if note else {}),
                 )
             except BaseException:
                 if writer is not None:
@@ -2251,6 +2278,15 @@ def _build_send_runner(
                     if current.billing == "api":
                         update_fields["api_cost_usd"] = fresh.api_cost_usd + _turn_cost
                         result.api_cost_usd = update_fields["api_cost_usd"]
+                    # v0.25: "told" only once the turn delivered the note (a
+                    # send that failed first raised above and stores nothing;
+                    # one that failed mid-turn repeats it, harmlessly). An
+                    # auto-compaction in this turn may have summarized it
+                    # away: the reader already reset the key, keep it reset.
+                    if getattr(result, "compacted", False):
+                        update_fields["manager_note_key"] = None
+                    elif note_key is not None:
+                        update_fields["manager_note_key"] = note_key
                 if drift_persist is not None:
                     update_fields["last_drift_notice"] = drift_persist
                 task_state = async_tasks.load_task(task_id) if task_id and current.backend == "codex" else None
@@ -2268,6 +2304,20 @@ def _build_send_runner(
             return result
 
     return _run
+
+
+def _forget_manager_note(name: str, spec: "PairSpec | None" = None) -> None:
+    """Mark the pair as not told about its manager (manager_messages), e.g.
+    before a compaction that may summarize the note away. Never raises: a
+    registry error here must not fail the operation around it (the worst
+    case is a pair that isn't re-told until its session or manager changes)."""
+    try:
+        if spec is None:
+            spec = reg_mod.get_pair(name)
+        if getattr(spec, "manager_note_key", None) is not None:
+            reg_mod.update_pair(name, manager_note_key=None)
+    except Exception:
+        pass
 
 
 def _build_compact_runner(
@@ -2330,6 +2380,10 @@ def _build_compact_runner(
             except Exception:
                 pass
             adapter = _adapter_for(current)
+            # v0.25: the summary may drop the manager note. Reset before the
+            # compaction runs: one that fails after compacting must not leave
+            # the pair marked as told.
+            _forget_manager_note(name, current)
             writer = activity_mod.writer(name, current.backend)
             writer.turn_opened(task_id, "compact")
             try:
@@ -2473,6 +2527,8 @@ _HARDCODED_DEFAULTS = {
     "fallback_model": None,
     "extra_dirs": None,
     "context_advisory_at": DEFAULT_CONTEXT_ADVISORY_AT,
+    # v0.25: the manager note on pair_send_async (manager_messages).
+    "manager_messages": True,
 }
 
 
@@ -3058,6 +3114,11 @@ def pair_send_async(
 
     Multiple async sends to the same pair stay FIFO-serialized via the
     per-pair lock.
+
+    A Claude pair not yet told (per manager and session) gets a short
+    ``<claude-squared-note>`` after the message naming your session's
+    SendMessage address: it may send you one plan-changing finding mid-turn,
+    arriving as a ``<cross-session-message>``. Off: pair_settings_set(manager_messages=False).
     """
     if cwd is not None or extra_dirs is not None:
         if steer:
@@ -3111,6 +3172,9 @@ def pair_send_async(
             max(120.0, float(hard_timeout_seconds) + 60.0)
             if hard_timeout_seconds is not None else 3600.0
         ),
+        # v0.25: no manager note on a steer, even one queued as a normal send:
+        # the caller meant it for the running turn, which already had its chance.
+        manager_note=not steer,
     )
     state = async_tasks.start_task(name, message, runner, queued=True)
     return _format_async_handle(state.task_id, steer_note.strip(), pair_name=name,
@@ -4672,7 +4736,8 @@ def pair_settings_get(verbose: bool = False) -> str:
     Three sections in the output:
 
     1. **Writable defaults** (mutable via ``pair_settings_set``): model, effort,
-       permission_mode, persistent, extra_dirs. Each shows the configured value
+       permission_mode, persistent, extra_dirs, plus the all-pairs settings
+       (triage, context advisory, manager_messages). Each shows the configured value
        OR ``"(unset → hardcoded fallback X)"`` for fields you haven't set.
     2. **File paths**: locations of registry, defaults file, logs, async tasks,
        and per-pair session JSONLs root. Useful for direct inspection or backup.
@@ -4729,6 +4794,8 @@ def pair_settings_get(verbose: bool = False) -> str:
     lines.append(f"    interim_triage  = {_show('interim_triage', defaults.interim_triage, 'auto')}")
     lines.append(f"    context_alert_headroom = {_show('context_alert_headroom', defaults.context_alert_headroom, 'max(15% of window, 40k)')}")
     lines.append(f"    context_advisory_at = {_show('context_advisory_at', defaults.context_advisory_at, DEFAULT_CONTEXT_ADVISORY_AT)} (fraction; 0 disables)")
+    lines.append(f"    manager_messages = {_show('manager_messages', defaults.manager_messages, True)} "
+                 "(Claude pairs told how to message you mid-turn)")
     lines.append("")
     lines.append("  File paths:")
     for k, v in paths.items():
@@ -4754,6 +4821,11 @@ def pair_settings_get(verbose: bool = False) -> str:
     return "\n".join(lines)
 
 
+# Settings read at use time for every pair, not copied into new pairs.
+_ALL_PAIRS_SETTINGS = frozenset({"interim_triage", "context_alert_headroom", "context_advisory_at",
+                                 "manager_messages"})
+
+
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True})
 def pair_settings_set(
     model: str | None = None,
@@ -4770,6 +4842,7 @@ def pair_settings_set(
     interim_triage: str | None = None,
     context_alert_headroom: int | None = None,
     context_advisory_at: float | None = None,
+    manager_messages: bool | None = None,
 ) -> str:
     """Set per-user defaults for new pairs (writable subset of pair_settings_get).
 
@@ -4816,6 +4889,11 @@ def pair_settings_set(
         context_advisory_at: Window fraction above which async acks/completion
             notices suggest clearing or compacting before the next large task.
             Default 0.40; 0 disables. Applies to ALL pairs; context_alert_at unchanged.
+        manager_messages: Default True. A Claude pair's pair_send_async message
+            (or pair_create initial_message) gets a short trailing note, once per
+            manager and session, naming your session's SendMessage address so the
+            pair can flag a plan-changing finding mid-turn. Never on steers, slash
+            commands, pair_send or Codex pairs. False turns it off for ALL pairs.
         verbose: If True, return full JSON + change messages.
     """
     # Build the kwargs dict with only the fields actually passed (None means
@@ -4846,6 +4924,8 @@ def pair_settings_set(
         fields["context_alert_headroom"] = int(context_alert_headroom)
     if context_advisory_at is not None:
         fields["context_advisory_at"] = context_advisory_at
+    if manager_messages is not None:
+        fields["manager_messages"] = bool(manager_messages)
     if allowed_invocations is not None:
         # Don't path-normalize — these are fnmatch glob patterns over slash-command
         # names like "mcp__claude_ai_*", not filesystem paths. preserve_empty=True
@@ -4881,11 +4961,13 @@ def pair_settings_set(
     for msg in change_msgs:
         lines.append(f"  {msg}")
     lines.append("")
-    if fields.keys() - {"interim_triage", "context_alert_headroom", "context_advisory_at"}:
+    if fields.keys() - _ALL_PAIRS_SETTINGS:
         lines.append("Creation defaults affect only NEW pairs (use pair_update for existing pairs).")
-    if fields.keys() & {"interim_triage", "context_alert_headroom", "context_advisory_at"}:
+    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages"}):
         lines.append("Triage/context settings apply to ALL pairs when next read; context_advisory_at "
                      "does not change context_alert_at or standalone wait.py alerts.")
+    if "manager_messages" in fields:
+        lines.append("manager_messages applies to ALL Claude pairs from their next pair_send_async.")
     return "\n".join(lines)
 
 
@@ -4938,8 +5020,9 @@ def pair_clear(name: str, archive_old: bool = True, verbose: bool = False, force
                 # v0.19: a new Codex thread — a pre-0.19 or handed-off pair moves
                 # to developer instructions here.
                 _cleared["codex_instructions"] = created.instructions
+            # v0.25: manager_note_key — the new session never saw the note.
             reg_mod.update_pair(name, session_id=new_sid, turn_count=0, total_cost_usd=0.0,
-                                last_active_at=datetime.utcnow(), **_cleared)
+                                last_active_at=datetime.utcnow(), manager_note_key=None, **_cleared)
 
             archived: str | None = None
             archive_note: str | None = None
@@ -5539,8 +5622,9 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
             else:
                 dropped = truncate_jsonl_before_line(path, match["raw_line_index"])
                 dropped_files = files_written_in_events(dropped)
+            # v0.25: the note may sit in the dropped range; tell the pair again.
             reg_mod.update_pair(name, turn_count=max(0, to_point - 1),
-                                last_active_at=datetime.utcnow())
+                                last_active_at=datetime.utcnow(), manager_note_key=None)
     except FileLockTimeout:
         raise PairError(f"Pair '{name}' is busy in another process; could not acquire lock to rewind.")
 
@@ -6356,6 +6440,11 @@ def pair_invoke(
                     f"Discover available commands via pair_actions('{name}')."
                 )
             adapter = _adapter_for(spec)
+            # /compact through pair_invoke compacts like pair_compact: the
+            # summary may drop the manager note, so reset first (see
+            # _build_compact_runner).
+            if skill_name.strip().lstrip("/").split(" ", 1)[0].lower() == "compact":
+                _forget_manager_note(name, spec)
             writer = activity_mod.writer(name, spec.backend)
             writer.turn_opened(None, "invoke")
             try:

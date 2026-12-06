@@ -475,6 +475,145 @@ class SnapshotTests(unittest.TestCase):
         roles = [line["role"] for line in P.transcript_page(self.home, "scout")["lines"]]
         self.assertEqual(roles, ["notification"] * 4 + ["user", "assistant"])
 
+    def peer_block(self, name, body):
+        return (f'<cross-session-message from="uds:\\\\.\\pipe\\LOCAL\\cc-msg-0ab1da857c99779c" from-name="{name}" '
+                f'from-mode="prompting">\n{body}\n</cross-session-message>')
+
+    def test_transcript_labels_another_sessions_message_busy_and_idle(self):
+        # Shapes as the CLI wrote them in the 2026-12-06 probe (2.1.332/2.1.335).
+        busy = self.peer_block("builder", "Mid-turn: rerun the suite.")
+        origin = {"kind": "peer", "name": "builder", "fromMode": "prompting", "verifiedLocal": True}
+        idle = self.peer_block("reviewer", "Idle: reply WOKE.")
+        self.transcript([
+            self.said("user", "Build the parser"),
+            {"type": "attachment", "attachment": {"type": "queued_command", "prompt": busy, "commandMode": "prompt",
+                                                  "origin": dict(origin, body="Mid-turn: rerun the suite."),
+                                                  "timestamp": "2026-12-06T11:37:27.279Z", "isMeta": True},
+             "timestamp": "2026-12-06T11:37:27.279Z"},
+            # A task notification queued mid-turn stays hidden, as before.
+            {"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "task-notification",
+                                                  "prompt": "<task-notification>\n<task-id>b1</task-id>\n</task-notification>"},
+             "timestamp": "t"},
+            {"type": "user", "isMeta": True, "origin": dict(origin, name="reviewer", body="Idle: reply WOKE."),
+             "message": {"role": "user", "content": "Another Claude session sent a message:\n" + idle
+                         + "\n\nThis came from another Claude session, not typed by your user."},
+             "timestamp": "2026-12-06T12:17:21.431Z"},
+            self.said("user", "<task-notification>\n<task-id>b2</task-id></task-notification>"),
+            self.said("assistant", "WOKE"),
+        ])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        self.assertEqual([(line["role"], line.get("label")) for line in lines], [
+            ("user", None),
+            ("notification", "message from another session (builder)"),
+            ("notification", "message from another session (reviewer)"),
+            ("notification", None),
+            ("assistant", None)])
+        self.assertEqual(lines[1]["text"], busy)
+        self.assertEqual(lines[1]["at"], "2026-12-06T11:37:27.279Z")
+        self.assertTrue(lines[2]["text"].startswith("Another Claude session sent a message:\n<cross-session-message"))
+
+    def test_transcript_shows_a_mid_turn_peer_message_once_and_keeps_request_blobs(self):
+        # 2026-12-06 probe: the attachment comes first; the next api-request-blob
+        # row (role user, no timestamp) repeats it inside a system reminder.
+        body = "Mid-turn: rerun the suite."
+        block = self.peer_block("builder", body)
+        attachment = {"type": "attachment", "timestamp": "2026-12-06T12:10:29.272Z",
+                      "attachment": {"type": "queued_command", "prompt": block, "commandMode": "prompt", "isMeta": True}}
+
+        def blob(text):
+            return {"type": "api-request-blob", "hash": "h", "message": {"role": "user", "content": [
+                {"tool_use_id": "toolu_1", "type": "tool_result", "content": "A"}, {"type": "text", "text": text}]}}
+        reminder = ('<system-reminder id="374e226e8dbb6827">\nAnother Claude session sent a message while you were working:\n'
+                    + block + '\n\nThis came from another Claude session.\n</system-reminder id="374e226e8dbb6827">')
+        self.transcript([
+            blob("<system-reminder>\nCodebase and user instructions are shown below.\n</system-reminder>"),
+            self.said("user", "Build the parser"),
+            attachment,
+            blob(reminder),
+            # Same sender, another message: not a copy.
+            blob(reminder.replace(body, "A second note.")),
+            self.said("assistant", "Done"),
+        ])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        self.assertEqual([(line["role"], line.get("label")) for line in lines], [
+            ("notification", None),
+            ("user", None),
+            ("notification", "message from another session (builder)"),
+            ("notification", "message from another session (builder)"),
+            ("assistant", None)])
+        self.assertTrue(lines[0]["text"].startswith("<system-reminder>\nCodebase"))
+        self.assertEqual(lines[2]["text"], block)  # the earlier copy, the attachment, is kept
+        self.assertIn("A second note.", lines[3]["text"])
+        self.assertTrue(all(not key.startswith("_") for line in lines for key in line))
+        # The blob alone (attachment read on another page or absent) is still labelled.
+        self.transcript([self.said("user", "Build the parser"), blob(reminder)])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        self.assertEqual(lines[1].get("label"), "message from another session (builder)")
+
+    def peer_rows(self, body):
+        block = self.peer_block("builder", body)
+        attachment = {"type": "attachment", "timestamp": "t",
+                      "attachment": {"type": "queued_command", "prompt": block, "commandMode": "prompt"}}
+        # The closing tag repeats the id, as in the 2026-12-06 probe.
+        reminder = ('<system-reminder id="r1">\nAnother Claude session sent a message while you were working:\n'
+                    + block + '\n\nThis came from another Claude session.\n</system-reminder id="r1">')
+        return block, attachment, reminder
+
+    def blob(self, *texts):
+        return {"type": "api-request-blob", "hash": "h", "message": {"role": "user", "content": [
+            {"tool_use_id": "toolu_1", "type": "tool_result", "content": "A"}]
+            + [{"type": "text", "text": text} for text in texts]}}
+
+    def test_transcript_pairs_each_peer_attachment_with_one_blob_copy_only(self):
+        block, attachment, reminder = self.peer_rows("status?")
+        idle = {"type": "user", "isMeta": True, "timestamp": "t", "message": {"role": "user", "content":
+                "Another Claude session sent a message:\n" + block}}
+        self.transcript([
+            # Sent twice: each attachment takes its own blob copy.
+            attachment, self.blob(reminder), attachment, self.blob(reminder), self.said("assistant", "two"),
+            # Never paired: two blob rows, two attachments, or a user row.
+            self.blob(reminder), self.blob(reminder),
+            attachment, attachment,
+            idle, attachment,
+        ])
+        page = P.transcript_page(self.home, "scout")
+        self.assertIsNone(page["older"])
+        texts = [line["text"] if line["role"] == "assistant" else
+                 "attachment" if line["text"] == block else
+                 "user row" if line["text"].startswith("Another Claude session sent a message:") else
+                 "blob" if line["text"] == reminder else line["text"] for line in page["lines"]]
+        self.assertEqual(texts, ["attachment", "attachment", "two", "blob", "blob",
+                                 "attachment", "attachment", "user row", "attachment"])
+        self.assertTrue(all(line.get("label") == "message from another session (builder)"
+                            for line in page["lines"] if line["role"] == "notification"))
+
+    def test_transcript_keeps_other_reminder_text_in_a_blob_that_carried_a_peer_message(self):
+        block, attachment, reminder = self.peer_rows("status?")
+        other = "<system-reminder>\nThe date has changed.\n</system-reminder>"
+        self.transcript([attachment, self.blob(other, reminder), self.blob(reminder + "\n" + other), self.said("assistant", "ok")])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        # The first blob's copy pairs with the attachment and only it goes;
+        # the second blob is not paired, so it stays whole and labelled.
+        self.assertEqual([line["text"] for line in lines], [block, other, reminder + "\n" + other, "ok"])
+        self.assertEqual([line.get("label") for line in lines], [
+            "message from another session (builder)", None, "message from another session (builder)", None])
+
+    def test_transcript_strips_only_a_trailing_claude_squared_note(self):
+        middle = "Read <claude-squared-note>this stays</claude-squared-note> and go on."
+        self.transcript([
+            self.said("user", "Build the parser.\n\n<claude-squared-note>Reply via the pair tools.</claude-squared-note>\n"),
+            self.said("user", middle),
+            self.said("user", middle + "\n\n<claude-squared-note>a\nb</claude-squared-note>"),
+            self.said("user", "Plain words"),
+            self.said("assistant", "Ends <claude-squared-note>x</claude-squared-note>"),
+        ])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        self.assertEqual([line["text"] for line in lines],
+                         ["Build the parser.", middle, middle, "Plain words",
+                          "Ends <claude-squared-note>x</claude-squared-note>"])
+        self.assertEqual([line["role"] for line in lines], ["user"] * 4 + ["assistant"])
+        self.assertTrue(all("label" not in line for line in lines))
+
     def ago(self, seconds, naive=False):
         at = self.now - timedelta(seconds=seconds)
         return at.replace(tzinfo=None).isoformat() if naive else at.isoformat()  # task files store naive UTC

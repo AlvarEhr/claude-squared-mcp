@@ -337,6 +337,31 @@ the runtime is stopped to discard that input; this also ends its background work
 hard stop is still in progress), rather than claiming the runtime stays alive.
 An uncertain stdin write fails explicitly and is never automatically retried.
 
+### Pairs messaging their manager mid-turn (Claude)
+
+Claude Code gives every session, pairs included, a `SendMessage` tool for
+messaging other sessions on the machine. A pair just doesn't know which one is
+its manager. So when `pair_send_async` sends to a Claude pair that hasn't been
+told yet, the server adds a short `<claude-squared-note>` after the message. The
+note gives the pair's name, the manager session's name and its `SendMessage`
+address. The address is the session name when that is unique, else its `uds:`
+address. The note tells the pair to send at most one message per turn, and only
+for a finding that changes the plan. The message arrives in your session as a
+`<cross-session-message>` starting `[pair <name>]`. If your session is idle,
+it starts a new turn there. It is fire-and-forget: the pair's final reply still
+comes back as usual. `SendMessage` was probed at the `manual` (read-only) and
+`plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async(steer=True)`, not
+`SendMessage`: a steer is tracked as part of the running task, while a
+`SendMessage` into a pair skips the send queue and no task tracks it.
+
+`pair_create`'s initial message carries the note too. After that it is repeated
+only when the manager session, the pair's session, or the pair's history
+changes (`pair_clear`, `pair_rewind`, any compaction). It is never added to
+steers, blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
+and the Pairs pane show your message without it. Your server must run under a
+`claude` CLI that registers sessions for messaging; otherwise no note is added.
+Turn it off for all pairs with `pair_settings_set(manager_messages=False)`.
+
 ### Host restarts
 
 Since 0.23, a busy **Claude warm stream-json runtime** can finish its current
@@ -713,7 +738,7 @@ The manager verified this mode with Desktop's CLI **2.1.308**: it woke after
 Claude ancestor when identifiable; if that PID exits or is reused, the watcher
 exits quietly, releases its lock and leaves its record for recovery. Old records
 or unidentifiable ancestry retain PID-only detection. Records older than seven
-days are skipped by mtime; recovery may clean them, while the pane stays read-only.
+days are skipped by mtime; recovery may clean them; the pane never does.
 In the Desktop real-MCP check, verify the record's `host_pid` identifies the
 session CLI process, not the Desktop application process.
 

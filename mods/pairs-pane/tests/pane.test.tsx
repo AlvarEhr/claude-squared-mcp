@@ -539,6 +539,29 @@ test('expanded reply and log controls are local; transcript pages load only on r
   await ui.unmount()
 })
 
+test('a notification the reader labels shows its label as the author, dimmed like any notification', async ($, on) => {
+  const clock = base(on)
+  reader(on, request => request.transcript ? { transcript: { lines: [
+    { role: 'notification', at: null, text: 'Peer words', label: 'message from another session (forge)' },
+    { role: 'notification', at: null, text: 'Reminder words' },
+    { role: 'notification', at: null, text: 'Odd label', label: 7 },
+    { role: 'user', at: null, text: 'Manager words', label: 'ignored on a user line' },
+  ], note: null, start: 0, end: 10, size: 10, older: null, newer: false } } : { rows: [row('scout', 'manager-session')] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'transcript-scout' })
+  await clock.advance(1)
+  const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+  expect(texts).toContain('message from another session (forge)')
+  expect(texts.filter(item => item === 'notification')).toHaveLength(2)
+  expect(texts).toContain('manager')
+  expect(texts).not.toContain('ignored on a user line')
+  expect((await ui.find({ type: 'Text', text: /^Peer words$/ }))?.props.dimColor).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^Manager words$/ }))?.props.dimColor).toBe(false)
+  await ui.unmount()
+})
+
 test('partial history notices stay hidden unless a visible busy or recent row is affected', async ($, on) => {
   const clock = base(on)
   let affected = false

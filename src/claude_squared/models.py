@@ -644,6 +644,12 @@ class PairSpec(BaseModel):
     context_alert_at: int | None = None
     # v0.11.0: dedup marker for the "newer model available" notice.
     last_drift_notice: str | None = None
+    # v0.25 (Claude): what the pair was last told about messaging its manager
+    # — [pair session_id, manager session_id, manager address] — stored once a
+    # pair_send_async carrying the note was delivered (manager_messages). None
+    # (also after pair_clear, pair_rewind and any compaction) = not told in
+    # the current history; omitted from the registry while None.
+    manager_note_key: list[str] | None = None
     # v0.18.0 (Claude): "plan" | "api" (BILLING_MODES). Written to the registry
     # only when "api": an older server keeps the unknown key and spawns the
     # pair on the plan — the safe direction.
@@ -788,6 +794,10 @@ class SendResult(BaseModel):
     # total after it — set by the server's send runner for the footer.
     billing: str | None = None
     api_cost_usd: float | None = None
+    # v0.25: the warm runtime saw a compact_boundary during this turn, so a
+    # manager note delivered with it may be gone from the history. Internal
+    # to the send runner: never serialized.
+    compacted: bool = Field(default=False, exclude=True)
 
 
 class CompactResult(BaseModel):

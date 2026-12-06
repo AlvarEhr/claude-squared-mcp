@@ -5,6 +5,11 @@ import os
 from pathlib import Path
 import sys
 
+# The claude ancestor walk lives in _auto_watch.py because that file is also
+# copied to ~/.claude/pairs/auto_watch.py and runs as a standalone stdlib-only
+# script (no package import), so the one implementation has to sit there.
+from claude_squared._auto_watch import claude_ancestor  # noqa: F401  (re-export)
+
 
 def _windows_kernel():
     import ctypes

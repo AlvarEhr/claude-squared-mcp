@@ -4,6 +4,44 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pairs can message their manager mid-turn** (Claude). Claude Code already
+  gives each pair `SendMessage`. The server now tells the pair its manager's
+  address. It adds a short `<claude-squared-note>` after a `pair_send_async`
+  message (or `pair_create`'s initial message) when the pair hasn't been told
+  yet. The note is repeated after the manager session or the pair's session
+  changes, and after `pair_clear`, `pair_rewind` or any compaction. It is never
+  added to steers, blocking `pair_send`, slash commands or Codex pairs. The
+  address is the manager's session name only when that name is unique and plain,
+  else its `uds:` address. `CLAUDE_CONFIG_DIR` is honoured. The note asks for
+  at most one message per turn, and only for a plan-changing finding. It
+  arrives as a `<cross-session-message>` starting `[pair <name>]`, and it wakes
+  an idle manager session (verified live on a Desktop session).
+  `main.log`, task records, rewind points and `pair_transcript` show the
+  caller's text without the note. Off for all pairs:
+  `pair_settings_set(manager_messages=False)`.
+- **Pairs pane 0.3.2**: the transcript view labels a message injected by
+  another session "message from another session (<name>)", shows a busy
+  pair's copy once, and hides the trailing note.
+
+### Fixed
+
+- A send to an idle Claude pair that another session had just woken with
+  `SendMessage` could respawn the runtime, which ended its background work.
+  When the new rows include a wake row the CLI injected, the send now waits up
+  to 2 s for its own runtime to announce the woken turn, then waits that turn
+  out. Nothing announced, or any other write, respawns as before.
+- A send that reached an idle Claude pair just as it woke on its own (a
+  message from another session, or a finished background task) could return
+  that turn's reply as its own. Its real reply then showed up as a self-woken
+  turn. The send now checks the CLI's `user_message_uuids` and
+  `command_lifecycle` for its own message, so the woken turn is recorded as
+  unattributed and the send waits for its reply. Where the CLI reports neither,
+  sends behave as before.
+
 ## [0.24.0] — 2026-12-05
 
 ### Added
