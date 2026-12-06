@@ -91,11 +91,17 @@ bypasses the send queue entirely. A busy pair gets it at its next tool round as
 a `<cross-session-message>` reminder, with no `[steer]` line in `main.log`,
 no steer count and no task. An idle pair starts a turn on its own, which the
 server tracks as a self-woken turn. The Pairs pane labels both forms
-"message from another session (<from-name>)". Known gap: between the CLI
-writing an idle pair's wake row and the reader seeing that turn start,
-`is_stale()` reads True, so a send in that window respawns the runtime (and
-ends background work). The same window exists for task-notification wakes.
-`tests/test_manager_messages.py` pins it. The other direction is the
+"message from another session (<from-name>)". Between the CLI writing an
+idle pair's wake row and the reader seeing that turn start, `is_stale()` reads
+True. So a send that finds a stale, idle, live runtime first waits up to 2 s
+(`PEER_WAKE_GRACE_S`) for its own reader to announce a self-woken turn. If one
+comes, the send waits that turn out and checks again. If none comes, the write
+is foreign and the runtime is respawned as before. The rows' structure is not
+trusted, because another CLI resuming the same session writes identical rows.
+Still open: a send that lands just before a peer wake can take the peer turn's
+result as its own. A fix would require the send's uuid in the result's
+`user_message_uuids`. That is unprobed for peer-woken results and for input the
+CLI handles locally, and a wrong guess would hang sends. The other direction is the
 `<claude-squared-note>` on `pair_send_async` (README, "Pairs messaging their
 manager mid-turn"), which gives a pair its manager's address. Probed live on
 2026-12-06 with Haiku from a stream-json `--print` session on CLI 2.1.332.
@@ -103,7 +109,9 @@ The model loaded `SendMessage` through `ToolSearch` first. It copied the
 backslashed `uds:\\.\pipe\…` address correctly, and the message reached a
 2.1.335 Desktop session. It arrived while that session was idle and started a
 turn there. The sender's `from-name` is cwd-derived (`<dir>-<2 hex>`), which is
-why the note asks the pair to start with `[pair <name>]`.
+why the note asks the pair to start with `[pair <name>]`. Senders at
+`--permission-mode manual` and `plan` with no `--allowedTools` also delivered
+(same day, same CLI), so the note is given at every permission level.
 
 ## Bookkeeping and locks
 

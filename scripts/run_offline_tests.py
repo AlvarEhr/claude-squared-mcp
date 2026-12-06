@@ -178,6 +178,11 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix=f"cs-offline-{name}-", dir=scratch,
                                          ignore_cleanup_errors=True) as tmp:
             env = os.environ.copy()
+            # A manager started with CLAUDE_CONFIG_DIR passes it on, and the
+            # package reads the CLI's sessions directory from it (the manager
+            # note): unset, that lookup stays inside the suite's CLAUDE_HOME.
+            # Suites that need the variable set it themselves.
+            env.pop("CLAUDE_CONFIG_DIR", None)
             env.update({
                 "CLAUDE_HOME": str(Path(tmp) / "claude"),
                 "CODEX_HOME": str(Path(tmp) / "codex"),

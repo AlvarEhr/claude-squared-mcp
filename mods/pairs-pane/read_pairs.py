@@ -1064,6 +1064,8 @@ INJECTED = re.compile(r"<[a-z][\w:-]*[\s/>]|Another Claude session sent a messag
 PEER = re.compile(r"Another Claude session sent a message")
 PEER_TAG = re.compile(r"<cross-session-message\b[^>]*>")
 PEER_END = "</cross-session-message>"
+# The probe's closing tag repeats the id: </system-reminder id="…">.
+REMINDER_OPEN, REMINDER_CLOSE = "<system-reminder", "</system-reminder"
 PEER_NAME = re.compile(r'\bfrom-name="([^"]*)"')
 # The server may end a message it sends with this trailer for the pair; the
 # pane shows the caller's words only.
@@ -1110,18 +1112,45 @@ def _strip_note(text):
     return head or text
 
 
-def _peer(text):
-    """(label, key) for a notification holding another session's message,
-    else (None, None). The key (sender, message) lets a page show a message
-    once when it reads both the attachment and the request-blob copy."""
+def _peer_name(tag):
+    name = PEER_NAME.search(tag.group(0))
+    return _one_line(html.unescape(name.group(1)), 80) if name and name.group(1).strip() else None
+
+
+def _peer_label(text):
+    """The label for a notification holding another session's message;
+    None for any other notification."""
     tag = PEER_TAG.search(text)
     if not tag:
-        return ("message from another session", None) if PEER.match(text.lstrip()) else (None, None)
-    name = PEER_NAME.search(tag.group(0))
-    name = _one_line(html.unescape(name.group(1)), 80) if name and name.group(1).strip() else None
-    end = text.find(PEER_END, tag.end())
-    key = (name, text[tag.end():end].strip()) if end >= 0 else None
-    return (f"message from another session ({name})" if name else "message from another session"), key
+        return "message from another session" if PEER.match(text.lstrip()) else None
+    name = _peer_name(tag)
+    return f"message from another session ({name})" if name else "message from another session"
+
+
+def _peer_parts(text):
+    """Each complete peer message in ``text`` as ((sender, message), part):
+    the part is its enclosing <system-reminder> when there is one, else the
+    <cross-session-message> block itself."""
+    parts = []
+    for tag in PEER_TAG.finditer(text):
+        end = text.find(PEER_END, tag.end())
+        if end < 0:
+            continue
+        first, last = tag.start(), end + len(PEER_END)
+        opened = text.rfind(REMINDER_OPEN, 0, first)
+        closed = text.find(REMINDER_CLOSE, last)
+        closed = text.find(">", closed) if closed >= 0 else -1
+        if opened >= 0 and text.rfind(REMINDER_CLOSE, opened, first) < 0 and closed >= 0 \
+                and text.find(REMINDER_OPEN, last, closed) < 0:
+            first, last = opened, closed + 1
+        parts.append(((_peer_name(tag), text[tag.end():end].strip()), text[first:last]))
+    return parts
+
+
+def _shown(text):
+    if len(text) > TRANSCRIPT_CHARS:
+        text = text[:TRANSCRIPT_CHARS] + f"\n… ({len(text) - TRANSCRIPT_CHARS:,} more characters)"
+    return text
 
 
 def _transcript_line(role, at, text, meta, note=None):
@@ -1129,14 +1158,10 @@ def _transcript_line(role, at, text, meta, note=None):
         text = _strip_note(text)
         if meta is True or INJECTED.match(text.strip()):
             role = "notification"
-    label, peer = _peer(text) if role == "notification" else (None, None)
-    if len(text) > TRANSCRIPT_CHARS:
-        text = text[:TRANSCRIPT_CHARS] + f"\n… ({len(text) - TRANSCRIPT_CHARS:,} more characters)"
-    line = {"role": role, "at": at if isinstance(at, str) and at else None, "text": text}
+    label = _peer_label(text) if role == "notification" else None
+    line = {"role": role, "at": at if isinstance(at, str) and at else None, "text": _shown(text)}
     if label:
         line["label"] = label
-    if peer:
-        line["peer"] = peer  # internal: the page takes it off before sending
     if note:
         line["note"] = note
     return line
@@ -1160,14 +1185,24 @@ def _transcript_record(raw):
         text = _joined_text(attachment.get("prompt"))
         if not text.lstrip().startswith("<cross-session-message"):
             return None
-        return _transcript_line("notification", event.get("timestamp") or attachment.get("timestamp"), text, True)
+        line = _transcript_line("notification", event.get("timestamp") or attachment.get("timestamp"), text, True)
+        parts = _peer_parts(text)
+        if parts:
+            line["_queued"] = parts[0][0]  # internal: removed by the page
+        return line
     message = (event.get("message") or event.get("payload") or event) if isinstance(event, dict) else None
     if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
         return None
     text = _joined_text(message.get("content"))
     if not text.strip():
         return None
-    return _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
+    line = _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
+    if event.get("type") == "api-request-blob" and line["role"] == "notification":
+        full = _strip_note(text) if message["role"] == "user" else text
+        parts = _peer_parts(full)
+        if parts:
+            line["_blob"], line["_full"] = parts, full  # internal: removed by the page
+    return line
 
 
 def _json_fragment(raw):
@@ -1266,7 +1301,34 @@ def _transcript_page(read, size, end):
     count = text = 0
     start = None
     malformed = False
-    peers = {}  # (sender, message) -> its line: one message, once per page
+    # A peer message sent mid-turn is a queued_command attachment and again,
+    # in the next api-request-blob row, a system reminder (2026-12-06). Read
+    # backwards, a blob's copies wait here until their attachment comes;
+    # each attachment takes the nearest one, once. Pages are separate reads,
+    # so a pair split across two pages shows both copies.
+    copies = {}  # (sender, message) -> [(blob line, part), ...], file order reversed
+
+    def drop_copy(blob, part):
+        nonlocal count, text
+        full = blob["_full"]
+        at = full.find(part)
+        if at < 0:
+            return
+        full = full[:at].rstrip() + ("\n\n" if full[:at].strip() and full[at + len(part):].strip() else "") \
+            + full[at + len(part):].lstrip()
+        blob["_full"] = full
+        text -= len(blob["text"].encode("utf-8"))
+        if not full.strip():
+            lines[:] = [line for line in lines if line is not blob]
+            count -= 1
+            return
+        blob["text"] = _shown(full)
+        text += len(blob["text"].encode("utf-8"))
+        label = _peer_label(full)
+        if label:
+            blob["label"] = label
+        else:
+            blob.pop("label", None)
 
     def take(raw, length, tail=None):
         nonlocal count, text, malformed
@@ -1281,18 +1343,11 @@ def _transcript_page(read, size, end):
             return False
         if line is None:
             return False  # tool use/results and metadata are skipped, not counted
-        peer = line.pop("peer", None)
-        if peer is not None:
-            # A peer message sent mid-turn is both a queued_command attachment
-            # and, in the next request blob, a system reminder (2026-12-06):
-            # reading backwards, this copy is the earlier one, so it replaces
-            # the later. Pages are separate reads, so a copy on each can stay.
-            later = peers.get(peer)
-            if later is not None:
-                lines.remove(later)
-                count -= 1
-                text -= len(later["text"].encode("utf-8"))
-            peers[peer] = line
+        for key, part in reversed(line.pop("_blob", ())):
+            copies.setdefault(key, []).append((line, part))
+        queued = line.pop("_queued", None)
+        if queued is not None and copies.get(queued):
+            drop_copy(*copies[queued].pop())
         lines.append(line)
         count += 1
         text += len(line["text"].encode("utf-8"))
@@ -1337,6 +1392,8 @@ def _transcript_page(read, size, end):
         note = "Some transcript records could not be parsed."
     elif not lines and start:
         note = f"No messages in the {scanned // 1024:,} KiB read; Older continues further back."
+    for line in lines:
+        line.pop("_full", None)
     lines.reverse()
     return {"lines": lines, "note": note, "start": start, "end": end, "size": size,
             "older": start if start > 0 else None, "newer": end < size}

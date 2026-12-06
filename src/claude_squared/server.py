@@ -1140,7 +1140,8 @@ def pair_create(
             alert fires at this or the global level (pair_settings
             ``context_alert_headroom``), whichever comes first: wait.py exits 8, the
             send result warns, pair_status flags it. Omit for the global default.
-        initial_message: If set, sent as the first turn (as an async task).
+        initial_message: If set, sent as the first turn (as an async task). A
+            Claude pair's copy carries the manager note, as pair_send_async does.
         session_id: Claude: caller-supplied UUID (auto-generated if omitted). Codex
             names its own thread — ignored.
         parent_model: Explicit hint for ``model="match-parent"`` (skips detection).
@@ -1370,6 +1371,9 @@ def pair_create(
                 override_permission_mode=None,
                 on_event=None,
                 lock_acquire_timeout_s=3600.0,
+                # Always async, like pair_send_async: the first briefing is
+                # where a pair most needs its manager's address.
+                manager_note=True,
             )
             state = async_tasks.start_task(name, initial_message, runner, queued=True)
             notification = completion.arm(state, ctx, notification_context)
@@ -2146,8 +2150,14 @@ def _build_send_runner(
             # adapter still waits out below can compact too: the next send
             # then carries the note. Override sends carry it as well: their
             # one-shot process resumes the same session, with SendMessage.
-            note, note_key = (manager_messages.pending_note(reg_mod.get_pair(name))
-                              if manager_note and isinstance(adapter, ClaudeAdapter) else (None, None))
+            # The registry read sits inside the try: the note must never fail
+            # a send.
+            note, note_key = None, None
+            if manager_note and isinstance(adapter, ClaudeAdapter):
+                try:
+                    note, note_key = manager_messages.pending_note(reg_mod.get_pair(name), message)
+                except Exception:
+                    note, note_key = None, None
             if writer is not None:
                 writer.turn_opened(task_id, "send")
             try:
@@ -2296,6 +2306,20 @@ def _build_send_runner(
     return _run
 
 
+def _forget_manager_note(name: str, spec: "PairSpec | None" = None) -> None:
+    """Mark the pair as not told about its manager (manager_messages), e.g.
+    before a compaction that may summarize the note away. Never raises: a
+    registry error here must not fail the operation around it (the worst
+    case is a pair that isn't re-told until its session or manager changes)."""
+    try:
+        if spec is None:
+            spec = reg_mod.get_pair(name)
+        if getattr(spec, "manager_note_key", None) is not None:
+            reg_mod.update_pair(name, manager_note_key=None)
+    except Exception:
+        pass
+
+
 def _build_compact_runner(
     name: str,
     steering_prompt: str | None,
@@ -2359,8 +2383,7 @@ def _build_compact_runner(
             # v0.25: the summary may drop the manager note. Reset before the
             # compaction runs: one that fails after compacting must not leave
             # the pair marked as told.
-            if getattr(current, "manager_note_key", None) is not None:
-                reg_mod.update_pair(name, manager_note_key=None)
+            _forget_manager_note(name, current)
             writer = activity_mod.writer(name, current.backend)
             writer.turn_opened(task_id, "compact")
             try:
@@ -4867,10 +4890,10 @@ def pair_settings_set(
             notices suggest clearing or compacting before the next large task.
             Default 0.40; 0 disables. Applies to ALL pairs; context_alert_at unchanged.
         manager_messages: Default True. A Claude pair's pair_send_async message
-            gets a short trailing note, once per manager and session, naming your
-            session's SendMessage address so the pair can flag a plan-changing
-            finding mid-turn. Never on steers, pair_send or Codex pairs. False
-            turns it off for ALL pairs.
+            (or pair_create initial_message) gets a short trailing note, once per
+            manager and session, naming your session's SendMessage address so the
+            pair can flag a plan-changing finding mid-turn. Never on steers, slash
+            commands, pair_send or Codex pairs. False turns it off for ALL pairs.
         verbose: If True, return full JSON + change messages.
     """
     # Build the kwargs dict with only the fields actually passed (None means
@@ -4940,9 +4963,11 @@ def pair_settings_set(
     lines.append("")
     if fields.keys() - _ALL_PAIRS_SETTINGS:
         lines.append("Creation defaults affect only NEW pairs (use pair_update for existing pairs).")
-    if fields.keys() & _ALL_PAIRS_SETTINGS:
+    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages"}):
         lines.append("Triage/context settings apply to ALL pairs when next read; context_advisory_at "
                      "does not change context_alert_at or standalone wait.py alerts.")
+    if "manager_messages" in fields:
+        lines.append("manager_messages applies to ALL Claude pairs from their next pair_send_async.")
     return "\n".join(lines)
 
 
@@ -6415,6 +6440,11 @@ def pair_invoke(
                     f"Discover available commands via pair_actions('{name}')."
                 )
             adapter = _adapter_for(spec)
+            # /compact through pair_invoke compacts like pair_compact: the
+            # summary may drop the manager note, so reset first (see
+            # _build_compact_runner).
+            if skill_name.strip().lstrip("/").split(" ", 1)[0].lower() == "compact":
+                _forget_manager_note(name, spec)
             writer = activity_mod.writer(name, spec.backend)
             writer.turn_opened(None, "invoke")
             try:

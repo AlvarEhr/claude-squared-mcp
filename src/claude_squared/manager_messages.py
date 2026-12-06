@@ -8,7 +8,8 @@ session's file, and the send runner appends ``note_text`` as a trailer to a
 ``pair_send_async`` message whenever the pair hasn't been told about this
 manager in its current history (``PairSpec.manager_note_key``).
 
-Stdlib and cheap: one ancestor walk plus a scan of the sessions directory per
+Stdlib and cheap: one ancestor walk per server process (re-verified by PID
+and creation time on each use) plus a scan of the sessions directory per
 eligible send. Never raises into a send.
 """
 
@@ -16,7 +17,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import re
 import sys
 
 from claude_squared import process_identity
@@ -35,6 +38,17 @@ _FILETIME_EPOCH = 116444736000000000
 _PROCSTART_IS_FILETIME = sys.platform == "win32"
 # Sessions files are a few hundred bytes; never read a huge one.
 _MAX_ENTRY_BYTES = 256 * 1024
+# A session name goes into SendMessage(to="…") only when it is plain: word
+# characters, spaces, dots, apostrophes and hyphens. A Desktop title can hold
+# quotes or line breaks, which would break the quoted instruction; such a
+# session is addressed by its ``uds:`` socket instead. (``_text`` already
+# strips leading and trailing whitespace.)
+_SAFE_NAME = re.compile(r"[\w .'-]+")
+# (pid, creation time) of this server's claude ancestor, once found. The
+# server's ancestry doesn't change, but the ancestor can exit and its PID be
+# reused, so each use re-checks it with process_identity.matches. A failed
+# walk is not cached: it may have been transient.
+_ANCESTOR: tuple[int, float | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -104,11 +118,39 @@ def _name_is_unique(sessions: Path, own: Path, name: str) -> bool:
     return True
 
 
-def _resolve() -> ManagerPeer | None:
+def _sessions_dir() -> Path:
+    """The CLI's sessions directory. The server inherits the manager CLI's
+    environment, so a manager started with CLAUDE_CONFIG_DIR registers its
+    session there, not under the pairs' claude home (the same lookup as
+    _auto_watch_script.auto_watch_configured)."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(configured) if configured else claude_home()) / "sessions"
+
+
+def _manager_pid() -> int | None:
+    """The nearest claude ancestor's PID, walked once per process: on macOS
+    the walk is a ``ps`` call per level, and it ran on every eligible send
+    under the pair lock."""
+    global _ANCESTOR
+    cached = _ANCESTOR
+    if cached is not None:
+        try:
+            if process_identity.matches(*cached):
+                return cached[0]
+        except Exception:
+            pass
+        _ANCESTOR = None
     pid = claude_ancestor()
+    if pid is not None:
+        _ANCESTOR = (pid, process_identity.started_at(pid))
+    return pid
+
+
+def _resolve() -> ManagerPeer | None:
+    pid = _manager_pid()
     if pid is None:
         return None
-    sessions = claude_home() / "sessions"
+    sessions = _sessions_dir()
     own = sessions / f"{pid}.json"
     entry = _read_entry(own)
     if entry is None or _entry_pid(entry) not in (None, pid):
@@ -120,7 +162,8 @@ def _resolve() -> ManagerPeer | None:
     if socket is None or name is None:
         return None
     uds = "uds:" + socket
-    address = name if _name_is_unique(sessions, own, name) else uds
+    plain = _SAFE_NAME.fullmatch(name) is not None
+    address = name if plain and _name_is_unique(sessions, own, name) else uds
     return ManagerPeer(name=name, address=address, uds=uds, session_id=_text(entry.get("sessionId")))
 
 
@@ -154,14 +197,24 @@ def note_text(pair_name: str, peer: ManagerPeer) -> str:
             f"ends your turn as usual. Your final reply still returns as normal.{MANAGER_NOTE_CLOSE}")
 
 
-def pending_note(spec) -> tuple[str | None, list[str] | None]:
-    """``(note, key)`` when this send should carry the note, else
-    ``(None, None)``. The key — the pair's session, the manager's session and
-    its address — is stored on the spec once the send is delivered; the note
-    repeats only when one of them changes or the pair's history lost it
-    (pair_clear, pair_rewind, compaction reset the stored key)."""
+def pending_note(spec, message: str) -> tuple[str | None, list[str] | None]:
+    """``(note, key)`` when this send of ``message`` should carry the note,
+    else ``(None, None)``. The key — the pair's session, the manager's session
+    and its address — is stored on the spec once the send is delivered; the
+    note repeats only when one of them changes or the pair's history lost it
+    (pair_clear, pair_rewind, compaction reset the stored key).
+
+    No gate on the pair's permission level: SendMessage was delivered from a
+    headless stream-json pair at ``--permission-mode`` manual and plan with no
+    ``--allowedTools``, with no denials (probed 2026-12-06, CLI 2.1.332)."""
     try:
         if getattr(spec, "backend", "claude") != "claude" or not enabled():
+            return None, None
+        # A slash command runs as a command in the stream-json runtime: the
+        # note would become its arguments (``/model x``, ``/compact …``, a
+        # skill), and for a local command the model never sees it. Nothing
+        # is stored, so the next plain message carries the note.
+        if str(message).lstrip().startswith("/"):
             return None, None
         peer = manager_peer()
         if peer is None:

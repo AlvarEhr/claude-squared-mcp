@@ -124,6 +124,13 @@ def is_conversation_row(row: object) -> bool:
 # response (CLI 2.1.332), so hours of them between two sends add up.
 _BOOKKEEPING_SCAN_LIMIT = 8 * 1024 * 1024
 
+# 2026-12-06: how long a send that finds the session file changed waits for
+# this runtime's reader to announce a self-woken turn before treating the
+# write as foreign (PairRuntime.await_own_wake). A peer message wakes an idle
+# pair with a JSONL row that lands before the turn's first stdout event.
+PEER_WAKE_GRACE_S = 2.0
+_PEER_WAKE_POLL_S = 0.05
+
 
 def _claude_executable() -> str:
     env = os.environ.get("CLAUDE_PAIR_CLI_PATH")
@@ -2274,6 +2281,28 @@ class PairRuntime:
                     if cancelled:
                         raise TaskStopped("send cancelled while waiting for a self-woken turn")
             self._implicit_done.wait(timeout=1.0)
+
+    def await_own_wake(self, bound_s: float | None = None) -> bool:
+        """Wait up to ``bound_s`` (default PEER_WAKE_GRACE_S) for this
+        runtime's reader to show a self-woken turn: one open, a wake within
+        its bound, or a result (a turn that opened and closed in between).
+        True when it did — the caller waits that turn out and re-checks
+        is_stale; False when nothing came or the process is gone. Polls,
+        taking _scope_lock only for each look, so the reader, which needs that
+        lock to open the turn, is never held up."""
+        deadline = time.monotonic() + (PEER_WAKE_GRACE_S if bound_s is None else bound_s)
+        seq = self._result_seq
+        while True:
+            if not self.is_alive():
+                return False
+            with self._scope_lock:
+                if self._implicit_scope is not None or self._wake_live_locked():
+                    return True
+            if self._result_seq != seq:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_PEER_WAKE_POLL_S)
 
     def _prepare_solicited_turn(
         self, timeout_seconds: int | None, should_stop: "Callable[[], bool] | None",

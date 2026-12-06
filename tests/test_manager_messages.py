@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from datetime import datetime
 import io
 import json
+import linecache
 import os
 from pathlib import Path
 import queue
@@ -26,6 +27,8 @@ HOME = tempfile.TemporaryDirectory(dir=SCRATCH, prefix="mgrmsg-", ignore_cleanup
 # Isolation BEFORE importing the package: the import runs an orphan sweep.
 os.environ["CLAUDE_HOME"] = str(Path(HOME.name) / "claude")
 os.environ["CODEX_HOME"] = str(Path(HOME.name) / "codex")
+# The sessions directory follows CLAUDE_CONFIG_DIR when set: never the real one.
+os.environ.pop("CLAUDE_CONFIG_DIR", None)
 sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import _auto_watch as H  # noqa: E402
 from claude_squared import async_tasks as AT  # noqa: E402
@@ -38,7 +41,7 @@ from claude_squared import settings as ST  # noqa: E402
 from claude_squared import transcript as T  # noqa: E402
 from claude_squared.adapters import claude as CL  # noqa: E402
 from claude_squared.errors import CLIError  # noqa: E402
-from claude_squared.models import CompactResult, PairSpec, SendResult  # noqa: E402
+from claude_squared.models import CompactResult, CreateResult, PairSpec, SendResult  # noqa: E402
 
 FILETIME_EPOCH = 116444736000000000
 SOCKET = r"\\.\pipe\LOCAL\cc-msg-0123abcd"
@@ -87,6 +90,7 @@ class Base(unittest.TestCase):
         for path in sessions_dir().glob("*.json"):
             path.unlink()
         ST.reset_defaults()
+        self.stack.enter_context(patch.object(MM, "_ANCESTOR", None))  # per-process cache
 
 
 @unittest.skipIf(ME_STARTED is None, "no process creation time on this platform")
@@ -162,6 +166,49 @@ class ResolutionTests(Base):
         self.ancestor.side_effect = RuntimeError("boom")
         self.assertIsNone(MM.manager_peer())
 
+    def test_a_name_that_would_break_the_instruction_is_addressed_by_socket(self):
+        for name in ('Fix "the" bug', "two\nlines", "tab\there", "x\u0007y"):
+            with self.subTest(name=name):
+                plant(os.getpid(), name=name)
+                got = MM.manager_peer()
+                self.assertEqual((got.name, got.address), (name, "uds:" + SOCKET))
+                self.assertNotIn("\n", MM.note_text("p", got).split("SendMessage")[0])
+        for name in ("repo-04", "Sam's review 2.1", "my_repo x"):
+            with self.subTest(name=name):
+                plant(os.getpid(), name=name)
+                self.assertEqual(MM.manager_peer().address, name)
+
+    def test_sessions_dir_follows_claude_config_dir(self):
+        config = Path(HOME.name) / "config-dir"
+        (config / "sessions").mkdir(parents=True, exist_ok=True)
+        entry = {"pid": os.getpid(), "sessionId": "cfg-sid", "name": "cfg-01", "messagingSocketPath": SOCKET,
+                 "procStart": filetime(ME_STARTED)}
+        (config / "sessions" / f"{os.getpid()}.json").write_text(json.dumps(entry), encoding="utf-8")
+        plant(os.getpid())  # the claude home's file: not read while the variable is set
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}):
+            self.assertEqual(MM.manager_peer().session_id, "cfg-sid")
+        self.assertEqual(MM.manager_peer().session_id, "mgr-sid")
+
+    def test_the_ancestor_walk_runs_once_per_process(self):
+        plant(os.getpid())
+        spec = SimpleNamespace(backend="claude", name="p", session_id="s", manager_note_key=None)
+        self.assertIsNotNone(MM.pending_note(spec, "do X")[0])
+        self.assertIsNotNone(MM.pending_note(spec, "do Y")[0])
+        self.assertEqual(self.ancestor.call_count, 1)
+        self.assertEqual(MM._ANCESTOR, (os.getpid(), ME_STARTED))
+        # The cached ancestor no longer matches (it exited, its PID reused): walk again.
+        MM._ANCESTOR = (os.getpid(), ME_STARTED - 100)
+        self.assertIsNotNone(MM.pending_note(spec, "do Z")[0])
+        self.assertEqual(self.ancestor.call_count, 2)
+        # A failed walk is not cached.
+        MM._ANCESTOR = None
+        self.ancestor.return_value = None
+        self.assertIsNone(MM.manager_peer())
+        self.assertIsNone(MM._ANCESTOR)
+        self.ancestor.return_value = os.getpid()
+        self.assertIsNotNone(MM.manager_peer())
+        self.assertEqual(self.ancestor.call_count, 4)
+
 
 class AncestorWalkTests(unittest.TestCase):
     def test_one_walk_shared_with_the_hook(self):
@@ -215,14 +262,14 @@ class NoteDecisionTests(Base):
     def key(self):
         return R.get_pair(self.name).manager_note_key
 
-    def send(self, manager_note=True, compacted=False, fail=None, **overrides):
+    def send(self, manager_note=True, compacted=False, fail=None, message="do X", **overrides):
         spec = R.get_pair(self.name)
         result = SendResult(name=spec.name, response="ok", session_id=spec.session_id,
                             model_used="claude-haiku-4-5", cost_usd=0.0, duration_ms=1, compacted=compacted)
         send = Mock(return_value=result, side_effect=fail)
         kwargs = dict(override_model=None, override_effort=None, override_permission_mode=None)
         kwargs.update(overrides)
-        runner = S._build_send_runner(self.name, "do X", hard_timeout_seconds=5,
+        runner = S._build_send_runner(self.name, message, hard_timeout_seconds=5,
                                       manager_note=manager_note, **kwargs)
         with patch.object(self.adapter, "send", send):
             if fail is None:
@@ -246,6 +293,32 @@ class NoteDecisionTests(Base):
         R.update_pair(self.name, session_id=str(uuid.uuid4()))  # fork/handoff/new session
         self.assertIsNotNone(self.send())
         self.assertIsNone(self.send())
+
+    def test_slash_commands_never_carry_it(self):
+        for message in ("/model sonnet", "  /compact keep the plan", "/review"):
+            with self.subTest(message=message):
+                self.assertIsNone(self.send(message=message))
+                self.assertIsNone(self.key())  # the next plain message is told
+        self.assertIsNotNone(self.send(message="do X /not-a-command"))
+        self.assertIsNotNone(self.key())
+
+    def test_a_note_error_never_fails_the_send(self):
+        for error in (OSError("registry unreadable"), RuntimeError("boom")):
+            with self.subTest(error=error), patch.object(MM, "pending_note", side_effect=error):
+                self.assertIsNone(self.send())  # delivered, without the note
+                self.assertIsNone(self.key())
+        real_get = R.get_pair
+        failed = []
+
+        def flaky_get(name):  # every registry read works except the note's own re-read
+            caller = sys._getframe(1)
+            if "pending_note" in linecache.getline(caller.f_code.co_filename, caller.f_lineno):
+                failed.append(name)
+                raise OSError("registry unreadable")
+            return real_get(name)
+        with patch.object(S.reg_mod, "get_pair", flaky_get):
+            self.assertIsNone(self.send())
+        self.assertEqual(failed, [self.name])
 
     def test_key_survives_a_registry_round_trip_and_none_is_not_written(self):
         raw = json.loads(R.registry_path().read_text(encoding="utf-8"))
@@ -277,7 +350,7 @@ class NoteDecisionTests(Base):
         self.assertIsNone(self.send(manager_note=False))  # blocking pair_send / steer fallback
         self.assertIsNone(self.key())
         codex = R.get_pair(self.name).model_copy(update={"backend": "codex", "model": "gpt-5.5"})
-        self.assertEqual(MM.pending_note(codex), (None, None))
+        self.assertEqual(MM.pending_note(codex, "do X"), (None, None))
         with patch.object(S, "_adapter_for", return_value=Mock()):  # not a ClaudeAdapter
             with patch.object(MM, "pending_note", side_effect=AssertionError("not consulted")):
                 runner = S._build_send_runner(self.name, "do X", hard_timeout_seconds=5, override_model=None,
@@ -322,7 +395,39 @@ class NoteDecisionTests(Base):
         with patch.object(S, "_adapter_for", return_value=fake):
             S._build_compact_runner(self.name, None, compact_timeout_seconds=5)(None)
         self.assertIsNone(self.key())
+
+        for skill, reset in (("review", False), ("compact", True), ("/compact", True)):
+            with self.subTest(skill=skill):
+                told()
+                fake = Mock()
+                fake.invoke_skill.return_value = SendResult(name=self.name, response="ok", session_id="s",
+                                                            model_used="m", duration_ms=1)
+                with patch.object(S, "_adapter_for", return_value=fake):
+                    tool(S.pair_invoke)(self.name, skill, args="keep the plan" if reset else None)
+                self.assertEqual(self.key() is None, reset)
         self.assertIsNotNone(self.send())
+
+    def test_compact_reset_error_does_not_fail_the_compaction(self):
+        self.send()
+        fake = Mock()
+        fake.compact.return_value = CompactResult(name=self.name, session_id="s", pre_tokens=10,
+                                                  post_tokens=5, duration_ms=1, trigger="manual")
+        with patch.object(S, "_adapter_for", return_value=fake), \
+                patch.object(S.reg_mod, "update_pair", side_effect=OSError("locked")):
+            S._build_compact_runner(self.name, None, compact_timeout_seconds=5)(None)
+        fake.compact.assert_called_once()
+
+    def test_settings_confirmation_names_what_was_set(self):
+        out = tool(S.pair_settings_set)(manager_messages=False)
+        self.assertIn("manager_messages applies to ALL Claude pairs", out)
+        self.assertNotIn("Triage/context", out)
+        self.assertNotIn("Creation defaults", out)
+        out = tool(S.pair_settings_set)(interim_triage="auto")
+        self.assertIn("Triage/context settings apply to ALL pairs", out)
+        self.assertNotIn("manager_messages applies", out)
+        out = tool(S.pair_settings_set)(manager_messages=True, context_advisory_at=0.5)
+        self.assertIn("Triage/context settings apply to ALL pairs", out)
+        self.assertIn("manager_messages applies to ALL Claude pairs", out)
 
     def test_auto_compaction_seen_by_the_reader_resets_it(self):
         self.send()
@@ -357,6 +462,15 @@ class ToolWiringTests(Base):
         with patch.object(AT, "wait_for_task", return_value=SimpleNamespace(status="stopped")):
             asyncio.run(tool(S.pair_send)(self.name, "do X"))
         self.assertFalse(self.flag())
+
+    def test_pair_create_initial_message_asks(self):
+        name = "mmc-" + uuid.uuid4().hex[:8]
+        fake = Mock()
+        fake.create.return_value = CreateResult(name=name, session_id=str(uuid.uuid4()))
+        with patch.object(S, "_adapter_for", return_value=fake):
+            tool(S.pair_create)(name, model="haiku", initial_message="read the plan")
+        self.assertEqual(self.build.call_args.args[:2], (name, "read the plan"))
+        self.assertTrue(self.flag())
 
 
 class PreviewTests(Base):
@@ -445,42 +559,159 @@ class PreviewTests(Base):
 class PeerWakeStalenessTests(Base):
     """Regression: an idle pair woken by a peer message (its own CLI starts a
     turn) must not read as a foreign write at the next send — a respawn would
-    tree-kill the pair's background work."""
+    tree-kill the pair's background work. The CLI writes the wake row before
+    the reader sees the turn on stdout; ClaudeAdapter.send gives the reader a
+    short bound (PairRuntime.await_own_wake) to announce it."""
 
-    def test_peer_message_wake_keeps_the_runtime(self):
-        spec = PairSpec(name="mmw-" + uuid.uuid4().hex[:8], session_id=str(uuid.uuid4()), model="haiku",
+    PEER_TEXT = ('Another Claude session sent a message:\n<cross-session-message from="uds:' + SOCKET
+                 + '" from-name="x">hi</cross-session-message>')
+
+    def setUp(self):
+        super().setUp()
+        self.spec = PairSpec(name="mmw-" + uuid.uuid4().hex[:8], session_id=str(uuid.uuid4()), model="haiku",
+                             cwd=str(Path(HOME.name) / "work"))
+        R.add_pair(self.spec)
+        self.rt = RT.PairRuntime(self.spec, CL.ClaudeAdapter())
+        self.path = self.rt._jsonl_path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "hi"}}) + "\n",
+                             encoding="utf-8")
+        self.rt._mark_jsonl_seen()  # the previous send's result
+        time.sleep(0.05)  # past the mtime epsilon
+        self.append({"type": "user", "uuid": "u2", "parentUuid": "u1", "origin": {"kind": "peer"},
+                     "message": {"role": "user", "content": self.PEER_TEXT}})
+
+    def append(self, row):
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def turn_starts(self):
+        self.rt._on_event_for_log(json.dumps({"type": "user", "message": {"role": "user",
+                                                                          "content": self.PEER_TEXT}}))
+
+    def turn_ends(self):
+        self.append({"type": "assistant", "uuid": "a2", "parentUuid": "u2",
+                     "message": {"role": "assistant", "content": [{"type": "text", "text": "noted"}]}})
+        self.rt._on_event_for_log(json.dumps({"type": "assistant", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": "noted"}]}}))
+        self.rt._on_event_for_log(json.dumps({"type": "result", "subtype": "success", "result": "noted",
+                                              "duration_ms": 5, "total_cost_usd": 0.0}))
+
+    def adapter_send(self, events=()):
+        """ClaudeAdapter.send's warm path against this runtime (alive, its
+        own send mocked); ``events`` = (delay_s, callable) run meanwhile as
+        the reader would."""
+        self.rt.proc = SimpleNamespace(poll=lambda: None, pid=os.getpid(), stdin=io.BytesIO())
+        adapter = CL.ClaudeAdapter()
+        reg = Mock()
+        reg.get_or_start.return_value = self.rt
+        timers = [threading.Timer(delay, fn) for delay, fn in events]
+        with patch.object(RT, "registry", return_value=reg), \
+                patch.object(adapter, "session_exists", return_value=True), \
+                patch.object(adapter, "_build_send_result", side_effect=lambda spec, rj: rj), \
+                patch.object(self.rt, "send", return_value={"type": "result", "result": "ok"}) as send:
+            for timer in timers:
+                timer.start()
+            started = time.monotonic()
+            try:
+                out = adapter.send(self.spec, "do X", timeout_seconds=10)
+            finally:
+                for timer in timers:
+                    timer.join(5)
+        return out, reg, send, time.monotonic() - started
+
+    def test_is_stale_alone_reads_the_gap_as_foreign(self):
+        # What the adapter has to bridge: the runtime alone can't tell the
+        # pair's own wake row from another process's until the reader speaks.
+        self.assertTrue(self.rt.is_stale())
+        self.turn_starts()
+        self.assertIsNotNone(self.rt._implicit_scope)
+        self.assertFalse(self.rt.is_stale())  # guarded while the turn runs
+        self.turn_ends()
+        self.assertIsNone(self.rt._implicit_scope)
+        self.assertFalse(self.rt.is_stale())  # the turn's close took the rows as our own
+
+    def test_a_wake_announced_within_the_bound_keeps_the_runtime(self):
+        out, reg, send, elapsed = self.adapter_send(events=((0.3, self.turn_starts), (0.7, self.turn_ends)))
+        reg.evict.assert_not_called()
+        send.assert_called_once()
+        self.assertFalse(self.rt.is_stale())
+        self.assertGreaterEqual(out["_self_woken"]["waited_s"], 0.2)  # the send waited the turn out
+        self.assertGreaterEqual(elapsed, 0.6)
+
+    def test_a_wake_that_opened_and_closed_within_the_bound_keeps_it(self):
+        def whole_turn():
+            self.turn_starts()
+            self.turn_ends()
+        out, reg, send, _ = self.adapter_send(events=((0.2, whole_turn),))
+        reg.evict.assert_not_called()
+        send.assert_called_once()
+
+    def test_a_foreign_write_with_no_announcement_evicts_after_the_bound(self):
+        with patch.object(RT, "PEER_WAKE_GRACE_S", 0.4):
+            out, reg, send, elapsed = self.adapter_send()
+        reg.evict.assert_called_once()
+        send.assert_called_once()
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertLess(elapsed, 3)
+
+    def test_a_dead_runtime_does_not_wait(self):
+        self.rt.proc = SimpleNamespace(poll=lambda: 1)
+        started = time.monotonic()
+        self.assertFalse(self.rt.await_own_wake(5))
+        self.assertLess(time.monotonic() - started, 1)
+
+
+class OneShotCompactionTests(Base):
+    """An override send's one-shot ``--output-format json`` reports only the
+    final result: an auto-compaction during it is read from the JSONL."""
+
+    def run_one_shot(self, rows):
+        spec = PairSpec(name="mmo-" + uuid.uuid4().hex[:8], session_id=str(uuid.uuid4()), model="haiku",
                         cwd=str(Path(HOME.name) / "work"))
         R.add_pair(spec)
-        rt = RT.PairRuntime(spec, CL.ClaudeAdapter())
-        path = rt._jsonl_path
+        adapter = CL.ClaudeAdapter()
+        path = adapter.transcript_path(spec)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "hi"}}) + "\n",
+        path.write_text(json.dumps({"type": "system", "subtype": "compact_boundary"}) + "\n"  # an old one
+                        + json.dumps({"type": "user", "uuid": "u1", "message": {"content": "hi"}}) + "\n",
                         encoding="utf-8")
-        rt._mark_jsonl_seen()  # the previous send's result
-        time.sleep(0.05)  # past the mtime epsilon
-        peer_text = ('Another Claude session sent a message:\n<cross-session-message from="uds:' + SOCKET
-                     + '" from-name="x">hi</cross-session-message>')
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"type": "user", "uuid": "u2", "parentUuid": "u1", "origin": {"kind": "peer"},
-                                "message": {"role": "user", "content": peer_text}}) + "\n")
-        # Before the reader sees the turn on stdout, the CLI's peer row alone
-        # reads as a foreign write, as a task-notification wake's row does:
-        # the send path waits out a wake the reader knows of, not this window.
-        self.assertTrue(rt.is_stale())
-        # The self-woken turn as the reader sees it on stdout.
-        rt._on_event_for_log(json.dumps({"type": "user", "message": {"role": "user", "content": peer_text}}))
-        self.assertIsNotNone(rt._implicit_scope)
-        self.assertFalse(rt.is_stale())  # guarded while the turn runs
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"type": "assistant", "uuid": "a2", "parentUuid": "u2",
-                                "message": {"role": "assistant", "content": [{"type": "text", "text": "noted"}]}})
-                    + "\n")
-        rt._on_event_for_log(json.dumps({"type": "assistant", "message": {
-            "role": "assistant", "content": [{"type": "text", "text": "noted"}]}}))
-        rt._on_event_for_log(json.dumps({"type": "result", "subtype": "success", "result": "noted",
-                                         "duration_ms": 5, "total_cost_usd": 0.0}))
-        self.assertIsNone(rt._implicit_scope)
-        self.assertFalse(rt.is_stale())  # the turn's close took the rows as our own
+        seen = {}
+
+        def run_print(args, **kwargs):
+            with open(path, "a", encoding="utf-8") as f:
+                for row in rows:
+                    f.write(json.dumps(row) + "\n")
+            return {"type": "result", "result": "ok"}
+
+        def build(spec_, result_json):
+            seen.update(result_json)
+            return SendResult(name=spec.name, response="ok", session_id="s", model_used="m", duration_ms=1,
+                              compacted=bool(result_json.get("_compacted")))
+        with patch.object(adapter, "_spawn_env", return_value={}), \
+                patch.object(adapter, "_run_print", side_effect=run_print), \
+                patch.object(adapter, "_build_send_result", side_effect=build), \
+                patch.object(AT, "mark_task_executing"):
+            result = adapter.send(spec, "do X", effort="low", task_id="send-3")
+        return result, seen
+
+    def test_a_compaction_during_the_turn_is_reported(self):
+        result, seen = self.run_one_shot([
+            {"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}},
+            {"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "ok"}]}}])
+        self.assertTrue(seen.get("_compacted"))
+        self.assertTrue(result.compacted)
+
+    def test_no_compaction_and_older_boundaries_do_not_count(self):
+        result, seen = self.run_one_shot([
+            {"type": "assistant", "uuid": "a1",
+             "message": {"content": [{"type": "text", "text": "about compact_boundary rows"}]}}])
+        self.assertNotIn("_compacted", seen)
+        self.assertFalse(result.compacted)
+
+    def test_unreadable_counts_as_compacted(self):
+        self.assertTrue(CL.compacted_since(Path(HOME.name) / "missing.jsonl", 0))
+        self.assertFalse(CL.compacted_since(None, 0))
 
 
 if __name__ == "__main__":

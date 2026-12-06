@@ -524,7 +524,7 @@ class SnapshotTests(unittest.TestCase):
             return {"type": "api-request-blob", "hash": "h", "message": {"role": "user", "content": [
                 {"tool_use_id": "toolu_1", "type": "tool_result", "content": "A"}, {"type": "text", "text": text}]}}
         reminder = ('<system-reminder id="374e226e8dbb6827">\nAnother Claude session sent a message while you were working:\n'
-                    + block + "\n\nThis came from another Claude session.\n</system-reminder>")
+                    + block + '\n\nThis came from another Claude session.\n</system-reminder id="374e226e8dbb6827">')
         self.transcript([
             blob("<system-reminder>\nCodebase and user instructions are shown below.\n</system-reminder>"),
             self.said("user", "Build the parser"),
@@ -544,11 +544,59 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(lines[0]["text"].startswith("<system-reminder>\nCodebase"))
         self.assertEqual(lines[2]["text"], block)  # the earlier copy, the attachment, is kept
         self.assertIn("A second note.", lines[3]["text"])
-        self.assertTrue(all("peer" not in line for line in lines))
+        self.assertTrue(all(not key.startswith("_") for line in lines for key in line))
         # The blob alone (attachment read on another page or absent) is still labelled.
         self.transcript([self.said("user", "Build the parser"), blob(reminder)])
         lines = P.transcript_page(self.home, "scout")["lines"]
         self.assertEqual(lines[1].get("label"), "message from another session (builder)")
+
+    def peer_rows(self, body):
+        block = self.peer_block("builder", body)
+        attachment = {"type": "attachment", "timestamp": "t",
+                      "attachment": {"type": "queued_command", "prompt": block, "commandMode": "prompt"}}
+        # The closing tag repeats the id, as in the 2026-12-06 probe.
+        reminder = ('<system-reminder id="r1">\nAnother Claude session sent a message while you were working:\n'
+                    + block + '\n\nThis came from another Claude session.\n</system-reminder id="r1">')
+        return block, attachment, reminder
+
+    def blob(self, *texts):
+        return {"type": "api-request-blob", "hash": "h", "message": {"role": "user", "content": [
+            {"tool_use_id": "toolu_1", "type": "tool_result", "content": "A"}]
+            + [{"type": "text", "text": text} for text in texts]}}
+
+    def test_transcript_pairs_each_peer_attachment_with_one_blob_copy_only(self):
+        block, attachment, reminder = self.peer_rows("status?")
+        idle = {"type": "user", "isMeta": True, "timestamp": "t", "message": {"role": "user", "content":
+                "Another Claude session sent a message:\n" + block}}
+        self.transcript([
+            # Sent twice: each attachment takes its own blob copy.
+            attachment, self.blob(reminder), attachment, self.blob(reminder), self.said("assistant", "two"),
+            # Never paired: two blob rows, two attachments, or a user row.
+            self.blob(reminder), self.blob(reminder),
+            attachment, attachment,
+            idle, attachment,
+        ])
+        page = P.transcript_page(self.home, "scout")
+        self.assertIsNone(page["older"])
+        texts = [line["text"] if line["role"] == "assistant" else
+                 "attachment" if line["text"] == block else
+                 "user row" if line["text"].startswith("Another Claude session sent a message:") else
+                 "blob" if line["text"] == reminder else line["text"] for line in page["lines"]]
+        self.assertEqual(texts, ["attachment", "attachment", "two", "blob", "blob",
+                                 "attachment", "attachment", "user row", "attachment"])
+        self.assertTrue(all(line.get("label") == "message from another session (builder)"
+                            for line in page["lines"] if line["role"] == "notification"))
+
+    def test_transcript_keeps_other_reminder_text_in_a_blob_that_carried_a_peer_message(self):
+        block, attachment, reminder = self.peer_rows("status?")
+        other = "<system-reminder>\nThe date has changed.\n</system-reminder>"
+        self.transcript([attachment, self.blob(other, reminder), self.blob(reminder + "\n" + other), self.said("assistant", "ok")])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        # The first blob's copy pairs with the attachment and only it goes;
+        # the second blob is not paired, so it stays whole and labelled.
+        self.assertEqual([line["text"] for line in lines], [block, other, reminder + "\n" + other, "ok"])
+        self.assertEqual([line.get("label") for line in lines], [
+            "message from another session (builder)", None, "message from another session (builder)", None])
 
     def test_transcript_strips_only_a_trailing_claude_squared_note(self):
         middle = "Read <claude-squared-note>this stays</claude-squared-note> and go on."

@@ -364,6 +364,40 @@ def session_cost_baseline(path: Path | None) -> float:
         return cached[1] if cached else 0.0
 
 
+def _file_size(path: Path | None) -> int | None:
+    try:
+        return path.stat().st_size if path is not None else None
+    except OSError:
+        return None
+
+
+def compacted_since(path: Path | None, offset: int | None) -> bool:
+    """A ``compact_boundary`` row was appended to the session JSONL past
+    ``offset``: a one-shot override send's ``--output-format json`` reports
+    only the final result, so an auto-compaction during its turn shows only
+    here (the JSONL keeps one such row per compaction, as pair_compact's
+    recovery relies on). Used to re-arm the manager note. Never raises; True
+    when the file can't be read, since repeating the note is harmless and
+    losing it is silent."""
+    if path is None or offset is None:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for line in f:
+                if b"compact_boundary" not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("subtype") == "compact_boundary":
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 # str(path) -> (offset just past the last complete line scanned, value found up to there,
 #               the 64 bytes before that offset: a rewind elsewhere that regrew the file changes them)
 _BASELINE_CACHE: dict[str, tuple[int, float, bytes]] = {}
@@ -943,6 +977,18 @@ class ClaudeAdapter(PairAdapter):
             # MCP server, an override send's one-shot from this one, a manual
             # resume — still respawns: history must not fork.
             pre_wait_s = rt.wait_for_implicit_idle(timeout_seconds, should_stop)
+            # 2026-12-06: an idle pair woken by another session's SendMessage
+            # (a peer message) gets the CLI's user row in its JSONL before our
+            # reader sees the self-woken turn start on stdout, so a send in
+            # that gap read the pair's own turn as a foreign write and the
+            # respawn killed its background work. Give our reader a short
+            # bound to announce a turn; if it does, wait that turn out — its
+            # close takes the rows as ours — and check again. The rows'
+            # structure is not trusted (another CLI resuming the same session
+            # writes identical ones): only our own reader's word keeps the
+            # runtime, and with no announcement the write is foreign.
+            if rt.is_stale() and rt.await_own_wake():
+                pre_wait_s += rt.wait_for_implicit_idle(timeout_seconds, should_stop)
             if rt.is_stale():
                 live = rt.live_background_work()
                 if live and not rt.appended_conversation():
@@ -985,6 +1031,7 @@ class ClaudeAdapter(PairAdapter):
         refuse_if_shutting_down()
         mark_task_executing(task_id)
         baseline = session_cost_baseline(self.transcript_path(spec))  # what --resume restores
+        jsonl_start = _file_size(self.transcript_path(spec))
         # v0.24: the send's main.log line, like the warm runtime's, written
         # only once the --print process ran (a refused or failed spawn
         # delivered nothing), stamped with its spawn time. A one-shot turn has
@@ -997,6 +1044,10 @@ class ClaudeAdapter(PairAdapter):
         if isinstance(result_json, dict) and result_json.get("total_cost_usd") is not None:
             # v0.23.3: a resumed one-shot process reports the session's running total.
             result_json["_turn_cost_usd"] = cost_share(result_json.get("total_cost_usd"), baseline)
+        if isinstance(result_json, dict) and compacted_since(self.transcript_path(spec), jsonl_start):
+            # A manager note from this or an earlier send may be summarized
+            # away: the runner then resets the "told" key (manager_messages).
+            result_json["_compacted"] = True
         return self._build_send_result(spec, result_json)
 
     def compact(self, spec: PairSpec, steering_prompt: str | None = None,

@@ -349,15 +349,18 @@ address. The note tells the pair to send at most one message per turn, and only
 for a finding that changes the plan. The message arrives in your session as a
 `<cross-session-message>` starting `[pair <name>]`. If your session is idle,
 it starts a new turn there. It is fire-and-forget: the pair's final reply still
-comes back as usual.
+comes back as usual. `SendMessage` works at every permission level, read-only
+and plan included. To answer a pair, use `pair_send_async(steer=True)`, not
+`SendMessage`: a steer is tracked as part of the running task, while a
+`SendMessage` into a pair skips the send queue and no task tracks it.
 
-The note is repeated only when the manager session, the pair's session, or the
-pair's history changes (`pair_clear`, `pair_rewind`, `pair_compact`,
-auto-compaction). It is never added to steers, blocking `pair_send` or Codex
-pairs. Logs, rewind points and the Pairs pane show your message without it.
-Your server must run under a `claude` CLI that registers sessions for messaging;
-otherwise no note is added. Turn it off for all pairs with
-`pair_settings_set(manager_messages=False)`.
+`pair_create`'s initial message carries the note too. After that it is repeated
+only when the manager session, the pair's session, or the pair's history
+changes (`pair_clear`, `pair_rewind`, any compaction). It is never added to
+steers, blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
+and the Pairs pane show your message without it. Your server must run under a
+`claude` CLI that registers sessions for messaging; otherwise no note is added.
+Turn it off for all pairs with `pair_settings_set(manager_messages=False)`.
 
 ### Host restarts
 
