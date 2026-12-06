@@ -121,11 +121,27 @@ and none of them is the send's or its steers', or it lists none and our frame
 is still `queued`. Anything less certain is accepted as before, so a CLI
 without lists or lifecycle events behaves as it did. A refused result is
 recorded as an unattributed self-woken turn (a main.log line says so), and the
-send keeps waiting. Safety net: if our frame's lifecycle reaches `completed`
-with no result accepted, the refused result becomes the send's reply. A stop
-skips the check, so its ack still ends the send. `tests/test_attribution.py`
-covers each case. Not probed: API-error and max-turns results, and lifecycle
-events on CLIs before 2.1.332.
+send keeps waiting. A refused result is never held forever. It becomes the
+send's reply when our frame's lifecycle reaches any state other than `queued`
+or `started` (`completed` included), or when our frame is still `queued` and
+the CLI has emitted nothing for 30 s since the refusal. A stop skips the
+check, so its ack still ends the send. `tests/test_attribution.py` covers each
+case, including sends with no timeout.
+
+Steers: a steer written while our frame is queued behind a wake does not get
+folded in alone. Probed the same day (2 trials): our frame and the steer were
+both `queued`, the CLI started both at the wake's next tool-round boundary, and
+one result listed both. That result is the send's reply. A result listing only
+the steer has not been seen. If it happened, it would be accepted as the reply,
+a misattribution but no hang (pinned by a test).
+
+Still as before: a wake whose result arrives before our frame's first `queued`
+event (about 0.7 s after the write on an idle CLI) is accepted as the send's
+reply. A send stopped while its frame is queued behind a wake ends on the
+wake's interrupted result. Whether the interrupt also clears the CLI's queue is
+unprobed: if not, the stopped message runs afterwards as a self-woken turn.
+Also not probed: API-error and max-turns results, and lifecycle events on CLIs
+before 2.1.332.
 
 The other direction is the
 `<claude-squared-note>` on `pair_send_async` (README, "Pairs messaging their

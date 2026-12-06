@@ -32,9 +32,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import registry as R  # noqa: E402
 from claude_squared import runtime as RT  # noqa: E402
 from claude_squared.adapters.claude import ClaudeAdapter  # noqa: E402
+from claude_squared.errors import CLIError  # noqa: E402
 from claude_squared.models import PairSpec  # noqa: E402
 
 REJECTED = "ANOTHER TURN ENDED INSIDE A SEND"
+RELEASED = "HELD RESULT RELEASED TO THE SEND"
 
 
 def lifecycle(command_uuid, state):
@@ -224,7 +226,8 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(out["result"], "MISJUDGED")
         # Booked once, with the unattributed record — not again by the send.
         self.assertEqual(out["_turn_cost_usd"], 0.0)
-        self.assertIn("SEND'S MESSAGE COMPLETED WITH NO RESULT OF ITS OWN", self.log())
+        self.assertIn("HELD RESULT RELEASED TO THE SEND: the send's message reached lifecycle "
+                      "state 'completed'", self.log())
         self.assertIsNone(self.rt._activity._state["turn"])
 
     def test_08b_safety_net_does_not_fire_after_our_result(self):
@@ -235,7 +238,7 @@ class AttributionTests(unittest.TestCase):
         self.feed(result("OURS", 2.0, [ours]))
         self.feed(lifecycle(ours, "completed"))
         self.assertEqual(self.outcome()["result"], "OURS")
-        self.assertNotIn("SEND'S MESSAGE COMPLETED", self.log())
+        self.assertNotIn("HELD RESULT RELEASED", self.log())
 
     def test_09_steered_scope_later_result_lists_only_the_steer(self):
         ours = self.start_send()
@@ -295,6 +298,148 @@ class AttributionTests(unittest.TestCase):
         self.assertIsInstance(self.finished.get_nowait(), RT.CommandTimeout)
         self.assertIsNone(self.rt._current_scope)
         self.assert_one_rejected("WAKE", 1.0)
+
+    # -- review round 1: no hold may wait forever (P2) --
+
+    def test_14_unprobed_lifecycle_state_releases_the_hold_without_timeout(self):
+        ours = self.start_send(timeout=None)
+        self.feed(lifecycle(ours, "queued"))
+        self.feed(result("WAKE", 1.0))
+        self.still_waiting()
+        self.feed(lifecycle(ours, "dropped"))  # a state the probe never saw
+        out = self.outcome()
+        self.assertEqual(out["result"], "WAKE")
+        self.assertEqual(out["_turn_cost_usd"], 0.0)
+        self.assertIn(RELEASED + ": the send's message reached lifecycle state 'dropped'", self.log())
+
+    def test_15_quiet_queued_frame_releases_the_hold_without_timeout(self):
+        self.stack.enter_context(patch.object(RT, "HELD_QUIET_RELEASE_S", 1.0))
+        ours = self.start_send(timeout=None)
+        self.feed(lifecycle(ours, "queued"))
+        self.feed(result("WAKE", 1.0))
+        # Any stdout line resets the quiet clock: a CLI still talking (here
+        # another frame's lifecycle and a status line) keeps the hold.
+        for _ in range(6):
+            time.sleep(0.4)
+            self.feed(lifecycle(str(uuid.uuid4()), "started"))
+            self.feed({"type": "system", "subtype": "status", "status": "thinking"})
+        self.still_waiting()
+        out = self.outcome(timeout=5)  # then quiet: released by send()'s read loop
+        self.assertEqual(out["result"], "WAKE")
+        self.assertEqual(out["_turn_cost_usd"], 0.0)
+        self.assertIn(RELEASED + ": the send's message stayed queued and the CLI emitted nothing", self.log())
+        self.assertIsNone(self.rt._activity._state["turn"])
+
+    def test_15b_quiet_clock_never_releases_a_started_frame(self):
+        # Our own turn may think silently for a long time: only "queued" counts.
+        self.stack.enter_context(patch.object(RT, "HELD_QUIET_RELEASE_S", 0.3))
+        ours = self.start_send(timeout=None)
+        self.feed(lifecycle(ours, "queued"))
+        self.feed(result("WAKE", 1.0))
+        self.feed(lifecycle(ours, "started"))
+        time.sleep(1.6)
+        self.still_waiting()
+        self.feed(result("OURS", 2.0, [ours]))
+        self.assertEqual(self.outcome()["result"], "OURS")
+        self.assertNotIn(RELEASED, self.log())
+
+    # -- review round 1: steers with a queued frame (P3.1, P3.2) --
+
+    def steer_now(self):
+        self.rt._steer_supported = True
+        task, _ = self.rt.steer("follow-up")
+        self.assertEqual(task, "send-1")
+        return self.frames()[-1]["uuid"]
+
+    def test_16_steer_drained_with_the_queued_frame_into_a_wake(self):
+        # Probe 2026-12-06 (CLI 2.1.332, 2 trials): frame A queued behind a
+        # peer wake, steer S written during the wake's tool round: A and S
+        # start together at the tool-round boundary; ONE result lists both.
+        foreign = str(uuid.uuid4())
+        self.feed(lifecycle(foreign, "started"))
+        ours = self.start_send()
+        self.feed(lifecycle(ours, "queued"))
+        steer = self.steer_now()
+        self.feed(lifecycle(steer, "queued"))
+        self.feed(lifecycle(ours, "started"))
+        self.feed(lifecycle(steer, "started"))
+        self.feed(result("BOTH", 1.0, [ours, steer]))
+        out = self.outcome()
+        self.assertEqual(out["result"], "BOTH")
+        self.assertEqual(self.scope.pending_steers, set())
+        self.assertEqual(self.pending(), [])
+
+    def test_16b_steer_folded_without_the_queued_frame_is_taken_as_the_reply(self):
+        # Never seen in the probe, pinned as current behaviour: a result
+        # listing only the steer while A is queued is the send's reply (a
+        # known misattribution if the CLI ever did this), and nothing hangs.
+        ours = self.start_send()
+        self.feed(lifecycle(ours, "queued"))
+        steer = self.steer_now()
+        self.feed(result("STEER ONLY", 1.0, [steer]))
+        out = self.outcome()
+        self.assertEqual(out["result"], "STEER ONLY")
+        self.assertEqual(self.scope.pending_steers, set())
+        self.assertEqual(self.scope.payload_state, "queued")
+
+    def test_17_release_with_a_steer_pending_takes_the_steer_abort_path(self):
+        # The forced release publishes steer_abort, so send() stops the
+        # runtime to discard the unconsumed input and raises, exactly as for
+        # any turn that ends before all its steers were consumed.
+        stop = self.stack.enter_context(patch.object(self.rt, "stop", return_value="stopped"))
+        ours = self.start_send()
+        self.feed(lifecycle(ours, "queued"))
+        steer = self.steer_now()
+        self.feed(result("WAKE", 1.0))
+        self.still_waiting()
+        self.feed(lifecycle(ours, "completed"))
+        self.thread.join(3)
+        self.assertFalse(self.thread.is_alive())
+        err = self.finished.get_nowait()
+        self.assertIsInstance(err, CLIError)
+        self.assertIn("before all steers were consumed", str(err))
+        stop.assert_called_once()
+        self.assertTrue(self.scope.result_snapshot["steer_abort"])
+        self.assertEqual(self.scope.pending_steers, {steer})
+
+    # -- review round 1: more holds (P3.4) --
+
+    def test_18_second_wake_while_a_result_is_held(self):
+        ours = self.start_send()
+        self.feed(lifecycle(ours, "queued"))
+        self.feed(result("WAKE 1", 1.0))
+        self.assertEqual(self.scope.held_result["result"], "WAKE 1")
+        self.feed(lifecycle(str(uuid.uuid4()), "started"))
+        self.feed(result("WAKE 2", 1.5))
+        self.still_waiting()
+        self.assertEqual(self.scope.held_result["result"], "WAKE 2")  # the copy is replaced
+        recs = self.pending()
+        self.assertEqual([r["response_preview"] for r in recs], ["WAKE 1", "WAKE 2"])
+        self.assertEqual({r["status"] for r in recs}, {"unattributed"})
+        self.assertEqual([round(r["cost_usd"], 6) for r in recs], [1.0, 0.5])
+        self.assertEqual(self.log().count(REJECTED), 2)
+        self.feed(lifecycle(ours, "started"))
+        self.feed(result("OURS", 2.25, [ours]))
+        self.feed(lifecycle(ours, "completed"))
+        out = self.outcome()
+        self.assertEqual(out["result"], "OURS")
+        self.assertAlmostEqual(out["_turn_cost_usd"], 0.75)
+        self.assertIsNone(self.scope.held_result)
+        self.assertNotIn(RELEASED, self.log())
+
+    def test_19_stop_after_the_hold_while_our_frame_runs(self):
+        ours = self.start_send()
+        self.feed(lifecycle(ours, "queued"))
+        self.feed(result("WAKE", 1.0))
+        self.feed(lifecycle(ours, "started"))
+        self.assertTrue(self.rt._claim_interrupt())  # pair_stop's interrupt
+        self.feed(result("", 1.5, subtype="error_during_execution", is_error=True))
+        out = self.outcome()
+        self.assertEqual(out["subtype"], "error_during_execution")
+        self.assertAlmostEqual(out["_turn_cost_usd"], 0.5)
+        self.assertIsNone(self.scope.held_result)
+        self.assertEqual(len(self.pending()), 1)  # only the wake
+        self.assertEqual(self.rt._activity._state["window_turns"][-1]["status"], "stopped")
 
 
 if __name__ == "__main__":

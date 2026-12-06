@@ -130,6 +130,11 @@ _BOOKKEEPING_SCAN_LIMIT = 8 * 1024 * 1024
 # pair with a JSONL row that lands before the turn's first stdout event.
 PEER_WAKE_GRACE_S = 2.0
 _PEER_WAKE_POLL_S = 0.05
+# A result refused as not the send's own while the send's frame read "queued"
+# is handed to the send after all once the frame is still queued and the CLI
+# has emitted nothing for this long (PairRuntime._release_quiet_hold). Probe
+# 2026-12-06: a queued frame starts within ~1 s of the previous result.
+HELD_QUIET_RELEASE_S = 30.0
 
 
 def _claude_executable() -> str:
@@ -574,6 +579,7 @@ class TurnLogScope:
         self.own_uuids: set[str] = set()
         self.payload_state: str | None = None
         self.held_result: dict[str, Any] | None = None
+        self.held_at: float | None = None  # monotonic, when held_result was set
 
 
 class PairRuntime:
@@ -740,6 +746,9 @@ class PairRuntime:
         # the second as its reply.
         self._stale_notices: list[str] = []
         self._assistant_since_result = False
+        # Monotonic time of the reader's latest stdout line, whatever it was:
+        # the quiet clock for a refused result (_release_quiet_hold).
+        self._last_event_at = 0.0
         # v0.16.0: monotonic time of the latest sign that a self-woken turn is
         # starting with no scope open yet — a background completion, or a
         # system:init after this runtime's first result (CLI 2.1.280 emits
@@ -1487,6 +1496,7 @@ class PairRuntime:
         line = raw_line.strip()
         if not line:
             return None
+        self._last_event_at = time.monotonic()
         try:
             ev = json.loads(line)
         except Exception:
@@ -2118,6 +2128,7 @@ class PairRuntime:
                 if foreign is not None:
                     # A copy: _close_implicit_turn below books its cost.
                     solicited.held_result = dict(ev)
+                    solicited.held_at = time.monotonic()
                 else:
                     solicited.held_result = None
                     if not self._accept_solicited_locked(solicited, ev):
@@ -2231,8 +2242,11 @@ class PairRuntime:
         frame's result; a frame folded into a running turn reads started
         mid-turn). Other frames (steers, a peer wake's foreign command) are
         ignored. Safety net, so no send can hang on a misjudged result: when
-        the send's frame completes and no result was accepted since the
-        last one judged foreign, that one becomes the send's reply."""
+        the send's frame leaves the queued/started states (completed, or a
+        state the probe never saw: dropped, cancelled, failed, ...) and no
+        result was accepted since the last one judged foreign, that one
+        becomes the send's reply. Before this release existed, the same
+        unprobed CLI behaviour gave a misattributed reply, never a hang."""
         cmd, state = ev.get("command_uuid"), ev.get("state")
         if not isinstance(cmd, str) or not isinstance(state, str):
             return
@@ -2243,27 +2257,63 @@ class PairRuntime:
             if state == "queued" and scope.payload_state is not None:
                 return  # never back to "queued" once it moved on
             scope.payload_state = state
-            held = scope.held_result
-            release = (state == "completed" and held is not None
-                       and scope.result_snapshot is None)
-            if release:
-                scope.held_result = None
-                # Its cost was booked with the unattributed record already.
-                held["_turn_cost_usd"] = 0.0
-                self._accept_solicited_locked(scope, held, force=True)
-        if not release:
-            return
+            held = (self._release_held_locked(scope)
+                    if state not in ("queued", "started") else None)
+        if held is not None:
+            # The reader queues this lifecycle line after the held result,
+            # so the send returns on the held result.
+            self._deliver_released(scope, held, f"the send's message reached lifecycle "
+                                                f"state {state!r} with no result of its own")
+
+    def _release_held_locked(self, scope: TurnLogScope) -> dict[str, Any] | None:
+        """Caller holds _scope_lock. Hand the scope's held (refused) result
+        to the send: forced accept, so neither a pending steer nor anything
+        else can keep it open. None when nothing is held or a result was
+        accepted already."""
+        held = scope.held_result
+        if held is None or scope.result_snapshot is not None:
+            return None
+        scope.held_result = None
+        # Its cost was booked with the unattributed record already.
+        held["_turn_cost_usd"] = 0.0
+        self._accept_solicited_locked(scope, held, force=True)
+        return held
+
+    def _deliver_released(self, scope: TurnLogScope, held: dict[str, Any], why: str) -> None:
+        """After _release_held_locked, outside _scope_lock: log it, close the
+        send's activity turn, and queue the result — send() reads results
+        only off the queue."""
         try:
             ts = datetime.now().strftime("%H:%M:%S")
             self._append_main_log_line(
-                f"[{ts}] === SEND'S MESSAGE COMPLETED WITH NO RESULT OF ITS OWN: the result "
-                f"recorded above as unattributed is taken as the send's reply after all ===")
+                f"[{ts}] === HELD RESULT RELEASED TO THE SEND: {why}; the result recorded "
+                f"above as unattributed is taken as the send's reply after all ===")
         except Exception:
             pass
         self._close_solicited_activity(scope, held)
-        # send() reads results only off the queue; the reader queues this
-        # lifecycle line after it, so the send returns on the held result.
         self._stdout_q.put(json.dumps(held, default=str) + "\n")
+
+    def _release_quiet_hold(self) -> None:
+        """send()'s read loop, on an empty poll. A result was refused while
+        the send's frame read "queued", the frame is STILL queued, and the
+        CLI has emitted nothing at all for HELD_QUIET_RELEASE_S since (any
+        stdout line resets the clock, via _last_event_at): release the held
+        result rather than wait on a frame the CLI may have dropped (probe
+        2026-12-06: a queued frame starts within ~1 s of the previous
+        result; a second wake emits its own events, and its own refusal).
+        Decided under _scope_lock; log, activity and queue I/O outside."""
+        with self._scope_lock:
+            scope = self._current_scope
+            if (scope is None or scope.held_result is None or scope.result_snapshot is not None
+                    or scope.payload_state != "queued"):
+                return
+            quiet_since = max(scope.held_at or 0.0, self._last_event_at)
+            if time.monotonic() - quiet_since < HELD_QUIET_RELEASE_S:
+                return
+            held = self._release_held_locked(scope)
+        if held is not None:
+            self._deliver_released(scope, held, f"the send's message stayed queued and the CLI "
+                                                f"emitted nothing for {HELD_QUIET_RELEASE_S:.0f}s")
 
     def _close_implicit_turn(
         self, ev: dict, scope: TurnLogScope | None, task: AsyncTaskState | None,
@@ -2826,6 +2876,10 @@ class PairRuntime:
                                 stderr=stderr_snapshot,
                                 exit_code=returncode,
                             )
+                        # A refused result must never wait forever on a
+                        # frame the CLI went quiet on (the queue is empty,
+                        # so nothing else will release it).
+                        self._release_quiet_hold()
                         continue
                     try:
                         ev = json.loads(line.strip())
