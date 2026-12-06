@@ -989,6 +989,27 @@ class PairRuntime:
                 return None
         return rows
 
+    def appended_cli_wake(self) -> bool:
+        """True when the rows appended since the watermark include a user row
+        the CLI injected itself (claude_handoff._is_cli_injected: origin.kind
+        ``peer`` or ``task-notification``, the shapes seen in real transcripts
+        on 2026-12-06), the row an idle pair's self-woken turn starts with.
+        Decides only WHETHER a send waits for this runtime's reader to
+        announce that turn (ClaudeAdapter.send, PEER_WAKE_GRACE_S), never
+        whether the runtime is kept: an unreadable or unknown shape answers
+        False and the send respawns at once, as before."""
+        try:
+            rows = self._appended_rows(self._jsonl_path.stat().st_size)
+        except OSError:
+            return False
+        for row in rows or ():
+            if isinstance(row, dict) and row.get("type") == "user":
+                message = row.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if claude_handoff._is_cli_injected(row, content):  # noqa: SLF001
+                    return True
+        return False
+
     def appended_conversation(self) -> bool:
         """v0.23.4: True when what was appended since the watermark holds a
         turn (is_conversation_row) or can't be read in full. A turn written

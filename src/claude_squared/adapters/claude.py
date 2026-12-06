@@ -986,8 +986,11 @@ class ClaudeAdapter(PairAdapter):
             # close takes the rows as ours — and check again. The rows'
             # structure is not trusted (another CLI resuming the same session
             # writes identical ones): only our own reader's word keeps the
-            # runtime, and with no announcement the write is foreign.
-            if rt.is_stale() and rt.await_own_wake():
+            # runtime, and with no announcement the write is foreign. The
+            # rows only gate the wait: with no CLI-injected user row among
+            # them (appended_cli_wake) there is no wake to wait for, so a
+            # plain foreign write respawns at once.
+            if rt.is_stale() and rt.appended_cli_wake() and rt.await_own_wake():
                 pre_wait_s += rt.wait_for_implicit_idle(timeout_seconds, should_stop)
             if rt.is_stale():
                 live = rt.live_background_work()

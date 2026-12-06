@@ -39,11 +39,12 @@ _PROCSTART_IS_FILETIME = sys.platform == "win32"
 # Sessions files are a few hundred bytes; never read a huge one.
 _MAX_ENTRY_BYTES = 256 * 1024
 # A session name goes into SendMessage(to="…") only when it is plain: word
-# characters, spaces, dots, apostrophes and hyphens. A Desktop title can hold
+# characters, spaces, dots and hyphens (a name with spaces was delivered by
+# name, 2026-12-06; an apostrophe is unverified). A Desktop title can hold
 # quotes or line breaks, which would break the quoted instruction; such a
 # session is addressed by its ``uds:`` socket instead. (``_text`` already
 # strips leading and trailing whitespace.)
-_SAFE_NAME = re.compile(r"[\w .'-]+")
+_SAFE_NAME = re.compile(r"[\w .-]+")
 # (pid, creation time) of this server's claude ancestor, once found. The
 # server's ancestry doesn't change, but the ancestor can exit and its PID be
 # reused, so each use re-checks it with process_identity.matches. A failed

@@ -167,13 +167,15 @@ class ResolutionTests(Base):
         self.assertIsNone(MM.manager_peer())
 
     def test_a_name_that_would_break_the_instruction_is_addressed_by_socket(self):
-        for name in ('Fix "the" bug', "two\nlines", "tab\there", "x\u0007y"):
+        # An apostrophe is unverified as a SendMessage name (names with
+        # spaces were delivered by name, 2026-12-06), so it goes by socket.
+        for name in ('Fix "the" bug', "two\nlines", "tab\there", "x\u0007y", "Sam's review 2.1"):
             with self.subTest(name=name):
                 plant(os.getpid(), name=name)
                 got = MM.manager_peer()
                 self.assertEqual((got.name, got.address), (name, "uds:" + SOCKET))
                 self.assertNotIn("\n", MM.note_text("p", got).split("SendMessage")[0])
-        for name in ("repo-04", "Sam's review 2.1", "my_repo x"):
+        for name in ("repo-04", "Pair review 2.1", "my_repo x"):
             with self.subTest(name=name):
                 plant(os.getpid(), name=name)
                 self.assertEqual(MM.manager_peer().address, name)
@@ -654,6 +656,31 @@ class PeerWakeStalenessTests(Base):
         send.assert_called_once()
         self.assertGreaterEqual(elapsed, 0.4)
         self.assertLess(elapsed, 3)
+
+    def test_a_plain_foreign_write_respawns_without_waiting(self):
+        # Only a CLI-injected user row (a wake) gates the wait; another
+        # process's ordinary turn respawns at once, as before.
+        self.path.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {"content": "hi"}}) + "\n",
+                             encoding="utf-8")
+        self.rt._mark_jsonl_seen()
+        time.sleep(0.05)
+        self.append({"type": "user", "uuid": "u3", "parentUuid": "u1", "origin": {"kind": "human"},
+                     "message": {"role": "user", "content": "a manual resume's message"}})
+        self.assertTrue(self.rt.is_stale())
+        self.assertFalse(self.rt.appended_cli_wake())
+        with patch.object(RT, "PEER_WAKE_GRACE_S", 2.0):
+            out, reg, send, elapsed = self.adapter_send()
+        reg.evict.assert_called_once()
+        self.assertLess(elapsed, 1.0)
+
+    def test_the_wake_gate_reads_injected_rows_only(self):
+        self.assertTrue(self.rt.appended_cli_wake())  # setUp's peer row
+        self.append({"type": "user", "origin": {"kind": "task-notification"},
+                     "message": {"role": "user", "content": "<task-notification>x</task-notification>"}})
+        self.assertTrue(self.rt.appended_cli_wake())
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write('{"type": "user", "origin"')  # a row still being written: unknown, no wait
+        self.assertFalse(self.rt.appended_cli_wake())
 
     def test_a_dead_runtime_does_not_wait(self):
         self.rt.proc = SimpleNamespace(poll=lambda: 1)

@@ -93,8 +93,10 @@ no steer count and no task. An idle pair starts a turn on its own, which the
 server tracks as a self-woken turn. The Pairs pane labels both forms
 "message from another session (<from-name>)". Between the CLI writing an
 idle pair's wake row and the reader seeing that turn start, `is_stale()` reads
-True. So a send that finds a stale, idle, live runtime first waits up to 2 s
-(`PEER_WAKE_GRACE_S`) for its own reader to announce a self-woken turn. If one
+True. So when the appended rows include a user row the CLI injected itself
+(`origin.kind` `peer` or `task-notification`), a send that finds a stale,
+idle, live runtime first waits up to 2 s (`PEER_WAKE_GRACE_S`) for its own
+reader to announce a self-woken turn. Any other write respawns at once. If one
 comes, the send waits that turn out and checks again. If none comes, the write
 is foreign and the runtime is respawned as before. The rows' structure is not
 trusted, because another CLI resuming the same session writes identical rows.

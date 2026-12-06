@@ -349,8 +349,8 @@ address. The note tells the pair to send at most one message per turn, and only
 for a finding that changes the plan. The message arrives in your session as a
 `<cross-session-message>` starting `[pair <name>]`. If your session is idle,
 it starts a new turn there. It is fire-and-forget: the pair's final reply still
-comes back as usual. `SendMessage` works at every permission level, read-only
-and plan included. To answer a pair, use `pair_send_async(steer=True)`, not
+comes back as usual. `SendMessage` was probed at the `manual` (read-only) and
+`plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async(steer=True)`, not
 `SendMessage`: a steer is tracked as part of the running task, while a
 `SendMessage` into a pair skips the send queue and no task tracks it.
 
