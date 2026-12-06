@@ -713,7 +713,7 @@ The manager verified this mode with Desktop's CLI **2.1.308**: it woke after
 Claude ancestor when identifiable; if that PID exits or is reused, the watcher
 exits quietly, releases its lock and leaves its record for recovery. Old records
 or unidentifiable ancestry retain PID-only detection. Records older than seven
-days are skipped by mtime; recovery may clean them, while the pane stays read-only.
+days are skipped by mtime; recovery may clean them; the pane never does.
 In the Desktop real-MCP check, verify the record's `host_pid` identifies the
 session CLI process, not the Desktop application process.
 
