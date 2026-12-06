@@ -651,7 +651,8 @@ class SteerTests(unittest.TestCase):
         self.scope.task_id = "existing-task"
         self.rt.steer("new plan")
         mid = self.frame()["uuid"]
-        self.result(["original"])
+        # v0.25: a send's result must list the send's own frame uuid.
+        self.result([self.scope.payload_uuid])
         self.assertTrue(finished.empty())
         self.result([mid], cost=1.25)
         thread.join(3)
@@ -683,7 +684,7 @@ class SteerTests(unittest.TestCase):
             while not (self.rt._current_scope and self.rt._current_scope.input_sent) and time.monotonic() < deadline:
                 time.sleep(.01)
             self.assertIsNotNone(self.rt._current_scope)
-            self.result(["original"])
+            self.result([self.rt._current_scope.payload_uuid])
             thread.join(3)
         self.assertFalse(thread.is_alive())
         out = finished.get_nowait()
@@ -830,7 +831,7 @@ class SteerTests(unittest.TestCase):
                 self.scope.task_id = "existing-task"
                 self.rt.steer("pending")
                 self.scope.interrupt_sent = interrupted
-                self.result(["original"], is_error=not interrupted)
+                self.result([self.scope.payload_uuid], is_error=not interrupted)
                 thread.join(3)
                 self.assertFalse(thread.is_alive())
                 self.assertIsInstance(finished.get_nowait(), CLIError)

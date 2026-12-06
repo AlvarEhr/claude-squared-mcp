@@ -34,6 +34,13 @@ All notable changes to this project are documented here. Format follows
   When the new rows include a wake row the CLI injected, the send now waits up
   to 2 s for its own runtime to announce the woken turn, then waits that turn
   out. Nothing announced, or any other write, respawns as before.
+- A send that reached an idle Claude pair just as it woke on its own (a
+  message from another session, or a finished background task) could return
+  that turn's reply as its own. Its real reply then showed up as a self-woken
+  turn. The send now checks the CLI's `user_message_uuids` and
+  `command_lifecycle` for its own message, so the woken turn is recorded as
+  unattributed and the send waits for its reply. Where the CLI reports neither,
+  sends behave as before.
 
 ## [0.24.0] — 2026-12-05
 

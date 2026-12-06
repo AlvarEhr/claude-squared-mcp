@@ -100,10 +100,34 @@ reader to announce a self-woken turn. Any other write respawns at once. If one
 comes, the send waits that turn out and checks again. If none comes, the write
 is foreign and the runtime is respawned as before. The rows' structure is not
 trusted, because another CLI resuming the same session writes identical rows.
-Still open: a send that lands just before a peer wake can take the peer turn's
-result as its own. A fix would require the send's uuid in the result's
-`user_message_uuids`. That is unprobed for peer-woken results and for input the
-CLI handles locally, and a wrong guess would hang sends. The other direction is the
+A send that landed just before a wake (a peer message or a background
+task notification) used to take that turn's result as its own. Probed
+2026-12-06 with Haiku on CLI 2.1.332, using runtime-style uuid frames and
+several offsets per race:
+- The wake and the send were always two separate turns. When the wake came
+  first, its result arrived first.
+- A wake's result has no `user_message_uuids` key.
+- Every result that consumed our frame lists our uuid. That covers normal turns,
+  `/cost`, `/context`, a prompt blocked by a UserPromptSubmit hook, and a frame
+  folded into a woken turn's tool round (one result, listing only ours). An
+  interrupt result lists the original (2.1.296).
+- Stdout also carries `command_lifecycle` events (`command_uuid`, state
+  `queued` / `started` / `completed`). In the race our frame still reads
+  `queued` when the wake's result arrives. A peer wake has its own foreign
+  `started`; a task-notification wake has none.
+
+So a send's scope now refuses a result in two cases: the result lists uuids
+and none of them is the send's or its steers', or it lists none and our frame
+is still `queued`. Anything less certain is accepted as before, so a CLI
+without lists or lifecycle events behaves as it did. A refused result is
+recorded as an unattributed self-woken turn (a main.log line says so), and the
+send keeps waiting. Safety net: if our frame's lifecycle reaches `completed`
+with no result accepted, the refused result becomes the send's reply. A stop
+skips the check, so its ack still ends the send. `tests/test_attribution.py`
+covers each case. Not probed: API-error and max-turns results, and lifecycle
+events on CLIs before 2.1.332.
+
+The other direction is the
 `<claude-squared-note>` on `pair_send_async` (README, "Pairs messaging their
 manager mid-turn"), which gives a pair its manager's address. Probed live on
 2026-12-06 with Haiku from a stream-json `--print` session on CLI 2.1.332.
