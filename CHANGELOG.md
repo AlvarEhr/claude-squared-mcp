@@ -4,6 +4,27 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pairs can message their manager mid-turn** (Claude). Claude Code already
+  gives each pair `SendMessage`. The server now tells the pair its manager's
+  address. It adds a short `<claude-squared-note>` after a `pair_send_async`
+  message when the pair hasn't been told yet. The note is repeated after the
+  manager session or the pair's session changes, and after `pair_clear`,
+  `pair_rewind` or a compaction. It is never added to steers, blocking
+  `pair_send` or Codex pairs. The note asks for at most one message per turn,
+  and only for a plan-changing finding. It arrives as a
+  `<cross-session-message>` starting `[pair <name>]`, and it wakes an idle
+  manager session (verified live on a Desktop session).
+  `main.log`, task records, rewind points and `pair_transcript` show the
+  caller's text without the note. Off for all pairs:
+  `pair_settings_set(manager_messages=False)`.
+- **Pairs pane 0.3.2**: the transcript view labels a message injected by
+  another session "message from another session (<name>)", shows a busy
+  pair's copy once, and hides the trailing note.
+
 ## [0.24.0] — 2026-12-05
 
 ### Added

@@ -84,6 +84,27 @@ names the reason (`Not steered: …`). `main.log` labels sub-agent events
 `[sub-agent #N]`: unlabelled, a background agent's tool calls looked like
 the pair still busy in the foreground.
 
+## Peer messages into and out of a pair — 2026-12-06
+
+Any Claude session can `SendMessage` a warm Claude pair, and the message
+bypasses the send queue entirely. A busy pair gets it at its next tool round as
+a `<cross-session-message>` reminder, with no `[steer]` line in `main.log`,
+no steer count and no task. An idle pair starts a turn on its own, which the
+server tracks as a self-woken turn. The Pairs pane labels both forms
+"message from another session (<from-name>)". Known gap: between the CLI
+writing an idle pair's wake row and the reader seeing that turn start,
+`is_stale()` reads True, so a send in that window respawns the runtime (and
+ends background work). The same window exists for task-notification wakes.
+`tests/test_manager_messages.py` pins it. The other direction is the
+`<claude-squared-note>` on `pair_send_async` (README, "Pairs messaging their
+manager mid-turn"), which gives a pair its manager's address. Probed live on
+2026-12-06 with Haiku from a stream-json `--print` session on CLI 2.1.332.
+The model loaded `SendMessage` through `ToolSearch` first. It copied the
+backslashed `uds:\\.\pipe\…` address correctly, and the message reached a
+2.1.335 Desktop session. It arrived while that session was idle and started a
+turn there. The sender's `from-name` is cwd-derived (`<dir>-<2 hex>`), which is
+why the note asks the pair to start with `[pair <name>]`.
+
 ## Bookkeeping and locks
 
 `_input_lock` serializes complete stdin frames (send, steer, interrupt). It is

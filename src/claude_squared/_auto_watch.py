@@ -127,7 +127,12 @@ def _process_parent(pid):
     return None
 
 
-def _host_identity(reader):
+def claude_ancestor():
+    """PID of the nearest ``claude`` / ``claude.exe`` ancestor of this
+    process, or None: up to 16 levels from the parent, through uv/uvx shims.
+    Liveness and identity are left to callers. Shared with the package
+    (``process_identity.claude_ancestor``) and kept here because this file
+    is also installed as a standalone stdlib-only script."""
     pid = os.getppid()
     seen = set()
     for _ in range(16):
@@ -139,11 +144,17 @@ def _host_identity(reader):
             break
         parent, executable = info
         if executable.lower() in ("claude", "claude.exe"):
-            alive, born = reader["_av_proc"](pid)
-            if alive is True and born is not None:
-                return {"host_pid": pid, "host_started_at": born}
-            break
+            return pid
         pid = parent
+    return None
+
+
+def _host_identity(reader):
+    pid = claude_ancestor()
+    if pid is not None:
+        alive, born = reader["_av_proc"](pid)
+        if alive is True and born is not None:
+            return {"host_pid": pid, "host_started_at": born}
     return {}
 
 

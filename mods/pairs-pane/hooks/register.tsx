@@ -721,10 +721,12 @@ export const register: Register = (on, configured) => {
           without scrolling, and Older continues below the page's oldest. */}
       {page.lines.slice().reverse().map((line, index) => {
         // Who wrote it: the manager, the person through this pane, the pair,
-        // or the harness (notifications, reminders), which is no one's words.
+        // or the harness (notifications, reminders), which is no one's words;
+        // the reader names a notification it can place (another session's message).
         const body = typeof line.text === 'string' ? line.text : ''
         const pane = line.role === 'user' && body.startsWith(PANE_PREFIX)
-        const who = line.role === 'assistant' ? 'pair' : line.role === 'notification' ? 'notification' : pane ? 'you (pane)' : 'manager'
+        const notice = typeof line.label === 'string' && line.label ? line.label : 'notification'
+        const who = line.role === 'assistant' ? 'pair' : line.role === 'notification' ? notice : pane ? 'you (pane)' : 'manager'
         const dim = line.role === 'notification'
         return <Box key={`line-${index}`} flexDirection="column" marginTop={1}>
           <Text {...cap} dimColor {...semi}>{who}{line.at ? ` · ${localTime(line.at)}` : ''}</Text>

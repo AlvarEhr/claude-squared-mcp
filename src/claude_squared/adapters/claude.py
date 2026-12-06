@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from claude_squared.adapters.base import PairAdapter
-from claude_squared import connectors
+from claude_squared import connectors, manager_messages
 from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_project
 from claude_squared.errors import BillingError, CLIError, CommandTimeout, PairError, SessionMissing
 from claude_squared.models import (
@@ -905,7 +905,9 @@ class ClaudeAdapter(PairAdapter):
              timeout_seconds: int | None = 300,
              on_event: "callable | None" = None,
              should_stop: "callable | None" = None,
-             task_id: str | None = None) -> SendResult:
+             task_id: str | None = None, note: str | None = None) -> SendResult:
+        # v0.25: ``note`` (the manager note) reaches the CLI after the message;
+        # the main.log [send] line keeps the caller's text alone.
         # Warm sends are promoted by the runtime only after implicit work ends.
         if not self.session_exists(spec):
             raise SessionMissing(spec.name, spec.session_id)
@@ -951,7 +953,8 @@ class ClaudeAdapter(PairAdapter):
                                          "the runtime was restarted to reload it")
                     rt = reg.get_or_start(spec, self)
             result_json = rt.send(message, timeout_seconds=timeout_seconds,
-                                  on_event=on_event, should_stop=should_stop, task_id=task_id)
+                                  on_event=on_event, should_stop=should_stop, task_id=task_id,
+                                  **({"note": note} if note else {}))
             if pre_wait_s:
                 sw = result_json.setdefault("_self_woken", {})
                 sw["waited_s"] = float(sw.get("waited_s") or 0.0) + pre_wait_s
@@ -973,7 +976,7 @@ class ClaudeAdapter(PairAdapter):
             args += ["--effort", eff]
         args += [
             "--permission-mode", self.native_permission(permission_mode or spec.permission_mode),
-            "-p", message,
+            "-p", manager_messages.with_note(message, note),
         ]
         args += self._extra_args(spec)
         env = self._spawn_env(spec)  # a missing key refuses before the task starts
@@ -1650,6 +1653,7 @@ class ClaudeAdapter(PairAdapter):
             backend="claude",
             billing=spec.billing,  # v0.18.0: self-woken turns' footers show API cost too
             notes=connectors.claude_init_notes(spec.mcp_whitelist, result_json.get("_mcp_servers")),
+            compacted=bool(result_json.get("_compacted")),
         )
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import heapq
+import html
 import json
 import os
 from pathlib import Path
@@ -1054,6 +1055,19 @@ TEXT_BLOCKS = ("text", "input_text", "output_text")
 # v0.24: text the harness injects as a "user" turn (task notifications, system
 # reminders, other sessions' messages, Codex context) is not the manager speaking.
 INJECTED = re.compile(r"<[a-z][\w:-]*[\s/>]|Another Claude session sent a message|\[Request interrupted|Caveat:")
+# Another session's SendMessage (probed 2026-12-06, CLI 2.1.332/2.1.335): to a
+# busy pair it is an ``attachment`` row (queued_command) whose prompt is the
+# <cross-session-message from-name="…"> block; to an idle pair an isMeta
+# ``user`` row, "Another Claude session sent a message:" then the same block.
+# The busy case is also in the next ``api-request-blob`` row (role user), in a
+# <system-reminder> "...sent a message while you were working:" (same probe).
+PEER = re.compile(r"Another Claude session sent a message")
+PEER_TAG = re.compile(r"<cross-session-message\b[^>]*>")
+PEER_END = "</cross-session-message>"
+PEER_NAME = re.compile(r'\bfrom-name="([^"]*)"')
+# The server may end a message it sends with this trailer for the pair; the
+# pane shows the caller's words only.
+NOTE_OPEN, NOTE_CLOSE = "<claude-squared-note>", "</claude-squared-note>"
 
 
 def _transcript_path(home, name):
@@ -1085,27 +1099,72 @@ def _transcript_path(home, name):
     return path, None
 
 
+def _strip_note(text):
+    """``text`` without a trailing claude-squared-note block (and the space
+    before it); a note anywhere else, or one with nothing before it, stays."""
+    body = text.rstrip()
+    at = body.rfind(NOTE_OPEN)
+    if at < 0 or body.find(NOTE_CLOSE, at) != len(body) - len(NOTE_CLOSE):
+        return text
+    head = body[:at].rstrip()
+    return head or text
+
+
+def _peer(text):
+    """(label, key) for a notification holding another session's message,
+    else (None, None). The key (sender, message) lets a page show a message
+    once when it reads both the attachment and the request-blob copy."""
+    tag = PEER_TAG.search(text)
+    if not tag:
+        return ("message from another session", None) if PEER.match(text.lstrip()) else (None, None)
+    name = PEER_NAME.search(tag.group(0))
+    name = _one_line(html.unescape(name.group(1)), 80) if name and name.group(1).strip() else None
+    end = text.find(PEER_END, tag.end())
+    key = (name, text[tag.end():end].strip()) if end >= 0 else None
+    return (f"message from another session ({name})" if name else "message from another session"), key
+
+
 def _transcript_line(role, at, text, meta, note=None):
-    if role == "user" and (meta is True or INJECTED.match(text.strip())):
-        role = "notification"
+    if role == "user":
+        text = _strip_note(text)
+        if meta is True or INJECTED.match(text.strip()):
+            role = "notification"
+    label, peer = _peer(text) if role == "notification" else (None, None)
     if len(text) > TRANSCRIPT_CHARS:
         text = text[:TRANSCRIPT_CHARS] + f"\n… ({len(text) - TRANSCRIPT_CHARS:,} more characters)"
     line = {"role": role, "at": at if isinstance(at, str) and at else None, "text": text}
+    if label:
+        line["label"] = label
+    if peer:
+        line["peer"] = peer  # internal: the page takes it off before sending
     if note:
         line["note"] = note
     return line
 
 
+def _joined_text(content):
+    return content if isinstance(content, str) else "\n".join(
+        block.get("text", "") for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") in TEXT_BLOCKS and isinstance(block.get("text"), str))
+
+
 def _transcript_record(raw):
     """A message record as a line; None for tool use/results and metadata."""
     event = json.loads(raw)
+    if isinstance(event, dict) and event.get("type") == "attachment":
+        # Only another session's message is shown from an attachment: it is
+        # the one record of a message delivered while the pair was busy.
+        attachment = event.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+            return None
+        text = _joined_text(attachment.get("prompt"))
+        if not text.lstrip().startswith("<cross-session-message"):
+            return None
+        return _transcript_line("notification", event.get("timestamp") or attachment.get("timestamp"), text, True)
     message = (event.get("message") or event.get("payload") or event) if isinstance(event, dict) else None
     if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
         return None
-    content = message.get("content")
-    text = content if isinstance(content, str) else "\n".join(
-        block.get("text", "") for block in (content if isinstance(content, list) else [])
-        if isinstance(block, dict) and block.get("type") in TEXT_BLOCKS and isinstance(block.get("text"), str))
+    text = _joined_text(message.get("content"))
     if not text.strip():
         return None
     return _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
@@ -1207,6 +1266,7 @@ def _transcript_page(read, size, end):
     count = text = 0
     start = None
     malformed = False
+    peers = {}  # (sender, message) -> its line: one message, once per page
 
     def take(raw, length, tail=None):
         nonlocal count, text, malformed
@@ -1221,6 +1281,18 @@ def _transcript_page(read, size, end):
             return False
         if line is None:
             return False  # tool use/results and metadata are skipped, not counted
+        peer = line.pop("peer", None)
+        if peer is not None:
+            # A peer message sent mid-turn is both a queued_command attachment
+            # and, in the next request blob, a system reminder (2026-12-06):
+            # reading backwards, this copy is the earlier one, so it replaces
+            # the later. Pages are separate reads, so a copy on each can stay.
+            later = peers.get(peer)
+            if later is not None:
+                lines.remove(later)
+                count -= 1
+                text -= len(later["text"].encode("utf-8"))
+            peers[peer] = line
         lines.append(line)
         count += 1
         text += len(line["text"].encode("utf-8"))

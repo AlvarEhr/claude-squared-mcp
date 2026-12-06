@@ -40,7 +40,7 @@ from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_p
 from claude_squared.errors import CLIError, CommandTimeout, ServerShuttingDown, TaskStopped
 from claude_squared import activity as _activity
 from claude_squared import async_tasks as _async_tasks
-from claude_squared import claude_handoff, process_identity
+from claude_squared import claude_handoff, manager_messages, process_identity
 from claude_squared.models import SPAWN_PINNED_FIELDS, AsyncTaskState, PairSpec
 from claude_squared.registry import claude_home, logs_dir
 from claude_squared.process_spawn import hidden_process_kwargs
@@ -1508,6 +1508,7 @@ class PairRuntime:
             meta = ev.get("compact_metadata") or {}
             self._activity.note_compaction(meta.get("trigger"), meta.get("pre_tokens"),
                                            meta.get("post_tokens"), session_id=self.spec.session_id)
+            self._forget_manager_note()
         elif ev_type == "system" and top_level and ev.get("subtype") == "post_turn_summary":
             # v0.16.0: the CLI's own per-turn classification (status_category,
             # status_detail, needs_action) — the primary interim-triage input.
@@ -1974,6 +1975,19 @@ class PairRuntime:
             f"[{ts}] === SELF-WOKEN TURN (task {tid}) — the pair resumed on its own "
             f"after background work completed; no pair_send behind this turn ==="
         )
+
+    def _forget_manager_note(self) -> None:
+        """v0.25: a compaction may have summarized the manager note away, so
+        the next eligible send repeats it. A registry write from the reader
+        thread with no runtime lock held, like _record_self_woken. A
+        solicited send's runner stores its key only after the turn's result
+        and sees this compaction itself (``_compacted``), so it stores none.
+        Never raises."""
+        try:
+            if getattr(_reg_get_pair(self.spec.name), "manager_note_key", None) is not None:
+                _reg_update_pair(self.spec.name, manager_note_key=None)
+        except Exception:
+            pass
 
     def _record_self_woken(self, record: dict[str, Any]) -> None:
         """Park a completed/aborted self-woken turn on the spec for the next
@@ -2491,7 +2505,7 @@ class PairRuntime:
     def send(self, message: str, timeout_seconds: int | None = 300,
              on_event: Callable[[dict], None] | None = None,
              should_stop: "Callable[[], bool] | None" = None,
-             task_id: str | None = None) -> dict[str, Any]:
+             task_id: str | None = None, note: str | None = None) -> dict[str, Any]:
         """Push a user message; return the result event dict (mirrors --print JSON).
 
         Augments the result dict with `_log_scope` containing this turn's main.log
@@ -2509,6 +2523,8 @@ class PairRuntime:
                 marked the task stopped), we write an in-band interrupt and let
                 the loop catch the ack. Default None = no stop polling (zero
                 behavior change to existing sends).
+            note: v0.25 manager note, appended to what the CLI receives
+                (manager_messages.with_note) but not to the main.log line.
         """
         with self.send_lock:
             if not self.is_alive():
@@ -2533,8 +2549,11 @@ class PairRuntime:
             payload = json.dumps({
                 "type": "user",
                 "uuid": str(uuid.uuid4()),
-                "message": {"role": "user", "content": message},
+                "message": {"role": "user", "content": manager_messages.with_note(message, note)},
             }) + "\n"
+            # v0.25: an auto-compaction during this turn may drop a note this
+            # send delivered; the runner then stores no "told" key.
+            compacted = False
             # Scope cleanup is via the outer try/finally below — every exit path
             # (normal return, CLIError, CommandTimeout, any unhandled exception)
             # is guaranteed to clear ``_current_scope``. Without this, an
@@ -2633,6 +2652,8 @@ class PairRuntime:
                             on_event(ev)
                         except Exception:
                             pass
+                    if ev.get("type") == "system" and ev.get("subtype") == "compact_boundary":
+                        compacted = True
                     if ev.get("type") == "result":
                         if self.spec.mcp_whitelist:
                             ev["_mcp_servers"] = (self._init_event or {}).get("mcp_servers")
@@ -2675,6 +2696,8 @@ class PairRuntime:
                         # Completed self-woken turns are popped from the spec by
                         # the server's send runner, not carried here (respawn-safe).
                         ev["_self_woken"] = {"waited_s": waited_s}
+                        if compacted:
+                            ev["_compacted"] = True
                         return ev
                 raise CommandTimeout(self.spec.name, timeout_seconds)
             finally:

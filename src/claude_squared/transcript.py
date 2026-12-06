@@ -4,7 +4,28 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
+
+
+# v0.25: the trailer the server appends to some pair_send_async messages
+# (manager_messages.note_text). The caller didn't write it, so previews of a
+# user message read back from the JSONL strip it (strip_manager_note).
+MANAGER_NOTE_OPEN = "<claude-squared-note>"
+MANAGER_NOTE_CLOSE = "</claude-squared-note>"
+_MANAGER_NOTE_TAIL = re.compile(
+    r"\s*" + re.escape(MANAGER_NOTE_OPEN)
+    + r"(?:(?!" + re.escape(MANAGER_NOTE_OPEN) + r").)*?"
+    + re.escape(MANAGER_NOTE_CLOSE) + r"\s*\Z", re.S)
+
+
+def strip_manager_note(text: str) -> str:
+    """``text`` without a trailing claude-squared note block. Only a block at
+    the very end is stripped: that is where the server puts it, and anything
+    else is the caller's own text."""
+    if not text or MANAGER_NOTE_CLOSE not in text:
+        return text
+    return _MANAGER_NOTE_TAIL.sub("", text)
 
 
 def tail_turns(jsonl_path: Path, last_n: int = 10) -> list[dict[str, Any]]:
@@ -38,7 +59,7 @@ def tail_turns(jsonl_path: Path, last_n: int = 10) -> list[dict[str, Any]]:
         # Conversation turns have type "user" or contain a "message" with role
         msg = obj.get("message")
         if obj.get("type") == "user" and isinstance(msg, dict):
-            content = _stringify_content(msg.get("content"))
+            content = strip_manager_note(_stringify_content(msg.get("content")))
             if content:
                 turns.append({
                     "role": "user",
@@ -107,7 +128,7 @@ def _user_preview(ev: dict, limit: int = 100) -> str:
     msg = ev.get("message") or {}
     c = msg.get("content")
     text = c if isinstance(c, str) else _stringify_content(c)
-    text = (text or "").strip().replace("\n", " ")
+    text = strip_manager_note(text or "").strip().replace("\n", " ")
     return text[:limit]
 
 
