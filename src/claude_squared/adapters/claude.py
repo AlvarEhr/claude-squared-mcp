@@ -1706,7 +1706,9 @@ class ClaudeAdapter(PairAdapter):
             terminal_reason=result_json.get("terminal_reason"),
             backend="claude",
             billing=spec.billing,  # v0.18.0: self-woken turns' footers show API cost too
-            notes=connectors.claude_init_notes(spec.mcp_whitelist, result_json.get("_mcp_servers")),
+            notes=connectors.claude_init_notes(spec.mcp_whitelist, result_json.get("_mcp_servers"))
+            # v0.25: the reply may be another turn's (runtime.ATTRIBUTION_NOTE).
+            + ([result_json["_attribution_note"]] if result_json.get("_attribution_note") else []),
             compacted=bool(result_json.get("_compacted")),
         )
 

@@ -132,6 +132,13 @@ class AttributionTests(unittest.TestCase):
         # Its spend is on the pair's totals (booked like any unattributed result).
         self.assertAlmostEqual(R.get_pair(self.spec.name).total_cost_usd, cost)
 
+    def assert_note(self, out, reason_part):
+        note = out.get("_attribution_note") or ""
+        self.assertTrue(note.startswith("This reply may belong to another turn: "), note)
+        self.assertIn(reason_part, note)
+        self.assertTrue(note.endswith("This send's own message may still run, and its reply would "
+                                      "then arrive as a self-woken turn."), note)
+
     # -- cases --
 
     def test_01_result_listing_ours_is_accepted(self):
@@ -145,6 +152,8 @@ class AttributionTests(unittest.TestCase):
         self.assertAlmostEqual(out["_turn_cost_usd"], 0.5)
         self.assertEqual(self.pending(), [])
         self.assertNotIn(REJECTED, self.log())
+        self.assertNotIn("_attribution_note", out)
+        self.assertEqual(ClaudeAdapter()._build_send_result(self.spec, out).notes, [])
 
     def test_02_old_cli_no_list_no_lifecycle_is_accepted(self):
         self.start_send()
@@ -226,8 +235,8 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(out["result"], "MISJUDGED")
         # Booked once, with the unattributed record — not again by the send.
         self.assertEqual(out["_turn_cost_usd"], 0.0)
-        self.assertIn("HELD RESULT RELEASED TO THE SEND: the send's message reached lifecycle "
-                      "state 'completed'", self.log())
+        self.assertIn(RELEASED + ": the CLI reported this send's message as 'completed'", self.log())
+        self.assert_note(out, "as 'completed' with no result of its own")
         self.assertIsNone(self.rt._activity._state["turn"])
 
     def test_08b_safety_net_does_not_fire_after_our_result(self):
@@ -310,7 +319,8 @@ class AttributionTests(unittest.TestCase):
         out = self.outcome()
         self.assertEqual(out["result"], "WAKE")
         self.assertEqual(out["_turn_cost_usd"], 0.0)
-        self.assertIn(RELEASED + ": the send's message reached lifecycle state 'dropped'", self.log())
+        self.assertIn(RELEASED + ": the CLI reported this send's message as 'dropped'", self.log())
+        self.assert_note(out, "as 'dropped' with no result of its own")
 
     def test_15_quiet_queued_frame_releases_the_hold_without_timeout(self):
         self.stack.enter_context(patch.object(RT, "HELD_QUIET_RELEASE_S", 1.0))
@@ -327,7 +337,11 @@ class AttributionTests(unittest.TestCase):
         out = self.outcome(timeout=5)  # then quiet: released by send()'s read loop
         self.assertEqual(out["result"], "WAKE")
         self.assertEqual(out["_turn_cost_usd"], 0.0)
-        self.assertIn(RELEASED + ": the send's message stayed queued and the CLI emitted nothing", self.log())
+        self.assertIn(RELEASED + ": this send's message was still waiting in the CLI's queue", self.log())
+        self.assert_note(out, "still waiting in the CLI's queue after 1s with no output")
+        # The adapter carries it into SendResult.notes (shown as "ℹ" lines).
+        built = ClaudeAdapter()._build_send_result(self.spec, out)
+        self.assertEqual(built.notes, [out["_attribution_note"]])
         self.assertIsNone(self.rt._activity._state["turn"])
 
     def test_15b_quiet_clock_never_releases_a_started_frame(self):
@@ -366,6 +380,7 @@ class AttributionTests(unittest.TestCase):
         self.feed(result("BOTH", 1.0, [ours, steer]))
         out = self.outcome()
         self.assertEqual(out["result"], "BOTH")
+        self.assertNotIn("_attribution_note", out)
         self.assertEqual(self.scope.pending_steers, set())
         self.assertEqual(self.pending(), [])
 
@@ -381,6 +396,8 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(out["result"], "STEER ONLY")
         self.assertEqual(self.scope.pending_steers, set())
         self.assertEqual(self.scope.payload_state, "queued")
+        self.assert_note(out, "consumed only this send's follow-up (steer) while its original "
+                              "message was still queued")
 
     def test_17_release_with_a_steer_pending_takes_the_steer_abort_path(self):
         # The forced release publishes steer_abort, so send() stops the
@@ -440,6 +457,79 @@ class AttributionTests(unittest.TestCase):
         self.assertIsNone(self.scope.held_result)
         self.assertEqual(len(self.pending()), 1)  # only the wake
         self.assertEqual(self.rt._activity._state["window_turns"][-1]["status"], "stopped")
+
+
+    # -- review round 2 --
+
+    def test_20_quiet_release_waits_for_a_turn_running_ahead_of_our_frame(self):
+        self.stack.enter_context(patch.object(RT, "HELD_QUIET_RELEASE_S", 0.5))
+        ours = self.start_send(timeout=None)
+        self.feed(lifecycle(ours, "queued"))
+        self.feed(result("WAKE 1", 1.0))
+        # A second wake starts ahead of our frame, then goes quiet in a long
+        # tool call: its silence must not release wake 1's result.
+        self.feed(lifecycle(str(uuid.uuid4()), "started"))
+        self.feed({"type": "system", "subtype": "init", "model": "haiku", "tools": []})
+        self.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_long", "name": "Bash", "input": {"command": "sleep 600"}}]}})
+        self.assertTrue(self.scope.turn_seen_since_hold)
+        time.sleep(1.6)
+        self.still_waiting()
+        self.assertEqual(self.scope.held_result["result"], "WAKE 1")
+        # Its result (no list) re-holds and restarts the clock; then silence.
+        self.feed(result("WAKE 2", 1.5))
+        self.assertFalse(self.scope.turn_seen_since_hold)
+        out = self.outcome(timeout=4)
+        self.assertEqual(out["result"], "WAKE 2")
+        self.assertEqual(self.log().count(REJECTED), 2)
+        self.assert_note(out, "still waiting in the CLI's queue")
+
+    def test_21_quiet_release_covers_a_cli_without_lifecycle_events(self):
+        # A CLI that lists uuids but emits no lifecycle: a result listing only
+        # a foreign frame is refused with the frame state still None.
+        self.stack.enter_context(patch.object(RT, "HELD_QUIET_RELEASE_S", 0.5))
+        self.start_send(timeout=None)
+        self.feed(result("LEFTOVER", 1.0, ["an-earlier-frame"]))
+        self.assertIsNone(self.scope.payload_state)
+        out = self.outcome(timeout=4)
+        self.assertEqual(out["result"], "LEFTOVER")
+        self.assert_note(out, "still waiting in the CLI's queue")
+
+    def test_21b_no_lifecycle_cli_our_own_turn_running_is_never_released(self):
+        self.stack.enter_context(patch.object(RT, "HELD_QUIET_RELEASE_S", 0.3))
+        ours = self.start_send(timeout=None)
+        self.feed(result("LEFTOVER", 1.0, ["an-earlier-frame"]))
+        self.feed({"type": "system", "subtype": "init", "model": "haiku", "tools": []})  # our turn
+        time.sleep(1.4)  # thinking silently, well past the bound
+        self.still_waiting()
+        self.feed(result("OURS", 2.0, [ours]))
+        out = self.outcome()
+        self.assertEqual(out["result"], "OURS")
+        self.assertNotIn("_attribution_note", out)
+
+    def test_22_result_after_the_reply_was_taken_is_never_re_accepted(self):
+        # No send thread: the window between the reader publishing a snapshot
+        # and send() taking its line off the queue, held open.
+        ours = str(uuid.uuid4())
+        scope = RT.TurnLogScope(self.rt.main_log_path, 1)
+        scope.task_id, scope.input_sent = "send-1", True
+        scope.payload_uuid = ours
+        scope.own_uuids.add(ours)
+        self.rt._current_scope = scope
+        self.rt._turn_opened("send-1", "send")
+        self.assertIsNone(self.rt._on_event_for_log(json.dumps(result("OURS", 1.0, [ours]))))
+        snap = dict(scope.result_snapshot)
+        self.assertEqual(len(self.rt._activity._state["window_turns"]), 1)
+        late = result("LATE", 1.5, [ours])  # even one listing ours
+        self.assertIs(self.rt._on_event_for_log(json.dumps(late)), False)  # never queued
+        self.assertEqual(scope.result_snapshot, snap)
+        self.assertIsNone(scope.held_result)
+        self.assertEqual(len(self.rt._activity._state["window_turns"]), 1)
+        recs = self.pending()
+        self.assertEqual([(r["status"], r["response_preview"]) for r in recs], [("unattributed", "LATE")])
+        self.assertAlmostEqual(recs[0]["cost_usd"], 0.5)
+        self.assertIn(REJECTED + ": the result above is not the send's reply (this send's reply was "
+                      "already taken); recorded as an unattributed self-woken turn ===", self.log())
 
 
 if __name__ == "__main__":

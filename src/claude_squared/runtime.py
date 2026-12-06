@@ -135,6 +135,11 @@ _PEER_WAKE_POLL_S = 0.05
 # has emitted nothing for this long (PairRuntime._release_quiet_hold). Probe
 # 2026-12-06: a queued frame starts within ~1 s of the previous result.
 HELD_QUIET_RELEASE_S = 30.0
+# Put on a send's result (SendResult.notes) whenever its reply may be another
+# turn's: a held result released to it, or a result that consumed only its
+# steer while its own message was still queued.
+ATTRIBUTION_NOTE = ("This reply may belong to another turn: {reason}. This send's own message "
+                    "may still run, and its reply would then arrive as a self-woken turn.")
 
 
 def _claude_executable() -> str:
@@ -580,6 +585,10 @@ class TurnLogScope:
         self.payload_state: str | None = None
         self.held_result: dict[str, Any] | None = None
         self.held_at: float | None = None  # monotonic, when held_result was set
+        # A top-level init/assistant/user event arrived since the hold: a
+        # turn is running ahead of our frame, so the quiet release waits for
+        # its result (which re-holds) instead of firing on its silence.
+        self.turn_seen_since_hold = False
 
 
 class PairRuntime:
@@ -1512,6 +1521,12 @@ class PairRuntime:
         # kept working for 10 min after a result with no init in between).
         ev_type = ev.get("type")
         top_level = not ev.get("parent_tool_use_id")
+        if top_level and (ev_type in ("assistant", "user")
+                          or (ev_type == "system" and ev.get("subtype") == "init")):
+            with self._scope_lock:
+                scope = self._current_scope
+                if scope is not None and scope.held_result is not None:
+                    scope.turn_seen_since_hold = True
         if top_level:
             served = ((ev.get("message") or {}).get("model") if ev_type == "assistant"
                       else ev.get("model") if ev_type == "system" and ev.get("subtype") == "init" else None)
@@ -2120,18 +2135,27 @@ class PairRuntime:
             ev["_turn_cost_usd"] = total - self._cost_seen if total >= self._cost_seen else total
             self._cost_seen = total
         foreign: str | None = None
+        late = False
         with self._scope_lock:
             self._wake_at = None  # any result ends what a wake announced
             solicited = self._current_scope
-            if solicited is not None:
+            if solicited is not None and solicited.result_snapshot is not None:
+                # The send's reply is already taken (send() is about to
+                # return it, e.g. a released held result still on the
+                # queue): never overwrite its snapshot or re-close its
+                # activity turn. Recorded like a refusal, nothing held.
+                foreign, late = "this send's reply was already taken", True
+            elif solicited is not None:
                 foreign = self._foreign_result_reason_locked(solicited, ev)
                 if foreign is not None:
                     # A copy: _close_implicit_turn below books its cost.
                     solicited.held_result = dict(ev)
                     solicited.held_at = time.monotonic()
+                    solicited.turn_seen_since_hold = False
                 else:
                     solicited.held_result = None
-                    if not self._accept_solicited_locked(solicited, ev):
+                    if not self._accept_solicited_locked(
+                            solicited, ev, note=self._steer_only_note_locked(solicited, ev)):
                         return False
             else:
                 scope, task = self._implicit_scope, self._implicit_task
@@ -2148,8 +2172,8 @@ class PairRuntime:
                 ts = datetime.now().strftime("%H:%M:%S")
                 self._append_main_log_line(
                     f"[{ts}] === ANOTHER TURN ENDED INSIDE A SEND: the result above is not the "
-                    f"send's reply ({foreign}); recorded as an unattributed self-woken turn, "
-                    f"still waiting for the send's own result ===")
+                    f"send's reply ({foreign}); recorded as an unattributed self-woken turn"
+                    + ("" if late else ", still waiting for the send's own result") + " ===")
             except Exception:
                 pass
             self._close_implicit_turn(ev, None, None)
@@ -2186,12 +2210,27 @@ class PairRuntime:
             return "this send's message was still queued (command_lifecycle) and the result consumed none"
         return None
 
+    @staticmethod
+    def _steer_only_note_locked(scope: TurnLogScope, ev: dict) -> str | None:
+        """Caller holds _scope_lock. The accepted result lists only steer
+        uuids while the send's own frame still reads "queued": the CLI took
+        the follow-up without the message (never seen in the 2026-12-06
+        probe, where both started together; accepted, but flagged)."""
+        listed = ev.get("user_message_uuids")
+        if (scope.payload_uuid is None or scope.payload_state != "queued"
+                or not isinstance(listed, list) or not listed or scope.payload_uuid in listed):
+            return None
+        return ATTRIBUTION_NOTE.format(reason=(
+            "the result consumed only this send's follow-up (steer) while its original "
+            "message was still queued"))
+
     def _accept_solicited_locked(self, solicited: TurnLogScope, ev: dict, *,
-                                 force: bool = False) -> bool:
+                                 force: bool = False, note: str | None = None) -> bool:
         """Caller holds _scope_lock. ``ev`` is the open send's result: fold
         steer accounting and publish the snapshot send() reads. False when a
         late steer is still pending and the scope stays open (never with
-        ``force``: the lifecycle safety net must release the send)."""
+        ``force``: the lifecycle safety net must release the send).
+        ``note``: ATTRIBUTION_NOTE text send() puts on its result."""
         if solicited.steer_count:
             consumed = ev.get("user_message_uuids") or []
             solicited.pending_steers.difference_update(
@@ -2218,6 +2257,7 @@ class PairRuntime:
             "end_line": solicited.end_line,
             "subagent_logs": list(solicited.subagent_logs),
             "background_launches": list(solicited.background_launches),
+            "attribution_note": note,
         }
         if solicited.pending_steers:
             self._last_steer_stop_scope = solicited
@@ -2257,26 +2297,29 @@ class PairRuntime:
             if state == "queued" and scope.payload_state is not None:
                 return  # never back to "queued" once it moved on
             scope.payload_state = state
-            held = (self._release_held_locked(scope)
+            why = (f"the CLI reported this send's message as {state!r} with no result of its "
+                   f"own, so the result of a turn that ended while it waited is returned instead")
+            held = (self._release_held_locked(scope, why)
                     if state not in ("queued", "started") else None)
         if held is not None:
             # The reader queues this lifecycle line after the held result,
             # so the send returns on the held result.
-            self._deliver_released(scope, held, f"the send's message reached lifecycle "
-                                                f"state {state!r} with no result of its own")
+            self._deliver_released(scope, held, why)
 
-    def _release_held_locked(self, scope: TurnLogScope) -> dict[str, Any] | None:
+    def _release_held_locked(self, scope: TurnLogScope, why: str) -> dict[str, Any] | None:
         """Caller holds _scope_lock. Hand the scope's held (refused) result
         to the send: forced accept, so neither a pending steer nor anything
-        else can keep it open. None when nothing is held or a result was
-        accepted already."""
+        else can keep it open; ``why`` goes on the send's result as an
+        ATTRIBUTION_NOTE. None when nothing is held or a result was accepted
+        already."""
         held = scope.held_result
         if held is None or scope.result_snapshot is not None:
             return None
         scope.held_result = None
         # Its cost was booked with the unattributed record already.
         held["_turn_cost_usd"] = 0.0
-        self._accept_solicited_locked(scope, held, force=True)
+        self._accept_solicited_locked(scope, held, force=True,
+                                      note=ATTRIBUTION_NOTE.format(reason=why))
         return held
 
     def _deliver_released(self, scope: TurnLogScope, held: dict[str, Any], why: str) -> None:
@@ -2294,26 +2337,33 @@ class PairRuntime:
         self._stdout_q.put(json.dumps(held, default=str) + "\n")
 
     def _release_quiet_hold(self) -> None:
-        """send()'s read loop, on an empty poll. A result was refused while
-        the send's frame read "queued", the frame is STILL queued, and the
-        CLI has emitted nothing at all for HELD_QUIET_RELEASE_S since (any
+        """send()'s read loop, on an empty poll. A result was refused, the
+        send's frame has not started (lifecycle "queued", or no lifecycle
+        event at all on a CLI that lists uuids without them), no turn has
+        begun since the hold (no top-level init/assistant/user event), and
+        the CLI has emitted nothing at all for HELD_QUIET_RELEASE_S (any
         stdout line resets the clock, via _last_event_at): release the held
         result rather than wait on a frame the CLI may have dropped (probe
         2026-12-06: a queued frame starts within ~1 s of the previous
-        result; a second wake emits its own events, and its own refusal).
-        Decided under _scope_lock; log, activity and queue I/O outside."""
+        result). A turn begun since the hold — a second wake running ahead
+        of our frame, or our own frame on a CLI without lifecycle events —
+        may go quiet for long (a long tool call): wait for its result, which
+        re-holds and restarts the clock, or is ours. Decided under
+        _scope_lock; log, activity and queue I/O outside."""
         with self._scope_lock:
             scope = self._current_scope
             if (scope is None or scope.held_result is None or scope.result_snapshot is not None
-                    or scope.payload_state != "queued"):
+                    or scope.payload_state not in (None, "queued") or scope.turn_seen_since_hold):
                 return
             quiet_since = max(scope.held_at or 0.0, self._last_event_at)
             if time.monotonic() - quiet_since < HELD_QUIET_RELEASE_S:
                 return
-            held = self._release_held_locked(scope)
+            why = (f"this send's message was still waiting in the CLI's queue after "
+                   f"{HELD_QUIET_RELEASE_S:.0f}s with no output, so the result of a turn that "
+                   f"ended while it waited is returned instead")
+            held = self._release_held_locked(scope, why)
         if held is not None:
-            self._deliver_released(scope, held, f"the send's message stayed queued and the CLI "
-                                                f"emitted nothing for {HELD_QUIET_RELEASE_S:.0f}s")
+            self._deliver_released(scope, held, why)
 
     def _close_implicit_turn(
         self, ev: dict, scope: TurnLogScope | None, task: AsyncTaskState | None,
@@ -2919,6 +2969,9 @@ class PairRuntime:
                                     "runtime stopped to discard pending input (including background work). "
                                     "Inspect pair_log before retrying.", stderr=self._collect_stderr())
                             ev["_turn_cost_usd"] = snap.get("turn_cost_usd")
+                            if snap.get("attribution_note"):
+                                # adapters/claude.py puts it in SendResult.notes.
+                                ev["_attribution_note"] = snap["attribution_note"]
                             if scope.steer_count:
                                 ev["duration_ms"] = snap.get("duration_ms")
                                 ev["permission_denials"] = snap.get("permission_denials")

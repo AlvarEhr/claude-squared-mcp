@@ -123,9 +123,16 @@ without lists or lifecycle events behaves as it did. A refused result is
 recorded as an unattributed self-woken turn (a main.log line says so), and the
 send keeps waiting. A refused result is never held forever. It becomes the
 send's reply when our frame's lifecycle reaches any state other than `queued`
-or `started` (`completed` included), or when our frame is still `queued` and
-the CLI has emitted nothing for 30 s since the refusal. A stop skips the
-check, so its ack still ends the send. `tests/test_attribution.py` covers each
+or `started` (`completed` included). It is also released when our frame is
+still `queued`, or has no lifecycle state at all (a CLI with uuid lists but no
+lifecycle events), and the CLI has emitted nothing for 30 s since the refusal.
+If another turn starts meanwhile (an `init`, `assistant` or `user` event), the
+send waits for that turn's result instead, and the 30 s clock restarts. A
+released reply, or one accepted while our frame is queued and listing only a
+steer, carries a note on the send's result. The note says the reply may
+belong to another turn, and that the send's own message may still run and
+arrive as a self-woken turn. A scope that already has its reply refuses any
+later result. A stop skips the check, so its ack still ends the send. `tests/test_attribution.py` covers each
 case, including sends with no timeout.
 
 Steers: a steer written while our frame is queued behind a wake does not get
