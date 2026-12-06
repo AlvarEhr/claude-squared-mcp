@@ -230,11 +230,11 @@ class AncestorWalkTests(unittest.TestCase):
 
 class NoteTextTests(unittest.TestCase):
     def test_shape_and_strip(self):
-        note = MM.note_text("forge", peer(name='Fix "the" bug\nnow', address="uds:" + SOCKET))
-        self.assertTrue(note.startswith("<claude-squared-note>You are pair \"forge\"; your manager is "
+        note = MM.note_text("builder", peer(name='Fix "the" bug\nnow', address="uds:" + SOCKET))
+        self.assertTrue(note.startswith("<claude-squared-note>You are pair \"builder\"; your manager is "
                                         "session \"Fix 'the' bug now\"."), note)
         self.assertIn(f'SendMessage(to="uds:{SOCKET}")', note)
-        self.assertIn('"[pair forge]"', note)
+        self.assertIn('"[pair builder]"', note)
         for element in ("At most one message per turn", "changes the plan", "fire-and-forget",
                         "still ends your turn", "final reply still returns"):
             self.assertIn(element, note)

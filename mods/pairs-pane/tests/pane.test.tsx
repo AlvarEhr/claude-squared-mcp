@@ -542,7 +542,7 @@ test('expanded reply and log controls are local; transcript pages load only on r
 test('a notification the reader labels shows its label as the author, dimmed like any notification', async ($, on) => {
   const clock = base(on)
   reader(on, request => request.transcript ? { transcript: { lines: [
-    { role: 'notification', at: null, text: 'Peer words', label: 'message from another session (forge)' },
+    { role: 'notification', at: null, text: 'Peer words', label: 'message from another session (builder)' },
     { role: 'notification', at: null, text: 'Reminder words' },
     { role: 'notification', at: null, text: 'Odd label', label: 7 },
     { role: 'user', at: null, text: 'Manager words', label: 'ignored on a user line' },
@@ -553,7 +553,7 @@ test('a notification the reader labels shows its label as the author, dimmed lik
   await ui.press({ key: 'transcript-scout' })
   await clock.advance(1)
   const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
-  expect(texts).toContain('message from another session (forge)')
+  expect(texts).toContain('message from another session (builder)')
   expect(texts.filter(item => item === 'notification')).toHaveLength(2)
   expect(texts).toContain('manager')
   expect(texts).not.toContain('ignored on a user line')
