@@ -90,11 +90,14 @@ CRASHED_ERROR_PREFIX = "CRASHED: "
 # local transcripts (2026-12-11) has a ``rewound`` key. Their shapes are
 # {lastPrompt, leafUuid, sessionId, type}, {lastPrompt, sessionId, type} and
 # {leafUuid, sessionId, type}, and ``leafUuid`` need not point at the latest
-# message. It was the only row type carrying ``leafUuid`` without
-# ``uuid`` / ``parentUuid`` / ``message`` (400 recent transcripts), so
-# ``leafUuid`` no longer counts as a chain field. ``summary`` stays a turn
-# type. What this gives up: an external rewind with no follow-up message is
-# not detected (pair_rewind evicts the runtime itself).
+# message. Among rows written today it was the only type carrying
+# ``leafUuid`` without ``uuid`` / ``parentUuid`` / ``message`` (400 recent
+# transcripts), so ``leafUuid`` no longer counts as a chain field.
+# ``summary`` (an old title row, also a bare ``leafUuid``) stays a turn type by
+# its type; no local transcript has one any more (2026-12-11). What this gives
+# up: an external rewind with no follow-up message is not detected.
+# pair_rewind evicts its own runtime, and one run by another process rewrites
+# the file, which the size watermark sees as a shrink (foreign).
 _JSONL_CONVERSATION_FIELDS = ("uuid", "parentUuid", "message")
 # Rows a turn writes WITHOUT those fields (2.1.332): never absorbed.
 # ``queue-operation`` is NOT (v0.23.5): 2.1.332 routes a sub-agent's

@@ -61,7 +61,8 @@ The old reason, that `last-prompt` is also a rewind checkpoint
 sessionId, type}`, `{lastPrompt, sessionId, type}` and `{leafUuid, sessionId,
 type}`, and `leafUuid` need not point at the latest message. What this gives
 up: an external rewind with no follow-up message is not detected.
-`pair_rewind` evicts the runtime itself.
+`pair_rewind` evicts the runtime itself; one run by another MCP process
+rewrites the file, and the stale check sees the shrink as a foreign write.
 
 The 0.23.1 check used a fixed list of bookkeeping types. CLI 2.1.332 added
 `data-flow-records`, written after every background sub-agent API response
