@@ -329,7 +329,8 @@ class SteerTests(unittest.TestCase):
         """Run ClaudeAdapter.send's warm path up to the runtime's send, with
         the session file changed by ``appended_row`` since the watermark."""
         path = self._plant_jsonl([{"type": "user", "uuid": "u1", "message": {"content": "hi"}}])
-        self._append(path, json.dumps(appended_row) + "\n")
+        rows = appended_row if isinstance(appended_row, list) else [appended_row]
+        self._append(path, "".join(json.dumps(row) + "\n" for row in rows))
         self.rt._current_scope = None
         if background:
             self.rt._bg_tasks[background] = {"kind": "local_agent", "description": "coder",
@@ -379,6 +380,69 @@ class SteerTests(unittest.TestCase):
                 fresh.send.assert_called_once()
                 self.rt.send.assert_not_called()
 
+    # CLI 2.1.339's idle session-detail block, shapes from two real pairs'
+    # transcripts (2026-12-10; values synthetic). Three pairs lost background
+    # work to it because ``last-prompt`` (with ``leafUuid``) counted as a turn.
+    @staticmethod
+    def _idle_detail_block():
+        sid = "s-1"
+        flow = {"type": "data-flow-records", "v": 1, "sessionId": sid, "records": []}
+        route = {"type": "api-request-route", "provider": "p", "credential": "c", "sessionId": sid}
+        return [flow, flow,
+                {"type": "last-prompt", "lastPrompt": "do the thing", "leafUuid": "u0", "sessionId": sid},
+                {"type": "mode", "mode": "normal", "sessionId": sid},
+                {"type": "session-owner", "accountUuid": "a-1", "organizationUuid": "o-1",
+                 "via": "login", "sessionId": sid},
+                {"type": "atis-latch", "atis": "", "sessionId": sid},
+                route, flow,
+                {"type": "tools-used", "tools": ["Bash"], "sessionId": sid},
+                {"type": "derived-from", "v": 1, "sessions": [], "sessionId": sid},
+                route,
+                {"type": "data-flow-incomplete", "v": 1, "codes": [], "sessionId": sid}]
+
+    def test_cli_2_1_339_idle_session_detail_block_is_not_a_foreign_write(self):
+        path = self._plant_jsonl([{"type": "user", "uuid": "u1", "message": {"content": "hi"}}])
+        self._append(path, "".join(json.dumps(row) + "\n" for row in self._idle_detail_block()))
+        self.assertFalse(self.rt.appended_conversation())
+        self.assertFalse(self.rt.is_stale())
+        self.assertEqual(self.rt._last_seen_jsonl_size, path.stat().st_size)  # watermark advanced
+
+    def test_cli_2_1_339_block_keeps_the_runtime_over_background_work(self):
+        reg, fresh = self._adapter_send_after(self._idle_detail_block(), background="c" * 17)
+        reg.evict.assert_not_called()
+        self.rt.send.assert_called_once()
+        fresh.send.assert_not_called()
+
+    def test_a_turn_in_or_after_the_block_still_respawns(self):
+        turn = {"type": "user", "uuid": "u9", "parentUuid": "u1", "message": {"content": "x"}}
+        block = self._idle_detail_block()
+        for label, rows in {"turn after block": block + [turn],
+                            "turn inside block": block[:3] + [turn] + block[3:]}.items():
+            with self.subTest(label=label):
+                self.rt._bg_tasks.clear()
+                reg, fresh = self._adapter_send_after(rows, background="d" * 17)
+                reg.evict.assert_called_once()
+                fresh.send.assert_called_once()
+                self.rt.send.assert_not_called()
+
+    def test_last_prompt_shapes(self):
+        # Every shape among 118,788 local rows (2026-12-11); none has ``rewound``.
+        for row in ({"type": "last-prompt", "lastPrompt": "x", "leafUuid": "u1", "sessionId": "s"},
+                    {"type": "last-prompt", "lastPrompt": "x", "sessionId": "s"},
+                    {"type": "last-prompt", "leafUuid": "u1", "sessionId": "s"}):
+            with self.subTest(keys=sorted(row)):
+                self.assertTrue(RT.is_bookkeeping_row(row))
+                self.assertFalse(RT.is_conversation_row(row))
+        for field, value in (("uuid", "u2"), ("parentUuid", "u1"), ("message", {"content": "x"})):
+            row = {"type": "last-prompt", "leafUuid": "u1", "sessionId": "s", field: value}
+            with self.subTest(field=field):
+                self.assertFalse(RT.is_bookkeeping_row(row))
+                self.assertTrue(RT.is_conversation_row(row))
+        # A summary is still a turn row by its type.
+        summary = {"type": "summary", "summary": "x", "leafUuid": "u1"}
+        self.assertFalse(RT.is_bookkeeping_row(summary))
+        self.assertTrue(RT.is_conversation_row(summary))
+
     def test_live_background_work_counts_a_live_wake_only(self):
         self.rt._current_scope = None
         self.assertEqual(self.rt.live_background_work(), [])
@@ -403,9 +467,10 @@ class SteerTests(unittest.TestCase):
             "untyped": json.dumps({"records": []}) + "\n",
             "partial": '{"type": "tools-used", "too',
             "not-json": "garbage\n",
-            # A rewind checkpoint from another session changes history.
-            "rewind-checkpoint": json.dumps({"type": "last-prompt", "leafUuid": "u1",
-                                             "explicit": True, "rewound": True}) + "\n",
+            # A last-prompt is bookkeeping (v0.25.1) only while it carries
+            # no chain field or message.
+            "last-prompt-with-chain": json.dumps({"type": "last-prompt", "leafUuid": "u1",
+                                                  "uuid": "u2", "parentUuid": "u1"}) + "\n",
         }
         for label, text in cases.items():
             with self.subTest(label=label):

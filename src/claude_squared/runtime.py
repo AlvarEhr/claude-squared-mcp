@@ -76,19 +76,35 @@ CRASHED_ERROR_PREFIX = "CRASHED: "
 # runtime and killed the sub-agents again (three pairs, 2026-11-27/28).
 # v0.23.4 tells them apart by structure instead: a turn always writes
 # conversation rows, and those carry the history chain (``uuid`` /
-# ``parentUuid``, a rewind checkpoint's ``leafUuid``) or a ``message``. None of
-# the bookkeeping types on 2.1.332 has any of these fields.
-_JSONL_CONVERSATION_FIELDS = ("uuid", "parentUuid", "leafUuid", "message")
+# ``parentUuid``) or a ``message``. None of the bookkeeping types has any of
+# these fields.
+#
+# ``last-prompt`` is bookkeeping too (v0.25.1). CLI 2.1.339 re-appends a block
+# of session-detail rows while a pair is idle with background work out:
+# ``last-prompt``, ``mode``, ``session-owner``, ``atis-latch`` and
+# ``api-request-route``, interleaved with ``data-flow-records``, ``tools-used``,
+# ``derived-from`` and ``data-flow-incomplete``. Counting ``last-prompt`` (and
+# its ``leafUuid``) as a turn respawned three pairs over their background work
+# on 2026-12-10. The old premise, that it is also a rewind checkpoint
+# (``rewound: true``), was false: none of 118,788 ``last-prompt`` rows in the
+# local transcripts (2026-12-11) has a ``rewound`` key. Their shapes are
+# {lastPrompt, leafUuid, sessionId, type}, {lastPrompt, sessionId, type} and
+# {leafUuid, sessionId, type}, and ``leafUuid`` need not point at the latest
+# message. It was the only row type carrying ``leafUuid`` without
+# ``uuid`` / ``parentUuid`` / ``message`` (400 recent transcripts), so
+# ``leafUuid`` no longer counts as a chain field. ``summary`` stays a turn
+# type. What this gives up: an external rewind with no follow-up message is
+# not detected (pair_rewind evicts the runtime itself).
+_JSONL_CONVERSATION_FIELDS = ("uuid", "parentUuid", "message")
 # Rows a turn writes WITHOUT those fields (2.1.332): never absorbed.
-# ``last-prompt`` is here too: it is also a rewind checkpoint (``leafUuid``,
-# ``rewound: true``), which changes history. ``queue-operation`` is NOT (v0.23.5):
-# 2.1.332 routes a sub-agent's background-task notification through the
-# parent's queue between turns (``enqueue`` then ``remove``, no user row), and
-# counting it as a turn respawned a pair over its sub-agents (2026-12-03).
-# A turn always writes a ``user`` row.
+# ``queue-operation`` is NOT (v0.23.5): 2.1.332 routes a sub-agent's
+# background-task notification through the parent's queue between turns
+# (``enqueue`` then ``remove``, no user row), and counting it as a turn
+# respawned a pair over its sub-agents (2026-12-03). A turn always writes a
+# ``user`` row.
 JSONL_TURN_TYPES = frozenset({
     "user", "assistant", "system", "attachment", "summary",
-    "file-history-snapshot", "file-history-delta", "last-prompt",
+    "file-history-snapshot", "file-history-delta",
     "api-request", "api-request-blob", "api-request-shape",
 })
 
@@ -103,16 +119,18 @@ def is_bookkeeping_row(row: object) -> bool:
     return not any(field in row for field in _JSONL_CONVERSATION_FIELDS)
 
 
-# Rows only a turn writes, never the pair's own CLI between turns: a top-level
-# message or a rewind checkpoint (not ``queue-operation``: see above).
+# Rows only a turn writes, never the pair's own CLI between turns: a
+# top-level message (not ``queue-operation`` or ``last-prompt``: see above).
 _JSONL_CONVERSATION_TYPES = frozenset({
-    "user", "assistant", "system", "attachment", "summary", "last-prompt",
+    "user", "assistant", "system", "attachment", "summary",
 })
 
 
 def is_conversation_row(row: object) -> bool:
-    """v0.23.4: a row that proves a turn was written: a conversation type or
-    any history-chain field. Sub-agent rows never reach the parent file."""
+    """v0.23.4: a row that proves a turn was written: a message type or a
+    history-chain field (``uuid`` / ``parentUuid`` / ``message``; a bare
+    ``leafUuid`` is not one, see above). Sub-agent rows never reach the
+    parent file."""
     if not isinstance(row, dict):
         return True
     return (row.get("type") in _JSONL_CONVERSATION_TYPES

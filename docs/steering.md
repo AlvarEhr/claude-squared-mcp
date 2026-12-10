@@ -49,17 +49,28 @@ a sub-agent that only reused known tools wrote nothing, which is why the
 2026-09 measurement missed it. `PairRuntime.is_stale` now reads the bytes
 appended since its watermark and keeps the runtime when every row is
 bookkeeping, advancing its watermark only to the stat it inspected.
-`last-prompt` never counts as bookkeeping: the CLI also writes it as a rewind
-checkpoint (`leafUuid`, `rewound: true`).
+`last-prompt` is bookkeeping since 0.25.1. CLI 2.1.339 re-appends a block of
+session-detail rows while a pair is idle with background work out:
+`last-prompt`, `mode`, `session-owner`, `atis-latch` and `api-request-route`,
+interleaved with `data-flow-records`, `tools-used`, `derived-from` and
+`data-flow-incomplete`. Until 0.25.1 `last-prompt` and its `leafUuid` counted
+as a turn, so three pairs lost background work to that block (2026-12-10).
+The old reason, that `last-prompt` is also a rewind checkpoint
+(`rewound: true`), was wrong. None of the 118,788 local `last-prompt` rows
+(2026-12-11) has a `rewound` key. Their shapes are `{lastPrompt, leafUuid,
+sessionId, type}`, `{lastPrompt, sessionId, type}` and `{leafUuid, sessionId,
+type}`, and `leafUuid` need not point at the latest message. What this gives
+up: an external rewind with no follow-up message is not detected.
+`pair_rewind` evicts the runtime itself.
 
 The 0.23.1 check used a fixed list of bookkeeping types. CLI 2.1.332 added
 `data-flow-records`, written after every background sub-agent API response
 (the same probe, 2026-11-28: one row with no turn open), plus `derived-from`
 and `data-flow-incomplete`. Three pairs lost background agents to it on
 2026-11-27/28. Since 0.23.4 `runtime.is_bookkeeping_row` decides by structure:
-turn rows carry `uuid` / `parentUuid` / `leafUuid` or a `message`, and the
-turn-only types without them (`api-request*`, `file-history-*`,
-`last-prompt`) are listed in `runtime.JSONL_TURN_TYPES`. `queue-operation`
+turn rows carry `uuid` / `parentUuid` or a `message`, and the turn-only
+types without them (`api-request*`, `file-history-*`) are listed in
+`runtime.JSONL_TURN_TYPES`. `queue-operation`
 is bookkeeping since 0.23.5: the CLI routes a sub-agent's background-command
 notification through the parent's queue between turns (`enqueue`, then
 `remove`, no user row), and 0.23.4 respawned a pair over two background
@@ -67,7 +78,7 @@ agents on it (2026-12-03). A turn always writes a `user` row.
 `ClaudeAdapter.send` also skips the respawn while the runtime has live
 background work or a wake-up pending (`PairRuntime.live_background_work`)
 and the append holds no conversation row (`PairRuntime.appended_conversation`:
-a top-level message type, `last-prompt`, or any chain field). Background
+a top-level message type, or a `uuid` / `parentUuid` / `message` field). Background
 commands a sub-agent starts (`owned_by_subagent` / `parent_task_id`) stay
 pending background work (a respawn kills them) but set no wake-up: their
 notification goes to the sub-agent. A background agent's "completed" notice
