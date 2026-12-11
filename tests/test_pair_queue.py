@@ -255,8 +255,11 @@ class EditAndCancelTests(QueueCase):
             editor.join(5)
             self.assertEqual(A.wait_for_task(tid, 5).status, "done")
         self.assertEqual(len(errors), 1)
+        # Refused either way; which wording depends on how far the delivery got
+        # before the edit took the lock (a slow CI runner can finish the fake
+        # send first: "already finished").
         self.assertRegex(str(errors[0]), r"already delivered at \d\d:\d\d:\d\d; use pair_send_async\(.*\) — it joins "
-                                         r"the running turn by default")
+                                         r"the running turn by default|already finished \(done\)")
         self.assertEqual(self.adapter.calls, ["original"])
         record = self.finished(tid)
         self.assertIsNone(record.message_edits)
