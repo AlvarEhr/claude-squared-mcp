@@ -458,16 +458,29 @@ class ToolWiringTests(Base):
     def flag(self):
         return self.build.call_args.kwargs.get("manager_note", False)
 
-    def test_async_send_asks_steer_and_blocking_send_do_not(self):
+    def test_queued_async_sends_ask_and_blocking_send_does_not(self):
         tool(S.pair_send_async)(self.name, "do X")
+        self.assertTrue(self.flag())
+        tool(S.pair_send_async)(self.name, "do X", steer=False)
         self.assertTrue(self.flag())
         with patch.object(S.runtime_mod, "registry", return_value=SimpleNamespace(get_or_none=lambda n: None)):
             reply = tool(S.pair_send_async)(self.name, "follow-up", steer=True)
-        self.assertIn("Not steered", reply)  # queued as a normal send ...
-        self.assertFalse(self.flag())  # ... still no note
+        # A strict steer that falls back is queued as its own turn, so it
+        # carries the note like any queued send (the note follows the outcome).
+        self.assertIn("Not steered", reply)
+        self.assertTrue(self.flag())
+        self.build.reset_mock()
         with patch.object(AT, "wait_for_task", return_value=SimpleNamespace(status="stopped")):
             asyncio.run(tool(S.pair_send)(self.name, "do X"))
         self.assertFalse(self.flag())
+
+    def test_a_follow_up_written_into_a_running_turn_builds_no_runner(self):
+        runtime = SimpleNamespace(spec=R.get_pair(self.name),
+                                  steer=lambda message: ("running-task", "Follow-up written to the running Claude turn"))
+        with patch.object(S.runtime_mod, "registry", return_value=SimpleNamespace(get_or_none=lambda n: runtime)):
+            reply = tool(S.pair_send_async)(self.name, "follow-up")  # the default, steer=None
+        self.assertIn("Follow-up written to the running Claude turn", reply)
+        self.build.assert_not_called()
 
     def test_pair_create_initial_message_asks(self):
         name = "mmc-" + uuid.uuid4().hex[:8]

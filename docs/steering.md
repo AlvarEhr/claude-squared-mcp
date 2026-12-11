@@ -1,8 +1,9 @@
 # Steering implementation and verification
 
-`pair_send_async(steer=True)` attempts a same-process Claude runtime write before
-creating a queued task. Fallback is explicit, including Codex and self-woken
-turns. No cross-process mailbox or new backend is introduced.
+`pair_send_async` steers by default (`steer=None`): it attempts a same-process
+Claude runtime write and otherwise queues a task, saying why when the pair is
+busy. `steer=True` is strict; `steer=False` always queues. No cross-process
+mailbox or new backend is introduced.
 
 ## Local protocol findings — 2026-10-29
 
@@ -212,6 +213,35 @@ tasks as `stopped`, which wakes nothing. After an MCP server restart, a
 self-woken task that was already in flight keeps the fields it was registered
 with. A turn that the old, orphaned runtime runs after the restart is never
 seen by the new server, so it can't be linked.
+
+## Steering by default — 2026-12-11
+
+`steer` became `bool | None`, default `None`. A manager answering a pair mid-turn
+meant to reach that turn; a plain `pair_send_async` used to wait FIFO behind it,
+and only `steer=True` joined it. The default now tries the same runtime write as
+`steer=True` and queues whenever the send can't join (overrides or
+`hard_timeout_seconds`, an empty message, Codex, a self-woken or foreign turn,
+a one-shot, the first turn, the 63-steer cap, a dead runtime). It never raises
+for that. `steer=True` keeps its refusals; `steer=False` always queues. A path
+send (`cwd`/`extra_dirs`) calls itself again with `steer=False`, since it only
+runs on an idle pair.
+
+- **(a) Note only when busy.** By default the "Not steered: <reason>. Instead it
+  was queued as a normal send …" line appears only when the pair has a running
+  or queued task on disk (`async_tasks.list_running_task_ids_for_pair`, read
+  before this send's own task exists). Otherwise every send to an idle pair
+  would carry it. `steer=True` keeps it always. The Pairs pane passes
+  `steer=True`, so its parsing is unaffected.
+- **(b) `SteerNotDelivered`.** `runtime.SteerNotDelivered(CLIError)` is raised
+  only where `steer()` wrote nothing ("Turn ended before the follow-up was
+  delivered; send it normally."). The default catches it and queues, with reason
+  "the running turn ended before the follow-up was delivered"; `steer=True`
+  still raises it. "Delivery uncertain" stays a plain `CLIError` and raises in
+  both modes, because queueing after a partial write could deliver twice.
+- **(c) Manager note follows the outcome.** The send runner is built only for a
+  queued send, so it always asks for the note (`manager_note=True`). A follow-up
+  written into a running turn gets none. A `steer=True` send that falls back to
+  queueing now gets the note too; it runs as its own turn.
 
 ## Bookkeeping and locks
 

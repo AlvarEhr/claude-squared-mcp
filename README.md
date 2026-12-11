@@ -179,8 +179,8 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_forget(name, archive=True)` — remove from registry; optionally archives transcript
 
 ### Communication
-- `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued
-- `pair_send_async(name, message, hard_timeout_seconds?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately
+- `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued: a send to a pair mid-turn waits for that turn to end
+- `pair_send_async(name, message, hard_timeout_seconds?, steer?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately; by default joins a running send from this server as a follow-up, else queues (see "Steering a running pair")
 - `pair_poll(task_id_or_name, with_turn_log?, wait_seconds?, summary?, verbose?)` — check async status; summary mode saves the full reply to a report file
 - `pair_queue(name, task_id?, message?, cancel?)` — list a pair's queued (not yet delivered) sends, replace one's text, or cancel it (see "Editing or cancelling queued sends")
 
@@ -302,27 +302,39 @@ memory and validates the live protocol across app updates. See
 wanted; unset means auto-detection. Remove the separate `codex_squared` entry
 and start fresh Codex chats. Existing chats keep their loaded servers.
 
-### Steering a running pair (0.22.0)
+### Steering a running pair (0.22.0; the default since 0.26.0)
 
-`pair_send_async(name="scout", message="Focus on the failing test first", steer=True)`
-writes a follow-up into a running **Claude warm-runtime send owned by this MCP
-process**. It returns the existing task ID; the task and its activity window stay
-open, so existing `wait.py` and auto-watch watchers keep following the work.
-The CLI takes the message at its next input boundary. If it finishes the original
-turn first, the same task waits for the follow-up's result. The final task reply is
-the latest result; earlier replies remain in `pair_log` and the transcript.
+`pair_send_async(name="scout", message="Focus on the failing test first")`
+checks for a running **Claude warm-runtime send owned by this MCP process**. If
+there is one, the message is written into that turn as a follow-up ("Follow-up
+written to the running Claude turn"). It returns the existing task ID; the task
+and its activity window stay open, so existing `wait.py` and auto-watch watchers
+keep following the work. The CLI takes the message at its next input boundary.
+If it finishes the original turn first, the same task waits for the follow-up's
+result. The final task reply is the latest result; earlier replies remain in
+`pair_log` and the transcript.
 
-Otherwise the reply starts with `Not steered:` and the reason, and the
-message is **queued as a normal send** with a new task ID. It runs as its own
-turn, right away if the pair is idle, otherwise after the current turn. It
-never interrupts running work, and the pair's background sub-agents keep
-running. Reasons: the pair is idle; its turn is self-woken (it resumed on its
-own when background work finished, so no send owns it); another session's
-MCP server runs it; the running send is a one-shot override send; it is a
-Codex pair (its `exec` backend has no live input channel); or the runtime has
-not yet confirmed steering support.
-Ordinary sends remain FIFO. Steering cannot change the running model, effort,
-permissions or timeout: omit per-call overrides and `hard_timeout_seconds`.
+Otherwise the message is **queued as a normal send** with a new task ID. It runs
+as its own turn, right away if the pair is idle, otherwise after the current
+turn. It never interrupts running work, and the pair's background sub-agents
+keep running. When the pair is busy, the reply includes `Not steered:` and the
+reason: its turn is self-woken (it resumed on its own when background work
+finished, so no send owns it); another session's MCP server runs it; the running
+send is a one-shot override send; it is a Codex pair (its `exec` backend has no
+live input channel); the runtime has not yet confirmed steering support; or the
+call passes per-call overrides or `hard_timeout_seconds`, which cannot join a
+running turn. The default never fails because a send can't be steered.
+
+The `steer` argument picks the behaviour:
+
+- `steer` omitted (`None`): join a running send from this server, else queue, as above.
+- `steer=False`: queue for after this turn. Always its own turn, never written into a running one.
+- `steer=True`: strict. Per-call overrides, `hard_timeout_seconds`, `cwd`/`extra_dirs`
+  and an empty message are refused instead of queued, and the reply always says
+  `Not steered:` and why when the message is queued.
+
+Steering cannot change the running model, effort, permissions or timeout, so a
+send with overrides or `hard_timeout_seconds` queues (refused with `steer=True`).
 On the verified Claude CLI (2.1.296), the first turn after each spawn/respawn
 cannot be steered: correlation support is learned from its first result, so
 follow-ups during that turn queue normally. Steering does not restart or extend
@@ -351,14 +363,15 @@ for a finding that changes the plan. The message arrives in your session as a
 `<cross-session-message>` starting `[pair <name>]`. If your session is idle,
 it starts a new turn there. It is fire-and-forget: the pair's final reply still
 comes back as usual. `SendMessage` was probed at the `manual` (read-only) and
-`plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async(steer=True)`, not
-`SendMessage`: a steer is tracked as part of the running task, while a
-`SendMessage` into a pair skips the send queue and no task tracks it.
+`plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async`, not
+`SendMessage`: while its turn runs, your reply joins it as a tracked follow-up,
+while a `SendMessage` into a pair skips the send queue and no task tracks it.
 
 `pair_create`'s initial message carries the note too. After that it is repeated
 only when the manager session, the pair's session, or the pair's history
-changes (`pair_clear`, `pair_rewind`, any compaction). It is never added to
-steers, blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
+changes (`pair_clear`, `pair_rewind`, any compaction). It is added only to a
+send that is queued, never to a follow-up written into a running turn, nor to
+blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
 and the Pairs pane show your message without it. Your server must run under a
 `claude` CLI that registers sessions for messaging; otherwise no note is added.
 Turn it off for all pairs with `pair_settings_set(manager_messages=False)`.
@@ -572,7 +585,7 @@ and matching that name prefix. Purposes are limited to 80 characters unless
 applies `pair_update` semantics for either or both path arguments, then enqueues
 the send under one lock. `extra_dirs` replaces the existing list; `[]` clears it.
 It refuses busy pairs or pending background work, even for unchanged values;
-path arguments cannot be used with steer.
+path arguments cannot be combined with `steer=True`; by default such a send queues.
 Give read-only Claude reviewers the parent code folder in `extra_dirs` so they can read sibling worktrees.
 
 Async acks and completion notices add a short clearing/compaction advisory

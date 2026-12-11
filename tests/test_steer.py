@@ -177,6 +177,150 @@ class SteerTests(unittest.TestCase):
                 self.assertTrue(start.call_args.kwargs["queued"])
                 self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
 
+    # ---- steer=None, the default since 0.26.0 ----
+
+    # The Pairs pane's matcher for a queued reply (it passes steer=True, but
+    # the default must produce the same shape when it says why).
+    NOT_STEERED = r"Not steered: [^\n]+\. Instead it was queued as a normal send"
+
+    def _busy(self):
+        """A running task for the pair on disk: what makes the default say why it queued."""
+        task = AT.register_external_task(self.spec.name, "running send")
+        self.addCleanup(AT.finalize_external_task, task, status="stopped")
+        return task
+
+    def _queue_fakes(self, stack):
+        build = stack.enter_context(patch.object(S, "_build_send_runner", return_value=Mock()))
+        start = stack.enter_context(patch.object(AT, "start_task", return_value=SimpleNamespace(task_id="queued-task")))
+        return build, start
+
+    def test_default_send_joins_a_running_turn(self):
+        with patch.object(AT, "start_task", side_effect=AssertionError("Must not start a second task")), \
+                patch.object(S, "_build_send_runner", side_effect=AssertionError("A follow-up builds no runner")):
+            reply = tool(S.pair_send_async)(self.spec.name, "new direction")
+        self.assertIn("Follow-up written to the running Claude turn", reply)
+        self.assertRegex(reply, r"(?m)^Async task: existing-task$")
+        self.assertNotIn("Not steered", reply)
+        self.assertEqual(self.frame()["message"]["content"], "new direction")
+
+    def test_steer_false_queues_behind_a_running_turn(self):
+        self._busy()
+        with ExitStack() as stack:
+            build, start = self._queue_fakes(stack)
+            reply = tool(S.pair_send_async)(self.spec.name, "after this turn", steer=False)
+        self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+        self.assertNotIn("Not steered", reply)
+        self.assertRegex(reply, r"(?m)^Async task: queued-task$")
+        start.assert_called_once()
+        self.assertTrue(build.call_args.kwargs["manager_note"])
+
+    def test_default_with_overrides_or_timeout_queues_without_error(self):
+        self._busy()
+        for name, value in (("override_model", "haiku"), ("override_effort", "low"),
+                            ("override_permission_mode", "auto"), ("hard_timeout_seconds", 30)):
+            with self.subTest(name=name), ExitStack() as stack:
+                build, start = self._queue_fakes(stack)
+                reply = tool(S.pair_send_async)(self.spec.name, "follow-up", **{name: value})
+                self.assertRegex(reply, self.NOT_STEERED)
+                self.assertIn("per-call overrides or hard_timeout_seconds", reply)
+                self.assertRegex(reply, r"(?m)^Async task: queued-task$")
+                start.assert_called_once()
+                self.assertTrue(build.call_args.kwargs["manager_note"])
+        self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+        self.assertFalse(self.scope.pending_steers)
+
+    def test_default_fallbacks_queue_and_say_why_only_when_busy(self):
+        for busy in (True, False):
+            for mode in ("codex", "foreign", "old-cli", "self-woken", "idle", "capped", "dead"):
+                with self.subTest(mode=mode, busy=busy), ExitStack() as stack:
+                    if busy:
+                        task = AT.register_external_task(self.spec.name, "running send")
+                        stack.callback(AT.finalize_external_task, task, status="stopped")
+                    if mode == "codex":
+                        stack.enter_context(patch.object(S.reg_mod, "get_pair", return_value=self.spec.model_copy(
+                            update={"backend": "codex", "model": "gpt-6-sol"})))
+                    elif mode == "foreign":
+                        stack.enter_context(patch.object(S.runtime_mod, "registry",
+                                                         return_value=SimpleNamespace(get_or_none=lambda name: None)))
+                    elif mode == "old-cli":
+                        stack.enter_context(patch.object(self.rt, "_steer_supported", False))
+                    elif mode == "capped":
+                        stack.enter_context(patch.object(self.scope, "steer_count", 63))
+                    elif mode == "dead":
+                        stack.enter_context(patch.object(self.rt, "proc", SimpleNamespace(
+                            stdin=self.rt.proc.stdin, poll=lambda: 1)))
+                    else:
+                        stack.enter_context(patch.object(self.rt, "_current_scope", None))
+                        if mode == "self-woken":
+                            stack.enter_context(patch.object(self.rt, "_implicit_scope", self.scope))
+                    build, start = self._queue_fakes(stack)
+                    reply = tool(S.pair_send_async)(self.spec.name, "follow-up")
+                    if busy:
+                        self.assertRegex(reply, self.NOT_STEERED)
+                    else:
+                        self.assertNotIn("Not steered", reply)
+                    self.assertRegex(reply, r"(?m)^Async task: queued-task$")
+                    self.assertTrue(start.call_args.kwargs["queued"])
+                    self.assertTrue(build.call_args.kwargs["manager_note"])
+                    self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+
+    def test_default_empty_message_queues(self):
+        self._busy()
+        with ExitStack() as stack:
+            _, start = self._queue_fakes(stack)
+            reply = tool(S.pair_send_async)(self.spec.name, " \n")
+        self.assertIn("Not steered: the message is empty. Instead it was queued as a normal send", reply)
+        start.assert_called_once()
+        self.assertFalse(self.scope.pending_steers)
+        self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+
+    def _retire_before_write(self):
+        def retire(line):
+            self.rt._reader_gen += 1
+            self.rt.proc = None
+        return patch.object(self.rt, "_append_main_log_line", side_effect=retire)
+
+    def test_default_queues_when_the_turn_ends_before_delivery(self):
+        self._busy()
+        pipe = self.rt.proc.stdin
+        with ExitStack() as stack:
+            stack.enter_context(self._retire_before_write())
+            _, start = self._queue_fakes(stack)
+            reply = tool(S.pair_send_async)(self.spec.name, "follow-up")
+        self.assertIn("Not steered: the running turn ended before the follow-up was delivered. "
+                      "Instead it was queued as a normal send", reply)
+        start.assert_called_once()
+        self.assertEqual(pipe.getvalue(), b"")
+        self.assertFalse(self.scope.pending_steers)
+
+    def test_strict_steer_still_raises_when_the_turn_ends_before_delivery(self):
+        with self._retire_before_write(), \
+                patch.object(AT, "start_task", side_effect=AssertionError("No automatic resend")), \
+                self.assertRaises(RT.SteerNotDelivered):
+            tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True)
+
+    def test_default_never_queues_an_uncertain_delivery(self):
+        def retire():
+            self.rt._reader_gen += 1
+        cases = (("write fails", lambda: Mock(write=Mock(side_effect=BrokenPipeError("closed")))),
+                 ("retired after write", lambda: Mock(flush=Mock(side_effect=retire), closed=False)))
+        for label, pipe in cases:
+            with self.subTest(label), patch.object(self.rt.proc, "stdin", pipe()), \
+                    patch.object(self.scope, "steer_error", None), \
+                    patch.object(AT, "start_task", side_effect=AssertionError("Never queue a maybe-delivered steer")), \
+                    self.assertRaises(CLIError) as caught:
+                tool(S.pair_send_async)(self.spec.name, "follow-up")
+            self.assertNotIsInstance(caught.exception, RT.SteerNotDelivered)
+            self.assertIn("uncertain", str(caught.exception))
+
+    def test_strict_steer_refuses_paths(self):
+        for paths in ({"cwd": str(Path(HOME.name) / "elsewhere")}, {"extra_dirs": []}):
+            with self.subTest(paths=paths), \
+                    patch.object(AT, "start_task", side_effect=AssertionError("Refused, not queued")), \
+                    self.assertRaisesRegex(PairError, "steer=True"):
+                tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True, **paths)
+        self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+
     def _plant_jsonl(self, rows):
         path = self.rt._jsonl_path
         path.parent.mkdir(parents=True, exist_ok=True)

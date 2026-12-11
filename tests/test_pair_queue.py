@@ -227,7 +227,8 @@ class EditAndCancelTests(QueueCase):
             editor.join(5)
             self.assertEqual(A.wait_for_task(tid, 5).status, "done")
         self.assertEqual(len(errors), 1)
-        self.assertRegex(str(errors[0]), r"already delivered at \d\d:\d\d:\d\d; use pair_send_async\(.*steer=True\)")
+        self.assertRegex(str(errors[0]), r"already delivered at \d\d:\d\d:\d\d; use pair_send_async\(.*\) — it joins "
+                                         r"the running turn by default")
         self.assertEqual(self.adapter.calls, ["original"])
         record = self.finished(tid)
         self.assertIsNone(record.message_edits)
@@ -338,7 +339,7 @@ class RefusalTests(QueueCase):
         started = datetime.utcnow()
         executing = self.foreign(queued=False, execution_started_at=started)
         self.refused(r"already delivered at \d\d:\d\d:\d\d; use pair_send_async\('" + self.name
-                     + r"', \.\.\., steer=True\) to add to the running turn", executing.task_id, message="x")
+                     + r"', \.\.\.\) — it joins the running turn by default", executing.task_id, message="x")
 
         compaction = self.foreign(message="/compact", queue_editable=None)
         self.refused("not an editable send: compaction, self-woken, or queued by a server from before "

@@ -986,7 +986,8 @@ def _check_model_backend(spec: PairSpec, model: str | None) -> None:
 # Curated MCP-level commands surfaced via pair_actions
 _PAIR_ACTIONS = {
     "handoff": "pair_handoff — import a settled Claude conversation into a new Codex pair",
-    "send": "pair_send / pair_send_async — message the pair (sync FIFO-queued or async with task_id)",
+    "send": ("pair_send / pair_send_async — message the pair (sync: waits FIFO behind a running turn; "
+             "async: joins a running send from this server, else queues, with a task_id)"),
     "queue": "pair_queue — list the pair's queued (not yet delivered) sends; edit one's text or cancel it",
     "compact": "pair_compact — compact the history in place (Claude: native /compact + optional steering prompt; Codex: app-server compaction, no steering input)",
     "context": "pair_context — invoke /context for accurate token usage breakdown",
@@ -2966,6 +2967,9 @@ async def pair_send(
 
     If another send to this pair is in progress (in this process or another MCP
     subprocess), this call queues behind it via the cross-process pair lock.
+    It waits: a send to a pair mid-turn runs after that turn (FIFO) and cannot
+    reach it; use pair_send_async, which by default adds a follow-up to a
+    running send from this server.
 
     Live updates: text/tool_use/thinking events surface as MCP log notifications
     via ``ctx.info()`` for the host UI, and stream into ``~/.claude/pairs/logs/<name>/main.log``
@@ -3081,7 +3085,7 @@ def pair_send_async(
     override_model: str | None = None,
     override_effort: str | None = None,
     override_permission_mode: str | None = None,
-    steer: bool = False,
+    steer: bool | None = None,
     ctx: Context | None = None,
     cwd: str | None = None,
     extra_dirs: str | list[str] | None = None,
@@ -3099,21 +3103,28 @@ def pair_send_async(
     was killed (README "wait.py").
 
     Args:
-        steer: Deliver this follow-up into a Claude turn that a send from
-            THIS MCP server is running; the reply keeps that send's task ID.
-            Otherwise the message is "queued as a normal send" with a new task
-            ID, and the reply says why: the pair is idle, its turn is
-            self-woken (it resumed on its own after background work), another
-            session's server runs it, the running send is a one-shot override
-            send, it is a Codex pair, or the runtime is on its first turn. A queued send never interrupts the
-            running turn, and the pair's background sub-agents keep running.
-            No overrides or hard timeout allowed with steer.
+        steer: None (default): if a send from THIS MCP server is running on
+            a Claude pair, the message joins that turn as a follow-up and the
+            reply keeps its task ID ("Follow-up written to the running Claude
+            turn"). Otherwise it is queued as a normal send with a new task
+            ID; when the pair is busy the reply says why ("Not steered:
+            <reason>": its turn is self-woken, another session's server runs
+            it, the running send is a one-shot override send, it is a Codex
+            pair, the runtime is on its first turn, or this call passes
+            overrides or hard_timeout_seconds). Never an error.
+            False: queue for after this turn — always its own turn, never
+            injected. True: strict; refuses overrides, hard_timeout_seconds,
+            cwd/extra_dirs and an empty message, and always says why when it
+            queues instead. A queued send never interrupts the running turn,
+            and the pair's background sub-agents keep running.
         cwd: Apply pair_update's cwd migration, then enqueue under the same
             pair lock. Refused while busy or with pending background work,
-            even if the requested cwd is unchanged. Cannot combine with steer.
+            even if the requested cwd is unchanged. Refused with steer=True;
+            otherwise the send is queued.
         extra_dirs: Replace the pair's extra directory grants using pair_update
             semantics (including [] to clear). Can be passed with or without
-            cwd; the same busy/background refusal and steer restriction apply.
+            cwd; the same busy/background refusal applies, and it too is
+            refused with steer=True; otherwise the send is queued.
         hard_timeout_seconds: Auto-kill ceiling for the underlying claude
             operation. **Default None (no ceiling) — STRONGLY recommended for
             most uses.** This is NOT your "patience" — async sends don't have
@@ -3136,33 +3147,55 @@ def pair_send_async(
     A Claude pair not yet told (per manager and session) gets a short
     ``<claude-squared-note>`` after the message naming your session's
     SendMessage address: it may send you one plan-changing finding mid-turn,
-    arriving as a ``<cross-session-message>``. Off: pair_settings_set(manager_messages=False).
+    arriving as a ``<cross-session-message>``. Only on a send that is queued,
+    never on a follow-up written into a running turn.
+    Off: pair_settings_set(manager_messages=False).
     """
     if cwd is not None or extra_dirs is not None:
-        if steer:
+        if steer is True:
             raise PairError("cwd/extra_dirs cannot be combined with steer=True.")
+        # steer=False: the inner call must queue. A path change runs only on an
+        # idle pair, and the default would otherwise try to join a running turn.
         return _send_async_with_paths(name, message, cwd, extra_dirs, hard_timeout_seconds=hard_timeout_seconds,
                                       override_model=override_model, override_effort=override_effort,
-                                      override_permission_mode=override_permission_mode, ctx=ctx)
+                                      override_permission_mode=override_permission_mode, steer=False, ctx=ctx)
     # Sanity: pair must exist before we spawn a worker
     spec = reg_mod.get_pair(name)
     _check_model_backend(spec, override_model)
     notification_context = completion.prepare(ctx, spec)
     steer_note = ""
-    if steer:
+    # steer=None (the default) tries to join a running turn and otherwise
+    # queues, never raising for a send that cannot join; steer=True is strict
+    # (refusals below); steer=False always queues.
+    strict = steer is True
+    if steer is not False:
+        overrides = any(value is not None for value in (
+            hard_timeout_seconds, override_model, override_effort, override_permission_mode))
         if not message.strip():
-            raise PairError("A steering message must not be empty.")
-        if any(value is not None for value in (
-                hard_timeout_seconds, override_model, override_effort, override_permission_mode)):
-            raise PairError("steer=True cannot change a running turn's model, effort, permissions or timeout; "
-                            "omit overrides, or use a normal send.")
-        reason = "Codex pairs cannot be steered yet"
-        if spec.backend == "claude":
+            if strict:
+                raise PairError("A steering message must not be empty.")
+            reason = "the message is empty"
+        elif overrides:
+            if strict:
+                raise PairError("steer=True cannot change a running turn's model, effort, permissions or timeout; "
+                                "omit overrides, or use a normal send.")
+            reason = ("this call passes per-call overrides or hard_timeout_seconds, "
+                      "which cannot join a running turn")
+        elif spec.backend != "claude":
+            reason = "Codex pairs cannot be steered yet"
+        else:
             rt = runtime_mod.registry().get_or_none(name)
             reason = ("this MCP server has no warm runtime for the pair (it is cold here, "
                       "or another session's MCP server is running it)")
             if rt is not None and rt.spec.session_id == spec.session_id:
-                task_id, reason = rt.steer(message)
+                try:
+                    task_id, reason = rt.steer(message)
+                except runtime_mod.SteerNotDelivered:
+                    # Nothing was written, so queueing cannot deliver it twice.
+                    # "Delivery uncertain" is a plain CLIError and still raises.
+                    if strict:
+                        raise
+                    task_id, reason = None, "the running turn ended before the follow-up was delivered"
                 if task_id is not None:
                     return _format_async_handle(task_id,
                         f"{reason}; continuing the existing task; pair_poll('{task_id}')",
@@ -3172,10 +3205,14 @@ def pair_send_async(
                             "No new completion notification was armed for this steer; "
                             "follow the original task with pair_poll."))
         # The Pairs pane (v0.24) parses "Not steered: <reason>. Instead it was
-        # queued as a normal send"; tests/test_steer.py pins it.
-        steer_note = (f"Not steered: {reason}. Instead it was queued as a normal send with a new "
-                      "task ID: it runs as its own turn, right away if the pair is idle, "
-                      "otherwise after the current turn ends.\n")
+        # queued as a normal send"; tests/test_steer.py pins it. By default the
+        # note appears only when the pair is busy (a running or queued task on
+        # disk, checked before this send's own task exists): on an idle pair
+        # every default send would otherwise carry it.
+        if strict or async_tasks.list_running_task_ids_for_pair(name):
+            steer_note = (f"Not steered: {reason}. Instead it was queued as a normal send with a new "
+                          "task ID: it runs as its own turn, right away if the pair is idle, "
+                          "otherwise after the current turn ends.\n")
 
     runner = _build_send_runner(
         name, message,
@@ -3190,9 +3227,10 @@ def pair_send_async(
             max(120.0, float(hard_timeout_seconds) + 60.0)
             if hard_timeout_seconds is not None else 3600.0
         ),
-        # v0.25: no manager note on a steer, even one queued as a normal send:
-        # the caller meant it for the running turn, which already had its chance.
-        manager_note=not steer,
+        # The runner is built only for a queued send (a follow-up written into
+        # a running turn returned above), and a queued send is its own turn,
+        # so it carries the manager note like any other.
+        manager_note=True,
     )
     state = async_tasks.start_task(name, message, runner, queued=True, editable=True)
     return _format_async_handle(state.task_id, steer_note.strip(), pair_name=name,
@@ -5912,7 +5950,7 @@ def _refuse_queue_change(name: str, tid: str, state: AsyncTaskState | None) -> N
     if not state.queued:
         raise PairError(f"Task {tid} was already delivered at "
                         f"{_local_clock(state.execution_started_at or state.started_at)}; use "
-                        f"pair_send_async('{name}', ..., steer=True) to add to the running turn.")
+                        f"pair_send_async('{name}', ...) — it joins the running turn by default.")
     if not state.queue_editable:
         raise PairError(not_editable)
     if state.owner_pid != os.getpid() and not async_tasks.owner_alive(state):
@@ -5949,9 +5987,9 @@ def pair_queue(
     ``[queue-cancel <task>]``).
 
     Refused: once the send has been delivered (to add to the running turn
-    use ``pair_send_async(steer=True)``), a steer (it has no task of its
-    own), compactions and self-woken turns, a send whose MCP server has
-    exited, an empty message, and message with cancel.
+    use ``pair_send_async``, which joins it by default), a steer (it has no
+    task of its own), compactions and self-woken turns, a send whose MCP
+    server has exited, an empty message, and message with cancel.
     """
     spec = reg_mod.get_pair(name)
     if message is not None and cancel:

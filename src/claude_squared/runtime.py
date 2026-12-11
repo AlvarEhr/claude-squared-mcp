@@ -287,14 +287,22 @@ def _book_cost(name: str, cost: float, billing: str) -> None:
     book_cost(name, cost, billing)
 
 
+class SteerNotDelivered(CLIError):
+    """``steer()`` wrote nothing: the turn ended between the reservation and
+    the write. Its own class because pair_send_async's default (steer=None)
+    may then queue the message as a normal send — safe only when nothing was
+    written. "Delivery uncertain" stays a plain CLIError: queueing after a
+    partial write could deliver the follow-up twice."""
+
+
 def _runtime_cli_error(spec: PairSpec, fallback: str, stderr: str,
-                       exit_code: int | None = None) -> CLIError:
+                       exit_code: int | None = None, cls: type[CLIError] = CLIError) -> CLIError:
     from claude_squared.adapters.claude import claude_failure_message
     message = claude_failure_message(spec, "", stderr, fallback, preserve_headline=True)
     # Keep the supervisor prefix at position zero for wait.py exit-code dispatch.
     if fallback.startswith(CRASHED_ERROR_PREFIX) and not message.startswith(CRASHED_ERROR_PREFIX):
         message = CRASHED_ERROR_PREFIX + message
-    return CLIError(message, exit_code=exit_code)
+    return cls(message, exit_code=exit_code)
 
 
 # ---------- Event-to-text formatting (shared between main + sub-agent logs) ----------
@@ -3153,7 +3161,7 @@ class PairRuntime:
             if ended or proc.poll() is not None or getattr(proc.stdin, "closed", False) is True:
                 raise _runtime_cli_error(self.spec,
                     "Turn ended before the follow-up was delivered; send it normally.",
-                    stderr=self._collect_stderr())
+                    stderr=self._collect_stderr(), cls=SteerNotDelivered)
             wrote = False
             try:
                 proc.stdin.write(payload.encode("utf-8"))
@@ -3166,7 +3174,7 @@ class PairRuntime:
                         scope.pending_steers.discard(message_id)
                     raise _runtime_cli_error(self.spec,
                         "Turn ended before the follow-up was delivered; send it normally.",
-                        stderr=self._collect_stderr()) from exc
+                        stderr=self._collect_stderr(), cls=SteerNotDelivered) from exc
                 # A partial write is ambiguous. Never silently queue/retry it.
                 with self._scope_lock:
                     scope.steer_error = str(exc)

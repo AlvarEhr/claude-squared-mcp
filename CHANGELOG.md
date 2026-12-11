@@ -35,6 +35,20 @@ All notable changes to this project are documented here. Format follows
   too. The Pairs pane hides DATE lines; `pair_log` and `pair_poll`'s turn log
   show them.
 
+### Changed
+
+- **`pair_send_async` steers by default.** `steer` is now `bool | None`,
+  default `None` (auto). If a send from this MCP server is running on a Claude
+  pair, a plain `pair_send_async` joins that turn as a follow-up, exactly as
+  `steer=True` did. Otherwise it queues as before, and when the pair is busy
+  the reply says why (`Not steered: …`). Auto mode never errors: a send with
+  per-call overrides, `hard_timeout_seconds`, `cwd`/`extra_dirs` or an empty
+  message just queues. `steer=False` always queues it for after the current
+  turn. `steer=True` stays strict, with its refusals. The manager note now
+  follows the outcome: a send that ends up queued gets it, including a
+  `steer=True` fallback, and a steered one never does. Blocking `pair_send` is
+  unchanged (it waits behind a running turn).
+
 ### Fixed
 
 - A runtime that exits with 0xC000013A now says so in words ("console close,

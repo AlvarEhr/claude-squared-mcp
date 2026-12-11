@@ -28,7 +28,8 @@ Covered entry points:
 
 Ordinary final inline replies do not arm a second notification. Other hosts retain their watcher guidance. Codex handles report whether a callback was armed and no longer promise Claude's background Bash notification mechanism. `pair_poll` includes delivery status where a record exists. The new `python -m claude_squared notifications` command reads records without starting an MCP, dispatcher, orphan sweep or model turn.
 
-A successful `pair_send_async(steer=True)` also arms no new notification: it
+A successful steer (`pair_send_async` joining a running turn, the default since
+0.26.0) also arms no new notification: it
 retains the running task and its existing completion tracking. A steer that
 falls back to a queued send prepares and arms that new task normally. The
 successful-steer reply does not promise a new callback to the steering caller.

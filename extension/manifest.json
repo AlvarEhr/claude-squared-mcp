@@ -42,7 +42,7 @@
     },
     {
       "name": "pair_send_async",
-      "description": "Send a message asynchronously; returns task_id immediately."
+      "description": "Send a message asynchronously; returns task_id immediately. By default joins a running send from this server (steer=False queues)."
     },
     {
       "name": "pair_poll",
