@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { PANE_PREFIX, TASK_RE, dividerLine, itemWhen, parseLog, queueNote, queueOutcome, sendLine, sendNote, shortReason } from '../hooks/register'
+import { PANE_PREFIX, TASK_RE, dividerLine, itemWhen, parseLog, queueAfterLine, queueAfterNote, queueNote, queueOutcome, sendLine, sendNote, shortReason } from '../hooks/register'
 import { localTime } from '../hooks/time'
 
 const PANE = {
@@ -1695,4 +1695,110 @@ test('pair_queue replies classify as edited, cancelled, already delivered, unsup
   expect(queueOutcome(`No queued send ${QTASK} for scout.`, true, 'cancel', QTASK).kind).toBe('error')
   expect(queueOutcome('', false, 'cancel', QTASK)).toEqual({ kind: 'error', line: 'The call failed.' })
   expect(queueNote('scout', QTASK, 'edit', 'x'.repeat(600))).toContain(`«${'x'.repeat(499)}…»`)
+})
+
+// Queue after this turn: pair_send_async with steer=False, beside Send (steer=True).
+test('Queue after this turn shows only while the pair is busy, and not while editing a queued send', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [
+    { ...row('scout', 'manager-session'), queued: [{ task_id: QTASK, preview: 'Check the parser', at: null }], queued_count: 1 },
+    { ...row('resting', 'manager-session'), status: 'idle', turn: null }, waiting('waiter')] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  const button = await ui.find({ key: 'queue-after-scout' })
+  expect(button?.props.label).toBe('Queue after this turn')
+  expect(button?.props.dimColor).toBe(true)
+  await ui.press({ key: 'message-resting' })
+  expect(await ui.find({ key: 'send-resting' })).toBeDefined()
+  expect(await ui.find({ key: 'queue-after-resting' })).toBeUndefined()
+  await ui.press({ key: 'message-waiter' })
+  expect(await ui.find({ key: 'queue-after-waiter' })).toBeUndefined()
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeDefined()
+  expect(await ui.find({ key: 'queue-after-scout' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Queue after this turn sends steer false, refuses empty text, takes one call per pair at a time and tells the manager', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  const requests = reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
+  const snapshots = () => requests.length
+  const calls: any[] = []
+  on('mcp.call', async (_, e) => {
+    calls.push(e)
+    await clock.sleep(1000)
+    return { value: text(e.args.steer ? steeredReply('6f1e2d3c') : `Async task: ${QTASK}\nscout: claude-opus-5-5; auto-watch hook armed`) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect((await ui.find({ type: 'Text', text: /nothing was sent/ }))?.text).toBe('Type a message first; nothing was sent.')
+  await ui.input({ key: 'send-scout', text: '   ', kind: 'change' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect(calls).toHaveLength(0)
+  // A Send in flight: a Queue click is ignored.
+  await ui.input({ key: 'send-scout', text: 'Steer this in', kind: 'change' })
+  await ui.input({ key: 'send-scout', text: 'Steer this in' })
+  await ui.press({ key: 'queue-after-scout' })
+  await clock.advance(1000)
+  expect(calls).toEqual([{ server: 'pair', tool: 'pair_send_async',
+    args: { name: 'scout', message: `${PANE_PREFIX}Steer this in`, steer: true } }])
+  expect((await ui.find({ type: 'Text', text: /^Steered/ }))?.text).toBe('Steered into the running turn · task 6f1e2d3c')
+  // Queue after this turn: steer=False, and a second click or an Enter in flight is ignored.
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'After this, update the docs', kind: 'change' })
+  const before = snapshots()
+  await ui.press({ key: 'queue-after-scout' })
+  expect((await ui.find({ type: 'Text', text: /^Sending/ }))?.text).toBe('Sending…')
+  await ui.press({ key: 'queue-after-scout' })
+  await ui.input({ key: 'send-scout', text: 'After this, update the docs' })
+  await clock.advance(1000)
+  await clock.advance(1)
+  expect(calls.slice(1)).toEqual([{ server: 'pair', tool: 'pair_send_async',
+    args: { name: 'scout', message: `${PANE_PREFIX}After this, update the docs`, steer: false } }])
+  expect((await ui.find({ type: 'Text', text: /^Queued after/ }))?.text).toBe('Queued after the current turn as task 1a2b3c4d')
+  expect(await ui.find({ key: 'send-scout' })).toBeUndefined()
+  expect(snapshots()).toBeGreaterThan(before)
+  expect(notes(session)).toEqual([
+    'The user messaged pair scout from the Pairs pane: «Steer this in». '
+    + "It joined task 6f1e2d3c (the manager's send) as a follow-up; any watch on that task still applies.",
+    'The user messaged pair scout from the Pairs pane and chose to queue it after the current turn: «After this, update the docs». '
+    + `Queued as task ${QTASK}. pair_poll('${QTASK}') for its reply (the auto-watch hook reports it if this session has one).`])
+  // The box opens empty again: the queued text went with it.
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect(calls).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('a Queue after this turn the server refuses shows the error, keeps the text and tells no one', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
+  let answer: any = { content: [{ type: 'text', text: 'Unknown pair: scout' }], isError: true }
+  const calls: any[] = []
+  on('mcp.call', (_, e) => { calls.push(e); return answer instanceof Error ? { deny: answer.message } : { value: answer } })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'Later, please', kind: 'change' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect((await ui.find({ type: 'Text', text: /^Unknown pair/ }))?.props.color).toBe('error')
+  expect((await ui.find({ key: 'send-scout' }))?.props.value).toBe('Later, please')
+  answer = new Error('MCP server "pair" is not connected')
+  await ui.press({ key: 'queue-after-scout' }) // the kept text goes again
+  expect((await ui.find({ type: 'Text', text: /not connected/ }))?.props.color).toBe('error')
+  expect(calls.map(call => call.args)).toEqual([1, 2].map(() => ({ name: 'scout', message: `${PANE_PREFIX}Later, please`, steer: false })))
+  expect(session.appended()).toHaveLength(0)
+  expect(queueAfterLine('no handle here')).toBe('Sent; the reply named no task.')
+  expect(queueAfterNote('scout', 'x', 'no handle')).toBe(
+    'The user messaged pair scout from the Pairs pane and chose to queue it after the current turn: «x». The reply named no task.')
+  await ui.unmount()
 })

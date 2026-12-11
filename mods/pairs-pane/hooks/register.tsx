@@ -326,6 +326,9 @@ const arms = new Map<string, { key: string; steers: number; cancel: () => void }
 // Queued sends' Edit and Cancel, by "pair|task": a read, save or cancel in
 // flight; and by pair, the one queued send whose Cancel is armed.
 const queueing = new Set<string>()
+// What the send box holds as typed, by pair: Queue after this turn is a
+// Button, which gets no text of its own.
+const typed = new Map<string, string>()
 const queueArms = new Map<string, { task: string; cancel: () => void }>()
 // Whether the pair server has pair_queue (claude-squared 0.26): the session's
 // tool list says so when it lists the server's tools ('yes' / 'no'; null when
@@ -643,6 +646,21 @@ export function sendNote(name: string, text: string, reply: string): string {
     + ` pair_poll('${task}') for its reply (the auto-watch hook reports it if this session has one).`
 }
 
+// Queue after this turn (pair_send_async with steer=False): the pane's line and
+// the manager's note. The person chose to queue it; no steer was refused.
+export function queueAfterLine(reply: string): string {
+  const task = TASK_RE.exec(reply)?.[1] ?? null
+  return task ? `Queued after the current turn as task ${task.slice(0, 8)}` : 'Sent; the reply named no task.'
+}
+
+export function queueAfterNote(name: string, text: string, reply: string): string {
+  const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
+  const task = TASK_RE.exec(reply)?.[1] ?? null
+  const head = `The user messaged pair ${name} from the Pairs pane and chose to queue it after the current turn: «${quoted}». `
+  if (!task) return `${head}The reply named no task.`
+  return `${head}Queued as task ${task}. pair_poll('${task}') for its reply (the auto-watch hook reports it if this session has one).`
+}
+
 // Tells the manager what the person did behind its back. Closing the pane
 // mid-call must not lose the note; a session that ended meanwhile (clear,
 // resume) must not get it in its successor's conversation.
@@ -654,12 +672,15 @@ function tellManager($: EngineInterface, text: string, since: number) {
 // Closing the box while it edits a queued send leaves that send as it was and
 // the box a plain send box again.
 async function toggleCompose($: EngineInterface, name: string) {
+  typed.delete(name)
   await setControl($, name, value => value.editing
     ? { ...value, composing: false, editing: null, draft: undefined, hint: null }
     : { ...value, composing: !value.composing, hint: null })
 }
 
-async function sendMessage($: EngineInterface, name: string, value: string) {
+// Send steers into a running turn from this session, else queues; Queue after
+// this turn (steer=False) always queues behind it. One call per pair at a time.
+async function sendMessage($: EngineInterface, name: string, value: string, steer = true) {
   const text = value.trim()
   if (!text) { await setControl($, name, current => ({ ...current, hint: 'Type a message first; nothing was sent.' })); return }
   if (sending.has(name)) return
@@ -675,14 +696,16 @@ async function sendMessage($: EngineInterface, name: string, value: string) {
     let reply = ''
     let ok = false
     try {
-      const result = await $.mcp.call('pair', 'pair_send_async', { name, message: PANE_PREFIX + text, steer: true })
+      const result = await $.mcp.call('pair', 'pair_send_async', { name, message: PANE_PREFIX + text, steer })
       ok = !result.isError
       reply = replyText(result) || (ok ? 'Sent.' : 'The send failed.')
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     // Success closes the box, which drops the typed text; a failure keeps it to retry.
-    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: sendLine(reply, context), error: false } }
+    if (ok && since === epoch) typed.delete(name)
+    const line = steer ? sendLine(reply, context) : queueAfterLine(reply)
+    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: line, error: false } }
       : { ...current, sending: false, draft: value, reply: { text: reply, error: true } }, since)
-    if (ok) tellManager($, sendNote(name, text, reply), since)
+    if (ok) tellManager($, steer ? sendNote(name, text, reply) : queueAfterNote(name, text, reply), since)
     // A steer moves the card's steer count, which an armed interrupt checks.
     if (since === epoch) requestRefresh($)
   } finally { sending.delete(name) }
@@ -924,6 +947,7 @@ export const register: Register = (on, configured) => {
     arms.clear()
     for (const arm of queueArms.values()) arm.cancel()
     queueArms.clear()
+    typed.clear()
     queueTool = null
     queueListedAt = null
     queueRefused = false
@@ -1278,7 +1302,12 @@ export const register: Register = (on, configured) => {
           submitLabel={c.queueBusy === edit.task ? 'saving…' : 'save'} {...(c.draft != null ? { value: c.draft } : {})}
           onSubmit={value => { void saveQueued($, row.name, edit.task, value) }} />}
         {c.composing && !edit && <Input key={`send-${row.name}`} placeholder={`Message ${row.name}`} submitLabel={c.sending ? 'sending…' : 'send'}
-          {...(c.draft != null ? { value: c.draft } : {})} onSubmit={value => { void sendMessage($, row.name, value) }} />}
+          {...(c.draft != null ? { value: c.draft } : {})} onInput={value => { typed.set(row.name, value) }}
+          onSubmit={value => { void sendMessage($, row.name, value) }} />}
+        {/* Busy in the card's last snapshot; a click after the pair went idle
+            just queues, which delivers at once. */}
+        {c.composing && !edit && row.status === 'busy' && <Button key={`queue-after-${row.name}`} plain dimColor
+          label="Queue after this turn" onPress={() => { void sendMessage($, row.name, typed.get(row.name) ?? c.draft ?? '', false) }} />}
         {c.composing && !edit && foreign && <Text {...cap} dimColor wrap="wrap">
           Another session manages this pair: a message from here queues behind that session's turn, and its manager gets no note.</Text>}
         {c.sending && <Text {...cap} dimColor>Sending…</Text>}

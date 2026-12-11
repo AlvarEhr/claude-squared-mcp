@@ -276,6 +276,16 @@ section at the end.
   live 2026-12-05). A success
   closes the box (the only reliable way to clear an Input); a failure keeps
   the text.
+- **Queue after this turn** (0.4.0), shown only while the card's last
+  snapshot is busy and never in queued-send Edit mode, sends the same
+  prefixed text with `steer: false`. That queues on every server version (the
+  server's `steer` default becomes "auto"). It shares Send's path:
+  `sendMessage(…, steer)`, the empty-text refusal, the one-call-per-pair
+  guard and the epoch rule. Buttons get no text of their own, so the Input's
+  `onInput` keeps what is typed per pair. The line reads "Queued after the
+  current turn as task <8>". The note says the user chose to queue it, with
+  the pair_poll and auto-watch hints. A click after the pair went idle just
+  queues, which delivers at once.
 - **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s and
   remembers the turn key (task_id + started_at) and its steer count. The
   second click re-runs `current` and aborts if the pair isn't busy or the key

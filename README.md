@@ -809,7 +809,9 @@ Three controls act on a pair, through this session's own `pair` server.
 **Message** sends your text with `pair_send_async(steer=True)`, prefixed
 `[From the user via the Pairs pane, not your manager]`. It joins a running
 send from this session or queues as a normal send, and the pane shows which
-(with the task id and, when queued, why it wasn't steered). **Interrupt** is a soft `pair_stop` and needs a confirming second
+(with the task id and, when queued, why it wasn't steered). While the pair
+is busy, a dimmer **Queue after this turn** sends the same text with
+`steer=False`, so it waits for the running turn to end instead of joining it. **Interrupt** is a soft `pair_stop` and needs a confirming second
 click within 3 s. It can still end in a hard stop. On a Claude pair, an
 interrupt the runtime doesn't acknowledge within 3 s becomes a tree-kill, and
 so does one while a follow-up has not been taken in yet (the confirm warns

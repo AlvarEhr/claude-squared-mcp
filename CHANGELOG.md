@@ -30,6 +30,10 @@ All notable changes to this project are documented here. Format follows
   `stopped`). The card shows edited, cancelled or "already delivered", and the
   manager gets a note. On a server without `pair_queue` the buttons are hidden
   or say it needs 0.26.
+- **Pairs pane: Queue after this turn.** While a pair is busy, the message
+  box has a dimmer second button that sends with `steer=False`, so the message
+  waits for the running turn instead of joining it. **Send** still steers
+  when it can.
 - The pane reads dates from main.log's `=== DATE … ===` markers when a server
   writes them, and otherwise infers each line's day from the log's
   modification time. A self-woken turn's divider names the send it continues
