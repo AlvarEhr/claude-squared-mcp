@@ -815,7 +815,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual((current["status"], current["turn"]["task_id"]), ("busy", "task"))
 
     def test_queued_mode_returns_a_queued_sends_full_text_or_why_not(self):
-        # 0.5.0 Edit: the whole message (the card's preview is cut and
+        # 0.4.0 Edit: the whole message (the card's preview is cut and
         # flattened), with a trailing claude-squared note stripped.
         prefix = "[From the user via the Pairs pane, not your manager] "
         text = "Check the parser\n\n" + "and then the lexer, " * 40 + "in full"
@@ -1316,8 +1316,9 @@ class SnapshotTests(unittest.TestCase):
             "finished_at": self.started, "result": {"response": "Done"}})
         detail = P.snapshot(self.home, expanded=["scout"])["rows"][0]["detail"]
         self.assertEqual(detail["logs"], [])
-        self.assertEqual([(item["kind"], item["latest"], item["text"]) for item in detail["conversation"]],
-                         [("reply", True, None)])
+        # 0.4.0: a latest task with no divider in view gets a turn of its own.
+        self.assertEqual([(item["kind"], item.get("latest"), item["text"], item.get("task"))
+                          for item in detail["conversation"]], [("turn", None, None, None), ("reply", True, None, None)])
 
     def test_conversation_log_read_is_bounded(self):
         # 0.4.0: backward in 256 KiB chunks, at most 1 MiB, stopping at 6 turn starts.
@@ -1355,9 +1356,39 @@ class SnapshotTests(unittest.TestCase):
                          (0, 1, ["[10:00:00] [T-1] [tool_use] Read({})"]))
         self.assertIsNone(P.log_window(log.with_name("missing.log")))
 
+    def test_log_reads_share_a_per_refresh_total(self):
+        # LOG_TOTAL bounds main.log bytes across every expanded row; a row
+        # whose read would pass it gets the "collapse another row" note.
+        self.write("registry.json", {"pairs": {name: {"backend": "claude"} for name in ("alpha", "beta")}})
+        for name, task in (("alpha", "11111111-a"), ("beta", "22222222-b")):
+            self.write(f"async/{task}.json", {"task_id": task, "pair_name": name, "status": "done",
+                "finished_at": self.started, "result": {"response": "Done"}})
+            (self.pairs / f"logs/{name}").mkdir(parents=True)
+        (self.pairs / "logs/alpha/main.log").write_text(
+            "[10:00:00] [send 11111111-a] Go\n[10:00:01] [T-1] [tool_use] Read({})\n", encoding="utf-8")
+        (self.pairs / "logs/beta/main.log").write_text(
+            "".join(f"[09:00:00] [T-{i}] [tool_result] {'x' * 90}\n" for i in range(15000)), encoding="utf-8")
+        with patch.object(P, "LOG_TOTAL", 512 * 1024):
+            data = P.snapshot(self.home, expanded=["alpha", "beta"])
+        rows = {row["name"]: row for row in data["rows"]}
+        self.assertEqual([item["kind"] for item in rows["alpha"]["detail"]["conversation"]], ["turn", "send", "reply"])
+        beta = rows["beta"]["detail"]
+        self.assertEqual((beta["note"], beta["conversation"], beta["logs"]),
+                         ("Collapse another expanded row to load these details.", [], []))
+        self.assertLessEqual(data["io"]["log_bytes"], 512 * 1024)
+        # Nothing left: no read at all; an empty log is never capped.
+        window = P.log_window(self.pairs / "logs/beta/main.log", limit=0)
+        self.assertEqual((window["read"], window["capped"]), (0, True))
+        self.assertFalse(P.log_window(self.pairs / "logs/beta/main.log", limit=4 * 1024 * 1024)["capped"])
+
 
 def _parse(value):
     return datetime.fromisoformat(value).replace(tzinfo=timezone.utc) if isinstance(value, str) else None
+
+
+def _utc(hour, minute, second):
+    """A task-file time (naive UTC) for 2026-12-09 at this LOCAL time."""
+    return datetime(2026, 12, 9, hour, minute, second).astimezone(timezone.utc).replace(tzinfo=None).isoformat()
 
 
 class ConversationTests(unittest.TestCase):
@@ -1367,8 +1398,8 @@ class ConversationTests(unittest.TestCase):
         return {"text": "\n".join(lines) + "\n",
                 "mtime": mtime if mtime is not None else datetime(2026, 12, 9, 12, 0).timestamp()}
 
-    def build(self, lines, tasks=(), latest=None, reply=None, busy=False, mtime=None):
-        return P.conversation(self.window(lines, mtime), list(tasks), latest, reply, busy, _parse)
+    def build(self, lines, tasks=(), latest=None, reply=None, mtime=None):
+        return P.conversation(self.window(lines, mtime), list(tasks), latest, reply, _parse)
 
     TURNS = ["[10:00:00] [send 11111111-a] First", "[10:00:01] [text] " + "w" * 400,
              "[10:00:02] === TURN SUCCESS (2000ms) ===",
@@ -1376,25 +1407,33 @@ class ConversationTests(unittest.TestCase):
              '[10:01:02] [T-1] [tool_use] Bash({"command": "pytest"})']
 
     def test_latest_reply_placement(self):
-        # Its own turn while busy on a newer one: the final-text reply is replaced.
-        latest = {"task_id": "11111111-a", "finished_at": "2026-12-09T09:00:03"}
-        conv = self.build(self.TURNS, [latest], latest, "w" * 600, busy=True)
+        # Its own turn while a newer one runs: the final-text reply is replaced.
+        latest = {"task_id": "11111111-a", "finished_at": _utc(10, 0, 3)}
+        conv = self.build(self.TURNS, [latest], latest, "w" * 600)
         self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv], [
             ("turn", 1, None), ("send", 1, None), ("reply", 1, True),
             ("turn", 2, None), ("send", 2, None), ("text", 2, None)])
-        # No divider matches: busy → just before the last divider; idle → at the end.
-        latest = {"task_id": "99999999-c", "finished_at": "2026-12-09T09:00:03"}
-        conv = self.build(self.TURNS, [latest], latest, "Old", busy=True)
+        # No divider for it (a failed delivery writes no [send] line): a turn of
+        # its own, before the first divider that started after it finished.
+        latest = {"task_id": "99999999-c", "started_at": _utc(10, 0, 20), "finished_at": _utc(10, 0, 30),
+                  "status": "failed"}
+        conv = self.build(self.TURNS, [latest], latest, None)
         self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv], [
-            ("turn", 1, None), ("send", 1, None), ("reply", 1, False), ("reply", 1, True),
-            ("turn", 2, None), ("send", 2, None), ("text", 2, None)])
+            ("turn", 1, None), ("send", 1, None), ("reply", 1, False),
+            ("turn", 2, None), ("reply", 2, True),
+            ("turn", 3, None), ("send", 3, None), ("text", 3, None)])
         self.assertTrue(conv[2]["truncated"])  # the 400-char preview was hit
-        conv = self.build(self.TURNS, [latest], latest, "Old", busy=False)
-        self.assertEqual((conv[-1]["kind"], conv[-1]["turn"], conv[-1]["latest"]), ("reply", 2, True))
+        self.assertEqual({key: conv[3][key] for key in ("start", "task", "at", "date")},
+                         {"start": "send", "task": "99999999", "at": "10:00:20", "date": "2026-12-09"})
         # The latest reply's time is its task's finish, in local time.
-        expected = _parse(latest["finished_at"]).astimezone()
-        self.assertEqual((conv[-1]["at"], conv[-1]["date"]),
-                         (expected.strftime("%H:%M:%S"), expected.date().isoformat()))
+        self.assertEqual((conv[4]["at"], conv[4]["date"]), ("10:00:30", "2026-12-09"))
+        # Newer than every divider: last. A self-woken task's divider says so.
+        latest = {"task_id": "77777777-d", "finished_at": _utc(10, 5, 0), "self_woken": True,
+                  "continues_task": "66666666-b"}
+        conv = self.build(self.TURNS, [latest], latest, "Done")
+        self.assertEqual([(item["kind"], item["turn"]) for item in conv][-2:], [("turn", 3), ("reply", 3)])
+        self.assertEqual((conv[-2]["start"], conv[-2]["task"], conv[-2]["continues"]),
+                         ("self_woken", "77777777", "66666666"))
         # Items before the window's first divider are turn 0; no latest task, no reply item.
         conv = self.build(["[09:59:00] [text] Earlier words"] + self.TURNS[3:])
         self.assertEqual([(item["kind"], item["turn"]) for item in conv],
@@ -1419,7 +1458,7 @@ class ConversationTests(unittest.TestCase):
                  "[00:00:02] [text] After it",
                  "[23:58:00] [text] Late that day",
                  "[00:01:00] [text] Past midnight, no marker",
-                 "=== DATE 2026-12-20 ===",
+                 "[09:00:00] === DATE 2026-12-20 ===",
                  "[09:00:00] [text] Bare marker",
                  "[2026-12-21 10:00:00] === RUNTIME START (pair=builder, model=opus) ===",
                  "[10:00:01] [text] Dated stamp",
@@ -1431,6 +1470,22 @@ class ConversationTests(unittest.TestCase):
             ("text", "2026-12-11"), ("text", "2026-12-20"), ("text", "2026-12-21"), ("event", "2026-12-22"),
             ("text", "2026-12-22")])
         self.assertEqual(conv[7]["text"], "runtime stopped")
+        # The server's dated markers (date right after the kind): the first
+        # date counts, and none reaches an event's text.
+        conv = self.build(["[12:00:00] === DATE 2026-12-23 ===",
+                           "[12:00:00] === RUNTIME START 2026-12-23 (pair=b, model=opus, cwd=C:/w 2025-03-01) ===",
+                           "[12:00:01] [text] Started",
+                           "[12:00:02] === BACKGROUND LOST 2026-12-23 (local_agent, local_bash): the runtime was stopped ===",
+                           "[12:00:03] === SELF-WOKEN TURN (task 33333333) — the pair resumed on its own ===",
+                           "[12:00:04] === SELF-WOKEN TURN FAILED: 2026-12-23 — the runtime exited ===",
+                           "[12:00:05] === SELF-WOKEN TURN (task 44444444) — the pair resumed on its own ===",
+                           "[12:00:06] === SELF-WOKEN TURN STOPPED: 2026-12-23 — runtime stopped or evicted ==="])
+        self.assertEqual([(item["kind"], item["date"], item.get("label"), item["text"]) for item in conv
+                          if item["kind"] != "turn"], [
+            ("text", "2026-12-23", None, "Started"),
+            ("event", "2026-12-23", "background lost", "the runtime was stopped"),
+            ("event", "2026-12-23", "self-woken turn failed", "the runtime exited"),
+            ("event", "2026-12-23", "self-woken turn stopped", "runtime stopped or evicted")])
         # A date inside a path is not a marker date: the mtime anchors these.
         conv = self.build(["[10:00:00] === RUNTIME START (pair=b, cwd=C:/w/2026-01-01) ===",
                            "[10:00:01] [text] Inferred day"])
@@ -1444,13 +1499,13 @@ class ConversationTests(unittest.TestCase):
                        encoding="utf-8")
         at = datetime(2026, 12, 9, 1, 30).timestamp()  # local time
         os.utime(log, (at, at))
-        conv = P.conversation(P.log_window(log), [], None, None, False, _parse)
+        conv = P.conversation(P.log_window(log), [], None, None, _parse)
         self.assertEqual([item["date"] for item in conv], ["2026-12-08", "2026-12-08", "2026-12-08", "2026-12-09"])
         # A line stamped just before midnight, written (mtime) just after it.
         log.write_text("[23:59:58] [text] Edge\n", encoding="utf-8")
         at = datetime(2026, 12, 9, 0, 0, 2).timestamp()
         os.utime(log, (at, at))
-        self.assertEqual(P.conversation(P.log_window(log), [], None, None, False, _parse)[0]["date"], "2026-12-08")
+        self.assertEqual(P.conversation(P.log_window(log), [], None, None, _parse)[0]["date"], "2026-12-08")
 
     def test_self_woken_divider_names_the_send_it_continues(self):
         line = ("[10:00:00] === SELF-WOKEN TURN (task 33333333) — the pair resumed on its own after background "
@@ -1510,6 +1565,70 @@ class ConversationTests(unittest.TestCase):
         # A long line is cut, not dropped.
         logs = P.own_logs(P._entries("[10:00:00] [T-1] [tool_result] " + "z" * 9000))
         self.assertEqual(len(logs[0]), P.LOG_LINE_CHARS + 1)
+
+    def test_trim_keeps_the_latest_reply_and_its_divider(self):
+        # A long running turn after the latest reply's turn: the newest 80
+        # items would drop it; it and its divider stay, the rest are newest.
+        running = [f"[10:{1 + i // 60:02}:{i % 60:02}] [text] step {i}" for i in range(100)]
+        latest = {"task_id": "11111111-a", "finished_at": _utc(10, 0, 3)}
+        conv = self.build(self.TURNS[:3] + ["[10:01:00] [send 66666666-b] Second"] + running, [latest], latest, "Done")
+        self.assertEqual(len(conv), P.CONV_ITEMS)
+        self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv[:3]],
+                         [("turn", 1, None), ("reply", 1, True), ("text", 2, None)])
+        self.assertEqual((conv[2]["text"], conv[-1]["text"]), ("step 22", "step 99"))
+        # Without a latest task the newest 80 are kept as before.
+        conv = self.build(self.TURNS[:3] + ["[10:01:00] [send 66666666-b] Second"] + running)
+        self.assertEqual((len(conv), conv[0]["text"]), (P.CONV_ITEMS, "step 20"))
+
+    def test_task_record_relabels_the_turns_end_event(self):
+        def turn(end, outcome=None, woken=False):
+            first = ("[10:00:00] === SELF-WOKEN TURN (task 11111111) — resumed ===" if woken
+                     else "[10:00:00] [send 11111111-a] Go")
+            task = {"task_id": "11111111-a", "status": outcome, "outcome": outcome} if outcome else None
+            return [(item["label"], item["text"]) for item in self.build([first, end], [task] if task else [])
+                    if item["kind"] == "event"]
+        interrupted = "[10:00:05] === TURN ERROR_DURING_EXECUTION (5000ms) ==="
+        # A soft interrupt: one "stopped", not "failed" then "stopped".
+        self.assertEqual(turn(interrupted, "stopped"), [("stopped", None)])
+        self.assertEqual(turn(interrupted, "orphaned"), [("orphaned", None)])
+        self.assertEqual(turn(interrupted, "crashed"), [("crashed", None)])
+        self.assertEqual(turn(interrupted, "failed"), [("failed", None)])
+        self.assertEqual(turn(interrupted), [("failed", None)])
+        self.assertEqual(turn("[10:00:05] === TURN FAILED: model at capacity ===", "failed"),
+                         [("failed", "model at capacity")])
+        self.assertEqual(turn("[10:00:05] === SELF-WOKEN TURN FAILED: 2026-12-09 — exited ===", "stopped", True),
+                         [("self-woken turn stopped", "exited")])
+        # No end line: the record adds the event.
+        self.assertEqual(turn("[10:00:05] [text] Working", "stopped"), [("stopped", None)])
+
+    def test_quoted_log_lines_stay_inside_their_entry(self):
+        lines = ["[10:00:00] [send 11111111-a] Go",
+                 "[10:00:01] [text] The log said:",
+                 "[09:59:00] [send 22222222-b] quoted send",  # earlier, inside the 400-char text
+                 "[09:59:01] [text] quoted text",
+                 "[10:00:02] [thinking] Checking:",
+                 "[09:58:00] [steer 0f0e-a] quoted steer",
+                 '[10:00:03] [T-1] [tool_result] ok',
+                 "[10:00:02] [send 33333333-c] Override",  # spawn-stamped override send: a real turn
+                 "[10:00:04] [T-2] [tool_result] ok",
+                 "[10:00:03] [steer 4444-d] Real steer",
+                 "[10:00:05] [text] Short.",
+                 "[10:00:05] === TURN SUCCESS (5ms) ==="]
+        entries = P._entries("\n".join(lines))
+        self.assertEqual([parts[0] for parts in entries], [lines[i] for i in (0, 1, 4, 6, 7, 8, 9, 10, 11)])
+        conv = self.build(lines)
+        self.assertEqual([item.get("task") for item in conv if item["kind"] == "turn"], ["11111111", "33333333"])
+        self.assertEqual(conv[2]["text"], "The log said: / [09:59:00] [send 22222222-b] quoted send / "
+                                          "[09:59:01] [text] quoted text")
+        # A line that no longer fits the preview starts an entry, whatever its time.
+        lines = ["[10:00:00] [text] " + "a" * 390, "[09:00:00] [send 55555555-e] after a full text"]
+        self.assertEqual(len(P._entries("\n".join(lines))), 2)
+
+    def test_untracked_turns_have_no_task(self):
+        conv = self.build(["[10:00:00] [send untracked] Hello",
+                           "[10:01:00] === SELF-WOKEN TURN (task untracked) — the pair resumed on its own ==="])
+        self.assertEqual([(item["kind"], item.get("task")) for item in conv],
+                         [("turn", None), ("send", None), ("turn", None)])
 
 
 if __name__ == "__main__":

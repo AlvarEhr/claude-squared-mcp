@@ -332,13 +332,19 @@ const typed = new Map<string, string>()
 const queueArms = new Map<string, { task: string; cancel: () => void }>()
 // Whether the pair server has pair_queue (claude-squared 0.26): the session's
 // tool list says so when it lists the server's tools ('yes' / 'no'; null when
-// it can't tell), and a call the server refused as an unknown tool says 'no'
-// for the rest of the session.
+// it can't tell). When it can't, the first Edit or Cancel click asks the server
+// (pair_queue with the name alone only lists): a success settles it
+// (`queueProbed`), an unknown-tool refusal hides the buttons (`queueRefused`)
+// until a tool list names pair_queue where it did not, or ten minutes pass
+// (a server upgraded mid-session).
 let queueTool: 'yes' | 'no' | null = null
 let queueListedAt: number | null = null
 let queueRefused = false
+let queueRefusedAt = 0
+let queueProbed = false
 const QUEUE_TOOL = 'mcp__pair__pair_queue'
 const QUEUE_LIST_MS = 30000
+const QUEUE_RETRY_MS = 10 * 60 * 1000
 
 function requestRefresh($: EngineInterface) {
   if (!active) return
@@ -437,10 +443,14 @@ async function refresh($: EngineInterface) {
 async function listQueueTool($: EngineInterface) {
   try {
     const now = await $.clock.now()
+    if (queueRefused && now - queueRefusedAt >= QUEUE_RETRY_MS) { queueRefused = false; queueProbed = false }
     if (queueListedAt != null && now - queueListedAt < QUEUE_LIST_MS) return
     queueListedAt = now
     const names = (await $.tool.list()).map(tool => tool.name)
-    queueTool = names.includes(QUEUE_TOOL) ? 'yes' : names.some(name => name.startsWith('mcp__pair__')) ? 'no' : null
+    const listed = names.includes(QUEUE_TOOL) ? 'yes' : names.some(name => name.startsWith('mcp__pair__')) ? 'no' : null
+    // The tool appeared: the server was upgraded (or reconnected) since its refusal.
+    if (listed === 'yes' && queueTool !== 'yes') queueRefused = false
+    queueTool = listed
   } catch { queueTool = null }
 }
 
@@ -673,9 +683,10 @@ function tellManager($: EngineInterface, text: string, since: number) {
 // the box a plain send box again.
 async function toggleCompose($: EngineInterface, name: string) {
   typed.delete(name)
+  // An Edit still reading its text does not open the box when the read returns.
   await setControl($, name, value => value.editing
-    ? { ...value, composing: false, editing: null, draft: undefined, hint: null }
-    : { ...value, composing: !value.composing, hint: null })
+    ? { ...value, composing: false, editing: null, draft: undefined, hint: null, loadingEdit: null }
+    : { ...value, composing: !value.composing, hint: null, loadingEdit: null })
 }
 
 // Send steers into a running turn from this session, else queues; Queue after
@@ -703,8 +714,11 @@ async function sendMessage($: EngineInterface, name: string, value: string, stee
     // Success closes the box, which drops the typed text; a failure keeps it to retry.
     if (ok && since === epoch) typed.delete(name)
     const line = steer ? sendLine(reply, context) : queueAfterLine(reply)
-    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: line, error: false } }
-      : { ...current, sending: false, draft: value, reply: { text: reply, error: true } }, since)
+    // An edit box opened meanwhile keeps its own text: a failed send's text
+    // must never become a queued send's (Edit waits for a send in flight).
+    await setControl($, name, current => ok
+      ? { ...current, sending: false, composing: false, editing: null, draft: undefined, reply: { text: line, error: false } }
+      : { ...current, sending: false, ...(current.editing ? {} : { draft: value }), reply: { text: reply, error: true } }, since)
     if (ok) tellManager($, steer ? sendNote(name, text, reply) : queueAfterNote(name, text, reply), since)
     // A steer moves the card's steer count, which an armed interrupt checks.
     if (since === epoch) requestRefresh($)
@@ -783,6 +797,10 @@ async function interrupt($: EngineInterface, row: PairRow) {
 // line), else done. Align the patterns here when the server's words settle.
 export type QueueOutcome = { kind: 'edited' | 'cancelled' | 'delivered' | 'unsupported' | 'error'; line: string }
 
+// By a queued send's Edit box and armed Cancel on a pair another session manages.
+export const FOREIGN_QUEUED = 'Another session manages this pair, so this send is likely its own: '
+  + "editing or cancelling it changes that session's work, and its manager gets no note."
+
 export const QUEUE_UNSUPPORTED = 'Editing queued sends needs claude-squared 0.26'
 
 export function queueOutcome(reply: string, ok: boolean, action: 'edit' | 'cancel', task: string): QueueOutcome {
@@ -801,16 +819,43 @@ export function queueOutcome(reply: string, ok: boolean, action: 'edit' | 'cance
     : { kind: 'cancelled', line: `Queued send ${id} cancelled` }
 }
 
-export function queueNote(name: string, task: string, action: 'edit' | 'cancel', text = ''): string {
+// `foreign`: only another session watches the pair (the card's row-level
+// signal, as for Send and Interrupt; the card can't tell who queued each send),
+// so the send is likely that session's, not this manager's to poll.
+export const FOREIGN_SEND = 'The pair is managed by another session, so this was likely that session\'s send, not yours.'
+
+export function queueNote(name: string, task: string, action: 'edit' | 'cancel', text = '', foreign = false): string {
   if (action === 'cancel') return `The user cancelled queued send ${task} to ${name} in the Pairs pane (the task ends stopped).`
+    + (foreign ? ` ${FOREIGN_SEND}` : '')
   const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
   return `The user edited queued send ${task} to ${name} in the Pairs pane: «${quoted}». `
-    + `It keeps its task id; pair_poll('${task}') as before.`
+    + (foreign ? `${FOREIGN_SEND} It keeps its task id.` : `It keeps its task id; pair_poll('${task}') as before.`)
 }
 
 // The Edit and Cancel buttons show unless the server is known to lack pair_queue.
 function queueEditable(): boolean {
   return !queueRefused && queueTool !== 'no'
+}
+
+// The first Edit or Cancel click when the tool list could not tell: pair_queue
+// with the name alone (it only lists) settles whether the server has the tool.
+// Any answer but an unknown-tool refusal lets the click go on.
+async function queueSupported($: EngineInterface, name: string, since: number): Promise<boolean> {
+  if (queueTool === 'yes' || queueProbed) return true
+  let reply = ''
+  let ok = false
+  try {
+    const result = await $.mcp.call('pair', 'pair_queue', { name })
+    ok = !result.isError
+    reply = replyText(result)
+  } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+  if (since !== epoch) return false
+  if (queueOutcome(reply, ok, 'cancel', '').kind !== 'unsupported') {
+    if (ok) queueProbed = true
+    return true
+  }
+  await queueDone($, name, '', 'cancel', { kind: 'unsupported', line: QUEUE_UNSUPPORTED }, since)
+  return false
 }
 
 // An outcome's effect on the card: the edit box closes on anything but an
@@ -819,7 +864,7 @@ function queueEditable(): boolean {
 async function queueDone($: EngineInterface, name: string, task: string, action: 'edit' | 'cancel',
   outcome: QueueOutcome, since: number, value = '') {
   if (since !== epoch) return
-  if (outcome.kind === 'unsupported') queueRefused = true
+  if (outcome.kind === 'unsupported') { queueRefused = true; queueRefusedAt = await $.clock.now() }
   const failed = outcome.kind === 'error'
   await setControl($, name, current => {
     const mine = current.editing?.task === task
@@ -834,13 +879,22 @@ async function queueDone($: EngineInterface, name: string, task: string, action:
 
 // Edit: read the queued send's full text (the card's preview is cut and
 // flattened) and open the send box on it, without the pane prefix.
-async function editQueued($: EngineInterface, name: string, task: string) {
+async function editQueued($: EngineInterface, name: string, task: string, foreign = false) {
   const key = `${name}|${task}`
   if (queueing.has(key) || !queueEditable()) return
+  // A send in flight would write its text back into the box on failure.
+  if (sending.has(name)) {
+    await setControl($, name, current => ({ ...current, hint: `A message to ${name} is still being sent; edit once it is done.` }))
+    return
+  }
   queueing.add(key)
   const since = epoch
   try {
     await setControl($, name, current => ({ ...current, loadingEdit: task, hint: null, reply: null }), since)
+    if (!await queueSupported($, name, since)) {
+      await setControl($, name, current => current.loadingEdit === task ? { ...current, loadingEdit: null } : current, since)
+      return
+    }
     let message: string | null = null
     let note = 'its text could not be read'
     try {
@@ -851,7 +905,7 @@ async function editQueued($: EngineInterface, name: string, task: string) {
     const text = message == null ? null : message.startsWith(PANE_PREFIX) ? message.slice(PANE_PREFIX.length) : message
     // A later Edit (another task, or a closed box) wins over this read.
     await setControl($, name, current => current.loadingEdit !== task ? current
-      : text != null ? { ...current, loadingEdit: null, composing: true, editing: { task }, draft: text, hint: null }
+      : text != null ? { ...current, loadingEdit: null, composing: true, editing: { task, foreign }, draft: text, hint: null }
       : { ...current, loadingEdit: null, hint: `Can't edit queued send ${task.slice(0, 8)}: ${note}.` }, since)
     if (text == null && since === epoch) requestRefresh($)
   } finally { queueing.delete(key) }
@@ -859,7 +913,7 @@ async function editQueued($: EngineInterface, name: string, task: string) {
 
 // Save: the edited text always carries the pane prefix, the manager's send too:
 // the words are now the user's, and the pair should know that.
-async function saveQueued($: EngineInterface, name: string, task: string, value: string) {
+async function saveQueued($: EngineInterface, name: string, task: string, value: string, foreign = false) {
   const text = value.trim()
   if (!text) {
     await setControl($, name, current => ({ ...current, hint: 'Type the new text first; nothing was changed. Cancel drops the send.' }))
@@ -881,18 +935,23 @@ async function saveQueued($: EngineInterface, name: string, task: string, value:
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     const outcome = queueOutcome(reply, ok, 'edit', task)
     await queueDone($, name, task, 'edit', outcome, since, value)
-    if (outcome.kind === 'edited') tellManager($, queueNote(name, task, 'edit', text), since)
+    if (outcome.kind === 'edited') tellManager($, queueNote(name, task, 'edit', text, foreign), since)
   } finally { queueing.delete(key) }
 }
 
 // Cancel: the first click arms a confirm for three seconds; the second drops the send.
-async function cancelQueued($: EngineInterface, name: string, task: string) {
+async function cancelQueued($: EngineInterface, name: string, task: string, foreign = false) {
   const key = `${name}|${task}`
   if (queueing.has(key) || !queueEditable()) return
   const since = epoch
   const arm = queueArms.get(name)
   if (arm?.task !== task) {
     arm?.cancel()
+    if (queueTool !== 'yes' && !queueProbed) {
+      queueArms.delete(name)
+      queueing.add(key)
+      try { if (!await queueSupported($, name, since)) return } finally { queueing.delete(key) }
+    }
     const armed = { task, cancel: () => {} }
     const timer = $.clock.after(3000, () => {
       if (queueArms.get(name) !== armed) return
@@ -918,7 +977,7 @@ async function cancelQueued($: EngineInterface, name: string, task: string) {
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     const outcome = queueOutcome(reply, ok, 'cancel', task)
     await queueDone($, name, task, 'cancel', outcome, since)
-    if (outcome.kind === 'cancelled') tellManager($, queueNote(name, task, 'cancel'), since)
+    if (outcome.kind === 'cancelled') tellManager($, queueNote(name, task, 'cancel', '', foreign), since)
   } finally { queueing.delete(key) }
 }
 
@@ -951,6 +1010,7 @@ export const register: Register = (on, configured) => {
     queueTool = null
     queueListedAt = null
     queueRefused = false
+    queueProbed = false
     readerCache = {}
     scopeCache = {}
     await update($, expanded, () => [])
@@ -1263,8 +1323,10 @@ export const register: Register = (on, configured) => {
         parts.push(line(`steered ×${turn.steer_count || 1}${at ? ` · ${at}` : ''} · ${preview(turn.last_steer!.preview, 200)}`,
           { color: 'permission', dimColor: false }))
       }
-      // Each queued send with a task id gets Edit and Cancel (claude-squared 0.26's pair_queue).
+      // Each queued send with a task id gets Edit and Cancel (claude-squared 0.26's
+      // pair_queue), a pair another session manages too: they warn there.
       const c = control[row.name] || {}
+      const foreign = foreignRow(row)
       queued.forEach((item, index) => {
         const text = `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${preview(item?.preview, 200)}`
         const task = typeof item?.task_id === 'string' && item.task_id ? item.task_id : null
@@ -1272,22 +1334,24 @@ export const register: Register = (on, configured) => {
         parts.push(<Box key={`queued-${row.name}-${task}`} gap={1} minWidth={0}>
           <Box flexShrink={1} flexGrow={1} minWidth={0} overflow="hidden">{line(text)}</Box>
           <Button key={`queue-edit-${row.name}-${task}`} plain dimColor label={c.editing?.task === task ? 'Editing' : 'Edit'}
-            onPress={() => { void editQueued($, row.name, task) }} />
+            onPress={() => { void editQueued($, row.name, task, foreign) }} />
           <Button key={`queue-cancel-${row.name}-${task}`} plain dimColor={c.queueArmed !== task}
             label={c.queueArmed === task ? 'Confirm cancel' : 'Cancel'}
-            onPress={() => { void cancelQueued($, row.name, task) }} />
+            onPress={() => { void cancelQueued($, row.name, task, foreign) }} />
         </Box>)
       })
       if (total > queued.length) parts.push(line(`+${total - queued.length} more queued`))
       return <Box flexDirection="column" minWidth={0}>{parts}</Box>
     }
 
+    // Only another session watches it: its server runs the pair, and its
+    // manager hears nothing from here.
+    const foreignRow = (row: PairRow) => row.watches.length > 0 && row.watches.every(w => w.session_id !== current.session)
+
     // The send box, the interrupt's confirm, and what the server said back.
     const controlsOf = (row: PairRow) => {
       const c = control[row.name] || {}
-      // Only another session watches it: its server runs the pair, and its
-      // manager hears nothing from here.
-      const foreign = row.watches.length > 0 && row.watches.every(w => w.session_id !== current.session)
+      const foreign = foreignRow(row)
       const edit = c.editing || null
       return <Box flexDirection="column" minWidth={0}>
         {c.armed && <Text {...cap} dimColor wrap="wrap">{row.backend === 'codex'
@@ -1300,7 +1364,8 @@ export const register: Register = (on, configured) => {
         {c.composing && edit && <Text {...cap} {...semi} dimColor>Editing queued send {edit.task.slice(0, 8)}</Text>}
         {c.composing && edit && <Input key={`edit-${row.name}-${edit.task}`} placeholder={`New text for queued send ${edit.task.slice(0, 8)}`}
           submitLabel={c.queueBusy === edit.task ? 'saving…' : 'save'} {...(c.draft != null ? { value: c.draft } : {})}
-          onSubmit={value => { void saveQueued($, row.name, edit.task, value) }} />}
+          onSubmit={value => { void saveQueued($, row.name, edit.task, value, !!edit.foreign) }} />}
+        {c.composing && edit && foreign && <Text {...cap} color="warning" wrap="wrap">{FOREIGN_QUEUED}</Text>}
         {c.composing && !edit && <Input key={`send-${row.name}`} placeholder={`Message ${row.name}`} submitLabel={c.sending ? 'sending…' : 'send'}
           {...(c.draft != null ? { value: c.draft } : {})} onInput={value => { typed.set(row.name, value) }}
           onSubmit={value => { void sendMessage($, row.name, value) }} />}
@@ -1315,6 +1380,7 @@ export const register: Register = (on, configured) => {
         {c.loadingEdit && <Text {...cap} dimColor>Reading queued send {c.loadingEdit.slice(0, 8)}…</Text>}
         {c.queueBusy && <Text {...cap} dimColor>Updating queued send {c.queueBusy.slice(0, 8)}…</Text>}
         {c.queueArmed && <Text {...cap} dimColor wrap="wrap">Confirm within 3 s to drop queued send {c.queueArmed.slice(0, 8)}; the task ends stopped.</Text>}
+        {c.queueArmed && foreign && <Text {...cap} color="warning" wrap="wrap">{FOREIGN_QUEUED}</Text>}
         {c.hint && <Text {...cap} color="warning" wrap="wrap">{c.hint}</Text>}
         {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : undefined} dimColor={!c.reply.error}>{c.reply.text}</Text>}
       </Box>

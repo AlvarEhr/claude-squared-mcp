@@ -55,7 +55,7 @@ a bounded task set and bounded JSON reads. Limits live beside the reader:
 | Watch discovery | Newest 24 records; overflow is reported |
 | Initial task reads | At most 48 uncached task files, reserving 32 remaining file slots for activity; references share the global limits |
 | Cross-refresh task cache | 256 KiB of metadata; no prompt/result bodies |
-| Log detail (0.4.0) | Expanded, selected rows only: main.log read backward in 256 KiB chunks, stopping at 6 turn starts, 1 MiB or the file start (real busy logs: 1–3 chunks, ~20–90 ms). One read feeds the conversation, tool activity and the sub-agent list (before: 8 KiB + a separate 256 KiB). Counted as `io.log_bytes`, outside the 4 MiB JSON budget; the output counts toward the 1 MiB detail cap. Output: ≤80 conversation items (text ≤2,000 chars), ≤60 tool lines (≤4,000 chars) |
+| Log detail (0.4.0) | Expanded, selected rows only: main.log read backward in 256 KiB chunks, stopping at 6 turn starts, 1 MiB or the file start (real busy logs: 1–3 chunks, ~20–90 ms). One read feeds the conversation, tool activity and the sub-agent list (before: 8 KiB + a separate 256 KiB). Counted as `io.log_bytes`, outside the 4 MiB JSON budget, with its own 3 MiB total per refresh (`LOG_TOTAL`: three rows at the full 1 MiB, 6–12 typical rows; about 30 ms of parsing per 256 KiB). A row whose read the total cuts short gets "Collapse another expanded row to load these details." The output counts toward the 1 MiB detail cap. Output: ≤80 conversation items (text ≤2,000 chars), ≤60 tool lines (≤4,000 chars) |
 | Reply detail | Latest selected task's full response within its 64 KiB file cap, sent once (the conversation's latest-reply item carries no text); initial display 12 lines |
 | Combined detail output | 1 MiB per snapshot |
 | Current turn (v0.24) | Every busy/queued row: one task-file read for the turn's message (or the last send for a self-woken turn), up to 3 for queued previews; within the shared budgets; messages over 64 KiB show none |
@@ -325,25 +325,41 @@ table above) and three consumers share the text:
   "Async agent launched" return and `[background launch: agent]`. Launch lines
   stay (clicking one focuses the sub-agent). A new entry starts only at a
   stamp, `[T-n] `, a known kind label or a DATE marker, so `[1/3]` or a
-  markdown link inside a result stays in its entry. A stamped line with an
-  earlier time inside a tool-result preview is quoted text, not an entry
-  (seen live: grep output of another log).
+  markdown link inside a result stays in its entry. Entries the server cuts
+  before writing get that cut as a budget: tool result 120, text 400,
+  thinking 300, user 400, summary 200 chars. Within the budget, a line
+  without a stamp, or stamped up to 12 h earlier than its entry, is quoted
+  text, not an entry (seen live: grep output of another log; a quoted
+  `[send <id>]` would make a fake divider). The real next line is never
+  earlier except at a midnight wrap. Exception: after a tool result, a
+  `[send …]` / `[steer …]` line always starts an entry, which keeps a one-shot
+  override send (stamped with its earlier spawn time).
 - `conversation` → `detail.conversation`, oldest first; the mod groups it by
   turn, newest turn first, each group under its divider. Kinds: `turn`
   (divider at `[send <id>]` or `=== SELF-WOKEN TURN (`), `send`, `steer`,
   `text`, `reply`, `to_session`, `from_session`, `event`. A turn's last
   `[text]` with no later tool call becomes an older `reply` (the 400-char log
   preview). The latest finished task's reply goes at the end of its own turn,
-  matched by task-id prefix; unmatched, it goes last when the pair is idle or
-  before the last divider when busy. It drops the turn's `text` items it
-  contains. `SendMessage` counts as `to_session` unless `to` is a sub-agent id
+  matched by task-id prefix. With no divider in the window (a failed
+  delivery writes no `[send]` line, or the turn scrolled out) it gets a turn
+  of its own: a divider (send, or self-woken with `continues`) at the task's
+  start time, placed before the first divider later than its finish, else
+  last. It drops the turn's `text` items it contains. Trimming to 80 items
+  always keeps the latest reply and its divider. A divider's task is null
+  unless it looks like a task id (`[send untracked]` shows just "turn"). `SendMessage` counts as `to_session` unless `to` is a sub-agent id
   (`a` + 16 hex); a `uds:` address shows as "session".
 - `subagents(…, text=)`, which used to make its own 256 KiB read.
 
 Events: `TURN STOPPED` → stopped; other non-success `TURN …` → failed;
-`SELF-WOKEN TURN STOPPED:` / `FAILED:`; `BACKGROUND LOST`. main.log has no
-crash line, so crashed / orphaned (and failed / stopped not already logged)
-come from the cached task summaries of the turn's task: no extra reads.
+`SELF-WOKEN TURN STOPPED:` / `FAILED:`; `BACKGROUND LOST`. Dated forms
+(`=== BACKGROUND LOST YYYY-MM-DD (kinds): why ===`,
+`=== SELF-WOKEN TURN FAILED: YYYY-MM-DD — reason ===`) show without the date.
+The turn's task record, from the cached summaries (no extra reads), relabels
+the turn's end event. A soft interrupt ends `TURN ERROR_DURING_EXECUTION`
+(read as failed) while its record says stopped, so it shows once, as
+stopped. Orphaned or crashed relabel the same way. A failed record, or no
+record, leaves "failed". With no end line in the log, the record adds the
+event. main.log has no crash line.
 
 Incoming messages from other sessions are not in main.log. Probed on CLI
 2.1.332: a busy pair gets them injected into its next API request, and an
@@ -374,8 +390,9 @@ and a text prefix, since turn numbers shift as the window slides.
 
 Known limits: a one-shot override send logs its `[send]` line when its turn
 ends, so its divider follows that turn's content. Older replies are the log's
-400-char preview (`truncated` at exactly 400). A stamped log line quoted
-inside a `[text]` entry still opens an entry. Messages-mode drops dividers
+400-char preview (`truncated` at exactly 400). A quoted stamped line later
+than its entry, or past the entry's budget, still opens an entry.
+Messages-mode drops dividers
 left with no items. Desktop and terminal rendering were checked through the
 plugin test kit only, not on a live surface.
 
@@ -410,10 +427,24 @@ send (the task ends `stopped`). Both are refused once delivery has started.
   edit note quotes at most 500 chars and says the task id is kept. Refusals,
   errors and unsupported add none.
 - **Older servers.** While a card lists queued sends, `$.tool.list()` is read
-  at most every 30 s. If it names other `mcp__pair__*` tools but not
-  `pair_queue`, the buttons are hidden. If it names no pair tools (deferred
-  tools may be missing from the list), the buttons stay, and an unknown-tool
-  refusal shows "Editing queued sends needs claude-squared 0.26" and hides
-  them for the session.
+  at most every 30 s. It returns the session's whole tool pool, deferred
+  tools included. If it names `mcp__pair__*` tools but not `pair_queue`, the
+  buttons are hidden. If it names `pair_queue`, they just work. If it names no
+  pair tools (e.g. the server is registered under another name), the first
+  Edit or Cancel click asks `pair_queue {name}` (a listing, no change). An
+  unknown-tool refusal shows "Editing queued sends needs claude-squared
+  0.26" and hides the buttons; any other answer lets the click go on and
+  settles it. A refusal is retried after 10 minutes, and a later tool list
+  naming `pair_queue` brings the buttons back at once.
+- **Another session's pair.** The card can't tell who queued each send
+  (`QueuedSend` has no owner, and the pane doesn't know its server's PID), so
+  it uses the row-level `foreign` signal Send and Interrupt use. The buttons
+  stay (the user may edit any queued message, as in the app). The open edit
+  box and the armed Cancel warn that the send is likely the other session's,
+  and that its manager gets no note. This session's note then says it was
+  likely that session's send, and drops the `pair_poll` hint.
+- **Edit vs Send.** Edit refuses while a send to that pair is in flight. A
+  successful Send closes an open edit. "Cancel message" during the Edit read
+  stops the box from opening.
 - **Guards.** A synchronous per-pair+task guard covers read, save and cancel.
   The session-end `epoch` rule applies to outcomes and notes.

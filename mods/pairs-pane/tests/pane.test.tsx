@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { PANE_PREFIX, TASK_RE, dividerLine, itemWhen, parseLog, queueAfterLine, queueAfterNote, queueNote, queueOutcome, sendLine, sendNote, shortReason } from '../hooks/register'
+import { FOREIGN_QUEUED, PANE_PREFIX, TASK_RE, dividerLine, itemWhen, parseLog, queueAfterLine, queueAfterNote, queueNote, queueOutcome, sendLine, sendNote, shortReason } from '../hooks/register'
 import { localTime } from '../hooks/time'
 
 const PANE = {
@@ -1459,7 +1459,7 @@ test('a long conversation shows its newest twelve entries until asked for more',
   await ui.unmount()
 })
 
-// 0.5.0: a queued send's Edit and Cancel (claude-squared 0.26's pair_queue).
+// 0.4.0: a queued send's Edit and Cancel (claude-squared 0.26's pair_queue).
 const QTASK = '1a2b3c4d-0000-4000-8000-000000000001'
 const MTASK = '5e6f7a8b-0000-4000-8000-000000000002'
 const PAIR_TOOLS = [{ name: 'mcp__pair__pair_send_async', description: '', mcp: true },
@@ -1617,13 +1617,13 @@ test('a send already delivered is not changed: an outcome line and no note', asy
   await ui.unmount()
 })
 
-test('an older server: a tool list without pair_queue hides the buttons; else an unknown-tool refusal does, for the session', async ($, on) => {
+test('an older server: a tool list without pair_queue hides the buttons; else the first Edit or Cancel click asks the server', async ($, on) => {
   const clock = base(on)
   const session = mock.session(on)
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   let tools: any[] = [{ name: 'mcp__pair__pair_send_async', description: '', mcp: true }]
   on('tool.list', () => ({ value: tools }))
-  reader(on, () => ({ rows: [waiting()] }))
+  const requests = reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [waiting()] })
   let answer: any = new Error("Unknown tool: 'pair_queue'")
   const calls: any[] = []
   on('mcp.call', (_, e) => { calls.push(e); return answer instanceof Error ? { deny: answer.message } : { value: answer } })
@@ -1634,26 +1634,158 @@ test('an older server: a tool list without pair_queue hides the buttons; else an
   expect((await ui.find({ type: 'Text', text: /^queued \(2\)/ }))?.text).toBe('queued (2): you (pane): Check the parser / and then…')
   expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeUndefined()
   expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeUndefined()
+  // The tool appears (an upgraded server): the buttons come back at the next listing.
+  tools = PAIR_TOOLS
+  await clock.advance(30000)
+  expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeDefined()
   await ui.unmount()
-  // A new session whose tool list names no pair tool (deferred, or renamed)
-  // can't tell: the buttons show and the call's refusal decides.
+  // A new session whose tool list names no pair tool (a renamed server) can't
+  // tell: the buttons show, and the first click asks the server, which lists only.
   await $.session.end({ reason: 'clear', sessionId: 'manager-session' } as any)
   tools = []
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
   ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
-  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
-  expect(calls).toHaveLength(1)
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(calls).toEqual([{ server: 'pair', tool: 'pair_queue', args: { name: 'scout' } }])
+  expect(requests.filter(request => request.queued)).toEqual([])
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /needs claude-squared/ }))?.text).toBe('Editing queued sends needs claude-squared 0.26')
   expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeUndefined()
   expect(await ui.find({ key: `queue-cancel-scout-${MTASK}` })).toBeUndefined()
   await clock.advance(5000)
   expect(await ui.find({ key: `queue-edit-scout-${MTASK}` })).toBeUndefined()
-  expect(session.appended()).toHaveLength(0)
+  // Ten minutes on, the pane asks again: this time the server has it.
+  await clock.advance(10 * 60 * 1000)
+  expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeDefined()
+  answer = text(`Queued sends for scout:\n${QTASK} · 5 s · this server · Check the parser`)
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  expect(calls.at(-1)).toEqual({ server: 'pair', tool: 'pair_queue', args: { name: 'scout' } })
+  expect((await ui.find({ key: `queue-cancel-scout-${QTASK}` }))?.props.label).toBe('Confirm cancel')
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  expect(calls.at(-1)?.args).toEqual({ name: 'scout', task_id: QTASK, cancel: true })
+  // Settled: a later click asks no more.
+  const count = calls.length
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  expect(calls).toHaveLength(count)
+  expect(session.appended()).toHaveLength(1)
   await ui.unmount()
   // The same refusal as an error result reads the same.
   expect(queueOutcome("Unknown tool: 'pair_queue'", false, 'edit', QTASK).kind).toBe('unsupported')
+})
+
+test('Edit and Cancel on a pair another session manages warn, and the note says it was likely that session\'s send', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, request => request.queued ? { queued: { message: 'Their work', note: null } } : { rows: [
+    { ...waiting('reviewer'), watches: row('reviewer', 'another-session').watches }, waiting('scout')] })
+  on('mcp.call', (_, e) => ({ value: text(e.args.cancel ? 'Cancelled.' : 'Edited.') }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'all' })
+  await clock.advance(1)
+  // This session's own pair: no warning.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ type: 'Text', text: /likely its own/ })).toBeUndefined()
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-reviewer-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /likely its own/ }))?.text).toBe(FOREIGN_QUEUED)
+  expect(FOREIGN_QUEUED).toBe("Another session manages this pair, so this send is likely its own: editing or cancelling it "
+    + "changes that session's work, and its manager gets no note.")
+  await ui.input({ key: `edit-reviewer-${QTASK}`, text: 'My words now' })
+  await ui.press({ key: `queue-cancel-reviewer-${MTASK}` })
+  expect((await ui.find({ type: 'Text', text: /likely its own/ }))?.text).toBe(FOREIGN_QUEUED)
+  await ui.press({ key: `queue-cancel-reviewer-${MTASK}` })
+  expect(notes(session)).toEqual([
+    `The user edited queued send ${QTASK} to reviewer in the Pairs pane: «My words now». `
+    + "The pair is managed by another session, so this was likely that session's send, not yours. It keeps its task id.",
+    `The user cancelled queued send ${MTASK} to reviewer in the Pairs pane (the task ends stopped). `
+    + "The pair is managed by another session, so this was likely that session's send, not yours."])
+  await ui.unmount()
+})
+
+// A reader whose queued-text reads take half a second.
+function slowReader(on: On, clock: any, rows: () => unknown[]) {
+  const requests: any[] = []
+  on('process.run', async (_, e) => {
+    const request = JSON.parse(e.init?.stdin || '{}')
+    requests.push(request)
+    if (request.queued) await clock.sleep(500)
+    const data = request.queued ? { queued: { message: 'The full queued text', note: null } } : { rows: rows() }
+    return { value: { exitCode: 0, stdout: JSON.stringify(data), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return requests
+}
+
+test('Edit waits for a send in flight; a send failing under an edit box keeps its text, and one that goes closes it', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  const busy = () => [{ ...row('scout', 'manager-session'), queued: [{ task_id: QTASK, preview: 'The full…', at: null }], queued_count: 1 }]
+  const requests = slowReader(on, clock, busy)
+  let fail = true
+  const calls: any[] = []
+  on('mcp.call', async (_, e) => {
+    calls.push(e)
+    await clock.sleep(1000)
+    return { value: fail ? { content: [{ type: 'text', text: 'Unknown pair: scout' }], isError: true } : text(steeredReply('6f1e2d3c')) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A send in flight: Edit waits.
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'Steer this' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /still being sent/ }))?.text).toBe('A message to scout is still being sent; edit once it is done.')
+  expect(requests.filter(request => request.queued)).toHaveLength(0)
+  await clock.advance(1000)
+  // An edit read that started first opens under a send that then fails: the edit keeps its text.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await ui.input({ key: 'send-scout', text: 'Steer this' })
+  await clock.advance(500)
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('The full queued text')
+  await clock.advance(500)
+  expect((await ui.find({ type: 'Text', text: /^Unknown pair/ }))?.props.color).toBe('error')
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('The full queued text')
+  await ui.press({ key: 'message-scout' })
+  // The same race with a send that goes: the edit closes with the box.
+  fail = false
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await ui.input({ key: 'send-scout', text: 'Steer this' })
+  await clock.advance(500)
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeDefined()
+  await clock.advance(500)
+  expect((await ui.find({ type: 'Text', text: /^Steered/ }))?.text).toBe('Steered into the running turn · task 6f1e2d3c')
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ key: `queue-edit-scout-${QTASK}` }))?.props.label).toBe('Edit')
+  expect((await ui.find({ key: 'message-scout' }))?.props.label).toBe('Message')
+  expect(calls.filter(call => call.tool === 'pair_queue')).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('Cancel message while an Edit is still reading keeps the edit box from opening', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  slowReader(on, clock, () => [waiting()])
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Reading queued send/ }))?.text).toBe('Reading queued send 1a2b3c4d…')
+  await ui.press({ key: 'message-scout' })
+  await clock.advance(500)
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Reading queued send/ })).toBeUndefined()
+  expect((await ui.find({ key: 'message-scout' }))?.props.label).toBe('Message')
+  // Edit then works as before.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await clock.advance(500)
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('The full queued text')
+  await ui.unmount()
 })
 
 test('a cancel finishing after the session ended writes no outcome and no note', async ($, on) => {

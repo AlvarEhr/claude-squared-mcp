@@ -823,8 +823,10 @@ Each queued send listed on a card has **Edit** and **Cancel** (claude-squared
 saving replaces it, sent as from the user via the pane even when the manager
 wrote the original. **Cancel** needs a confirming second click within 3 s and
 ends the task `stopped`. Both are refused once delivery has started, and the
-card then says the send was already delivered. On an older server the buttons
-are hidden, or a first click says the server needs 0.26.
+card then says the send was already delivered. On a pair another session
+manages, they warn that the send is likely that session's. On an older server
+the buttons are hidden, or the first Edit or Cancel click says the server
+needs 0.26.
 After any of these actions the pane adds a note to this session's next model request
 (it never starts a turn), so the manager knows. For a pair another session
 drives, that session's manager gets no note, and a message sent here queues
