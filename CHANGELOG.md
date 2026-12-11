@@ -8,37 +8,54 @@ All notable changes to this project are documented here. Format follows
 
 ### Added
 
-- **Quiet self-update.** A server whose installed code changed on disk (a
-  merge into an editable install, a reinstall) exits by itself at its first
-  fully idle moment, and the host starts the new code at the next pair tool
-  call (Claude Code restarts a stdio server that exited cleanly; measured on
-  CLI 2.1.332 and 2.1.345). The check runs about once a minute on file sizes
-  and modification times, hashing contents only when those change, and waits
-  for a tree that is still changing to settle. Idle means: no MCP request in
-  flight or in the last 30 s (counted from the stdin read, so a request not yet
-  dispatched counts), no warm runtime with a turn open, background work, a
-  pending wake-up or a self-woken turn, no async task owned by the server
-  (running or queued, Codex included), no unsaved task result, no pair lock
-  held. The new code must import in a child Python first; if it does not, the
-  server stays up and logs that once. The exit closes idle warm runtimes
-  through the idle evictor's path, writes one stderr line (`code updated on
-  disk (…); idle, exiting so the next call starts the new code`), runs the
-  normal exit handlers and exits 0: no restart receipts, no loss, orphan or
-  crash marks. `pair_runtimes` and `pair_settings_get` show `update pending
-  (…): waiting for idle — <reason>` meanwhile. New setting
-  `pair_settings_set(auto_update=False)` (default on);
-  `CLAUDE_SQUARED_AUTO_UPDATE=off|on` overrides it.
+- **Quiet self-update (Claude Code hosts).** A server whose installed code
+  changed on disk (a merge into an editable install, a reinstall) exits by
+  itself at its first fully idle moment, and Claude Code starts the new code
+  at the next pair tool call (Claude Code restarts a stdio server that exited
+  cleanly; measured on CLI 2.1.332–2.1.345).
+  - Armed only when the host's initialize handshake names `claude-code`.
+    Other hosts (Codex Desktop, Claude Desktop's chat app), never measured to
+    restart a server, get `update pending (…): restart this session to use
+    it`. The Desktop extension never starts the check.
+  - The check runs about once a minute on file sizes and modification times,
+    hashing contents only when those change, and waits for a tree that is
+    still changing to settle.
+  - Idle means nothing for 5 minutes (no MCP message or stdin bytes, no
+    runtime log or stdout activity), no request in flight, no warm runtime
+    with a turn open, background work, a pending wake-up or a self-woken turn,
+    no async task held by the server whatever its status (running, queued,
+    finishing; Codex included), no unsaved task result, no pair lock held, and
+    no undelivered Codex completion notice while the dispatcher runs.
+  - The new code must compile (every file) and import in a child Python run
+    from the package's parent directory, without the import's side effects
+    (orphan sweep, script installs). A compile or import error keeps the
+    server up and is logged once; a timeout is retried.
+  - The exit closes idle warm runtimes gracefully, as a manual restart does
+    (stdin closed, the CLI exits by itself; no kill), persistent pairs
+    included (they start again at their next send). It writes one stderr line
+    (`code updated on disk (…); idle, exiting so the next call starts the new
+    code`), runs the normal exit handlers without the own-task sweep, and
+    exits 0: no restart receipts, no loss, orphan or crash marks.
+  - `pair_runtimes` and `pair_settings_get` show `update pending (…)` and
+    why. New setting `pair_settings_set(auto_update=False)` (default on);
+    `CLAUDE_SQUARED_AUTO_UPDATE=off|on` overrides it. An unreadable
+    `defaults.json` skips the round.
 
 ### Known issues
 
-- A request the host writes in the instant after the server committed to
-  exit gets a closed connection (the host's next call starts the new server).
-  The decision, the closing of idle runtimes and the commit are fenced by the
-  same gate that every stdin read and MCP message passes, so the window is
-  the time from the commit to process exit (the exit handlers, at most 5 s,
-  normally milliseconds).
+- A call that reaches the server after it committed to exit is refused with
+  an error asking to call again (nothing ran). One written in the last instant
+  before the process ends gets no reply: the call ends with `Connection
+  closed` when the server exits, and calling again starts the new server
+  (measured on CLI 2.1.339). The commit is fenced by the same gate every stdin
+  read and MCP message passes, so that window is the exit handlers plus 0.5 s.
 - The first version with self-update needs one manual restart of each
   session: an older server never exits by itself.
+- A pre-0.27 server's `pair_settings_set` rewrites `defaults.json` without
+  `auto_update`, which turns it back on.
+- Maintainers: with an editable install, switching branches, stashing,
+  rebasing or bisecting in the installed checkout now deploys to every idle
+  server within a few minutes.
 
 ## [0.26.0] — 2026-12-11
 

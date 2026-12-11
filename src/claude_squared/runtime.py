@@ -1711,6 +1711,22 @@ class PairRuntime:
         finally:
             scope.steer_stop_done.set()
 
+    def close_stdin(self) -> Any:
+        """v0.27 self-update: the graceful close a manual restart gives an
+        idle runtime (stop_all(graceful=True) minus the handoff): EOF on stdin,
+        no kill, and the CLI exits by itself. Unlike that path the reader is
+        NOT told to stand down (_handed_off): nobody succeeds this process's
+        bookkeeping, so the reader keeps attributing whatever the CLI still
+        prints, and its EOF handling (_on_reader_eof) records nothing when
+        nothing is pending. Returns the process, or None."""
+        proc = self.proc
+        if proc is not None and proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+        return proc
+
     def stop(self, reason: str | None = None) -> str:
         """Tear down the runtime subprocess. Tree-kills descendants so the pair's
         Bash tool subprocesses (which would otherwise orphan when claude.exe dies)
@@ -3666,6 +3682,16 @@ class RuntimeRegistry:
             return []
         self._stop(rt, reason)
         return list(getattr(rt, "last_lost_background", None) or [])
+
+    def retire_if_current(self, name: str, expected: PairRuntime) -> bool:
+        """v0.27 self-update: take ``expected`` out of the map WITHOUT stopping
+        it (the caller closes its stdin; see PairRuntime.close_stdin). A later
+        send for the pair spawns a fresh runtime."""
+        with self._lock:
+            if self._runtimes.get(name) is not expected:
+                return False
+            self._runtimes.pop(name)
+        return True
 
     def evict_if_current(self, name: str, expected: PairRuntime, reason: str | None = None) -> bool:
         """Stop only the runtime selected by the caller, never its replacement."""

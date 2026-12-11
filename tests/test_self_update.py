@@ -2,6 +2,7 @@
 fresh home. The end-to-end cases run a real server process from a COPY of the
 package (so the test can change "the code on disk") and drive it over stdio."""
 from contextlib import ExitStack
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ os.environ.pop("CLAUDE_SQUARED_AUTO_UPDATE", None)
 sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import activity as V  # noqa: E402
 from claude_squared import async_tasks as AT  # noqa: E402
+from claude_squared import completion as C  # noqa: E402
 from claude_squared import registry as R  # noqa: E402
 from claude_squared import runtime as RT  # noqa: E402
 from claude_squared import self_update as U  # noqa: E402
@@ -38,9 +40,30 @@ def tool(fn):
     return getattr(fn, "fn", fn)
 
 
-def fake_runtime(scope=None, pending=()):
+class FakeProc:
+    def __init__(self, exits=True):
+        self.exits, self.closed = exits, False
+
+    def wait(self, timeout=None):
+        if self.exits and self.closed:
+            return 0
+        raise subprocess.TimeoutExpired("claude", timeout)
+
+    def poll(self):
+        return 0 if self.exits and self.closed else None
+
+
+def fake_runtime(scope=None, pending=(), active_ago=3600, exits=True):
+    proc = FakeProc(exits)
+
+    def close_stdin():
+        proc.closed = True
+        return proc
+    then = datetime.utcnow() - timedelta(seconds=active_ago)
     return SimpleNamespace(_current_scope=scope, pending_work=lambda: list(pending),
-                           _input_lock=threading.Lock())
+                           _input_lock=threading.Lock(), last_activity=then,
+                           _last_log_activity_at=then, close_stdin=Mock(side_effect=close_stdin),
+                           proc=proc, _reader_thread=None)
 
 
 class Base(unittest.TestCase):
@@ -57,14 +80,24 @@ class Base(unittest.TestCase):
         self.stack.enter_context(patch.object(U, "_phase", None))
         self.stack.enter_context(patch.object(U, "_vetoed", False))
         self.stack.enter_context(patch.object(U, "_phase_over", threading.Event()))
+        self.stack.enter_context(patch.object(U, "_closing", []))
+        self.stack.enter_context(patch.dict(U._client, {"name": "claude-code", "version": "2.1.345"}))
         U._phase_over.set()
-        self.registry = SimpleNamespace(_lock=threading.Lock(), _runtimes={},
-                                        evict_if_current=Mock(return_value=True), status=dict)
+
+        def retire(name, rt):
+            if self.registry._runtimes.get(name) is not rt:
+                return False
+            self.registry._runtimes.pop(name)
+            return True
+        self.registry = SimpleNamespace(_lock=threading.Lock(), _runtimes={}, status=dict,
+                                        retire_if_current=Mock(side_effect=retire),
+                                        evict_if_current=Mock(side_effect=AssertionError("tree-kill")))
         self.stack.enter_context(patch.object(RT, "_REGISTRY", self.registry))
         self.stack.enter_context(patch.object(RT, "_SHUTTING_DOWN", threading.Event()))
         self.stack.enter_context(patch.object(RT, "_FAST_CLAUDE_SHUTDOWN", threading.Event()))
         self.stack.enter_context(patch.object(AT, "_local_states", {}))
         self.stack.enter_context(patch.object(AT, "_unsaved_results", {}))
+        self.stack.enter_context(patch.object(C, "_thread", None))
         self.exit = self.stack.enter_context(patch.object(U, "_exit"))
         self.log = self.stack.enter_context(patch.object(U, "_log"))
         self.pkg = self.tmp / "pkg"
@@ -134,6 +167,34 @@ class FingerprintTests(Base):
         self.assertIn("waiting for idle — x: turn open", line)
 
 
+class HostTests(Base):
+    def test_only_claude_code_is_armed(self):
+        for name in (None, "codex-mcp-client", "claude-ai", "Claude Desktop"):
+            with self.subTest(name=name):
+                U._client["name"] = name
+                self.assertFalse(U.armed())
+        U._client["name"] = "codex-mcp-client"
+        self.change()
+        with patch.object(U, "import_check", return_value=(True, "")) as check:
+            self.assertEqual(self.settle(), "not-armed")
+        check.assert_not_called()
+        self.exit.assert_not_called()
+        self.assertIn("restart this session to use it", U.status_line())
+        self.assertIn("codex-mcp-client", U.status_line())
+
+    def test_client_is_read_from_the_initialize_handshake(self):
+        U._client["name"] = None
+        msg = SimpleNamespace(params=SimpleNamespace(clientInfo=SimpleNamespace(name="claude-code",
+                                                                               version="2.1.345")))
+        U._client_from(SimpleNamespace(method="initialize", message=msg, fastmcp_context=None))
+        self.assertEqual(U._client, {"name": "claude-code", "version": "2.1.345"})
+        U._client["name"] = None
+        session = SimpleNamespace(client_params=SimpleNamespace(clientInfo={"name": "other", "version": "1"}))
+        U._client_from(SimpleNamespace(method="tools/call", message=None,
+                                       fastmcp_context=SimpleNamespace(session=session)))
+        self.assertEqual(U._client["name"], "other")
+
+
 class IdleGateTests(Base):
     def assertBusy(self, fragment):
         reasons = U.busy_reasons(quiet=0)
@@ -148,6 +209,11 @@ class IdleGateTests(Base):
         self.registry._runtimes["idle"] = fake_runtime()
         self.assertEqual(U.busy_reasons(), [])
 
+    def test_quiet_window_is_five_minutes(self):
+        self.assertEqual(U.QUIET_SECONDS, 300)
+        U._last_activity = time.monotonic() - 200
+        self.assertTrue(any("last MCP request" in r for r in U.busy_reasons()))
+
     def test_request_in_flight(self):
         U._enter()
         self.assertBusy("in flight")
@@ -155,6 +221,16 @@ class IdleGateTests(Base):
     def test_recent_request_or_stdin_input(self):
         U.note_input()
         self.assertTrue(any("last MCP request" in r for r in U.busy_reasons()))
+        self.change()
+        with patch.object(U, "import_check", return_value=(True, "")):
+            self.assertEqual(self.settle(), "busy")
+        self.exit.assert_not_called()
+
+    def test_runtime_activity_inside_the_quiet_window(self):
+        # A manager waiting with wait.py sends no MCP traffic while its pair
+        # works: the runtime's own log/stdout activity counts.
+        self.registry._runtimes["p"] = fake_runtime(active_ago=120)
+        self.assertTrue(any("p: active" in r for r in U.busy_reasons()))
         self.change()
         with patch.object(U, "import_check", return_value=(True, "")):
             self.assertEqual(self.settle(), "busy")
@@ -181,16 +257,15 @@ class IdleGateTests(Base):
         self.registry._runtimes["p"] = rt
         self.assertBusy("p: input in use")
 
-    def test_owned_async_task_running_or_queued(self):
+    def test_any_owned_task_entry_whatever_its_status(self):
         # A queued send is a running task with queued=True; a Codex turn this
-        # process owns (in-process or detached child) is a running task too.
-        AT._local_states["t1"] = SimpleNamespace(pair_name="p", owner_pid=os.getpid(),
-                                                 status="running", queued=True)
-        AT._local_states["t2"] = SimpleNamespace(pair_name="q", owner_pid=os.getpid() + 1,
-                                                 status="running")
+        # process owns (in-process or detached child) is a running task too;
+        # a finishing task is already "done" before its record is saved.
+        AT._local_states["t1"] = SimpleNamespace(pair_name="p", owner_pid=os.getpid(), status="running")
+        AT._local_states["t2"] = SimpleNamespace(pair_name="q", owner_pid=os.getpid() + 1, status="running")
         AT._local_states["t3"] = SimpleNamespace(pair_name="r", owner_pid=os.getpid(), status="done")
-        self.assertEqual(AT.local_running_task_ids(), [("t1", "p")])
-        self.assertBusy("task t1 (p) running")
+        self.assertEqual(sorted(AT.local_task_entries()), [("t1", "p", "running"), ("t3", "r", "done")])
+        self.assertBusy("task t3 (r) done")
 
     def test_unsaved_task_result(self):
         AT._unsaved_results["t"] = object()
@@ -201,6 +276,20 @@ class IdleGateTests(Base):
         lock.acquire()
         self.addCleanup(lock.release)
         self.assertBusy("held-pair: pair lock held")
+
+    def test_completion_dispatcher_with_an_undelivered_notice(self):
+        alive = threading.Event()
+        thread = threading.Thread(target=alive.wait, daemon=True)
+        thread.start()
+        self.addCleanup(alive.set)
+        C._thread = thread
+        with patch.object(C, "records", return_value=[{"status": "delivered"}]):
+            self.assertEqual(U._completion_reasons(), [])
+        with patch.object(C, "records", return_value=[{"status": "delivered"}, {"status": "sending"}]):
+            self.assertBusy("Codex completion notice")
+        C._thread = None
+        with patch.object(C, "records", side_effect=AssertionError("read without a dispatcher")):
+            self.assertEqual(U._completion_reasons(), [])
 
     def test_failing_probe_counts_as_busy(self):
         self.registry._runtimes["p"] = SimpleNamespace(_current_scope=None, pending_work=Mock(
@@ -218,38 +307,58 @@ class IdleGateTests(Base):
 
 
 class ExitPathTests(Base):
-    def test_idle_runtimes_are_evicted_then_exit(self):
+    def test_idle_runtimes_close_gracefully_then_exit(self):
         a, b = fake_runtime(), fake_runtime()
+        b.spec = SimpleNamespace(persistent=True)  # persistent pairs close the same way
         self.registry._runtimes.update(a=a, b=b)
         self.change()
         with patch.object(U, "import_check", return_value=(True, "")):
             self.assertEqual(self.settle(), "exit")
-        calls = self.registry.evict_if_current.call_args_list
-        self.assertEqual([c.args[:2] for c in calls], [("a", a), ("b", b)])
-        self.assertIn("updated code", calls[0].args[2])
+        self.assertEqual([c.args for c in self.registry.retire_if_current.call_args_list], [("a", a), ("b", b)])
+        a.close_stdin.assert_called_once()
+        b.close_stdin.assert_called_once()
+        self.registry.evict_if_current.assert_not_called()  # no tree-kill
+        self.assertEqual(self.registry._runtimes, {})
         self.assertTrue(RT._SHUTTING_DOWN.is_set())
         self.assertEqual(U._phase, "committed")
         self.exit.assert_called_once()
 
-    def test_request_during_eviction_vetoes_and_waits_for_the_phase(self):
+    def test_a_runtime_that_does_not_exit_on_eof_vetoes(self):
+        stuck = fake_runtime(exits=False)
+        self.registry._runtimes["s"] = stuck
+        self.change()
+        with patch.object(U, "RUNTIME_EXIT_WAIT_SECONDS", 0.1), \
+                patch.object(U, "import_check", return_value=(True, "")):
+            self.assertEqual(self.settle(), "vetoed")
+            self.exit.assert_not_called()
+            self.assertIn("s: closed runtime still exiting", " ".join(U.busy_reasons(quiet=0)))
+            stuck.proc.exits = True  # it finished whatever it was doing
+            self.assertEqual(U.busy_reasons(quiet=0), [])
+            self.assertEqual(U.check_once(), "exit")
+
+    def test_request_during_close_vetoes_and_waits_for_the_phase(self):
         a, b = fake_runtime(), fake_runtime()
         self.registry._runtimes.update(a=a, b=b)
-        def evict(name, rt, reason):
-            if name == "a":
-                U.note_input()  # a request arrives on stdin mid-eviction
-            return True
-        self.registry.evict_if_current.side_effect = evict
+        original = a.close_stdin.side_effect
+
+        def close_a():
+            U.note_input()  # a request arrives on stdin mid-close
+            return original()
+        a.close_stdin.side_effect = close_a
         self.change()
         with patch.object(U, "import_check", return_value=(True, "")):
             self.assertEqual(self.settle(), "vetoed")
-        self.assertEqual([c.args[0] for c in self.registry.evict_if_current.call_args_list], ["a"])
+        a.close_stdin.assert_called_once()
+        b.close_stdin.assert_not_called()
+        self.assertEqual(list(self.registry._runtimes), ["b"])  # a respawns at its next send
         self.assertIsNone(U._phase)
         self.assertTrue(U._phase_over.is_set())
         self.assertFalse(RT._SHUTTING_DOWN.is_set())
         self.exit.assert_not_called()
 
-    def test_middleware_waits_out_eviction_and_parks_after_commit(self):
+    def test_middleware_waits_out_the_close_and_refuses_after_commit(self):
         import anyio
+        from mcp.shared.exceptions import McpError
         mw = U._make_middleware()
         calls = []
 
@@ -257,9 +366,12 @@ class ExitPathTests(Base):
             calls.append(ctx)
             return "ok"
 
-        async def evicting():
+        def ctx(name):
+            return SimpleNamespace(method="tools/call", message=name, fastmcp_context=None)
+
+        async def closing():
             with anyio.fail_after(5):
-                U._phase = "evicting"
+                U._phase = "closing"
                 U._phase_over.clear()
                 async with anyio.create_task_group() as tg:
                     async def ends():
@@ -269,18 +381,18 @@ class ExitPathTests(Base):
                         U._phase = None
                         U._phase_over.set()
                     tg.start_soon(ends)
-                    self.assertEqual(await mw.on_message("m1", call_next), "ok")
-        anyio.run(evicting)
-        self.assertEqual(calls, ["m1"])
+                    self.assertEqual(await mw.on_message(ctx("m1"), call_next), "ok")
+        anyio.run(closing)
+        self.assertEqual([c.message for c in calls], ["m1"])
         self.assertEqual(U._in_flight, 0)
 
         async def committed():
             U._phase = "committed"
-            with anyio.move_on_after(.3) as scope:
-                await mw.on_message("m2", call_next)
-            self.assertTrue(scope.cancelled_caught)
+            with self.assertRaises(McpError) as caught:
+                await mw.on_message(ctx("m2"), call_next)
+            self.assertIn("restarting to load updated code", str(caught.exception))
         anyio.run(committed)
-        self.assertEqual(calls, ["m1"])
+        self.assertEqual(len(calls), 1)
         self.assertEqual(U._in_flight, 0)
 
     def test_import_failure_keeps_the_server_up_and_logs_once(self):
@@ -293,34 +405,82 @@ class ExitPathTests(Base):
         self.assertIn("does not import (SyntaxError: boom)", self.log.call_args.args[0])
         self.assertIn("does not import", U.status_line())
         self.exit.assert_not_called()
-        self.registry.evict_if_current.assert_not_called()
         # A fix lands: the new code is checked again.
         self.change("a.py", "A = 9\n")
         with patch.object(U, "import_check", return_value=(True, "")):
             self.assertEqual(self.settle(), "exit")
 
-    def test_import_check_runs_a_child_interpreter(self):
-        good, bad = self.tmp / "good" / "claude_squared", self.tmp / "bad" / "claude_squared"
-        for d in (good, bad):
+    def test_an_unfinished_import_check_is_retried(self):
+        self.change()
+        with patch.object(U, "import_check", side_effect=[(None, "timed out"), (True, "")]) as check:
+            self.assertEqual(self.settle(), "import-unchecked")
+            self.exit.assert_not_called()
+            self.assertEqual(U.check_once(), "exit")
+        self.assertEqual(check.call_count, 2)
+        self.assertFalse([c for c in self.log.call_args_list if "does not import" in c.args[0]])
+
+    def test_import_check_child(self):
+        def package(name, files):
+            d = self.tmp / name / "claude_squared"
             d.mkdir(parents=True)
             (d / "__init__.py").write_text("", encoding="utf-8")
-        (good / "server.py").write_text("X = 1\n", encoding="utf-8")
-        (bad / "server.py").write_text("def broken(:\n", encoding="utf-8")
-        with patch.dict(os.environ, {"PYTHONPATH": str(good.parent)}):
-            self.assertEqual(U.import_check(), (True, ""))
-        with patch.dict(os.environ, {"PYTHONPATH": str(bad.parent)}):
-            ok, why = U.import_check()
-        self.assertFalse(ok)
-        self.assertIn("SyntaxError", why)
+            for rel, text in files.items():
+                (d / rel).write_text(text, encoding="utf-8")
+            return d
+        good = package("good", {"server.py": "import os\nFLAG = os.environ.get('CLAUDE_SQUARED_IMPORT_CHECK')\n"
+                                             "assert FLAG == '1'\n"})
+        bad_import = package("bad", {"server.py": "def broken(:\n"})
+        bad_late = package("late", {"server.py": "X = 1\n", "later.py": "<<<<<<< HEAD\nA = 1\n"})
+        # The child runs from the package's parent, so the server's cwd can't
+        # shadow it: plant a decoy in the cwd.
+        decoy = self.tmp / "cwd" / "claude_squared"
+        decoy.mkdir(parents=True)
+        (decoy / "__init__.py").write_text("raise SystemExit('decoy imported')\n", encoding="utf-8")
+        old = os.getcwd()
+        os.chdir(decoy.parent)
+        self.addCleanup(os.chdir, old)
+        for pkg, ok, fragment in ((good, True, ""), (bad_import, False, "SyntaxError"),
+                                  (bad_late, False, "SyntaxError")):
+            with self.subTest(pkg=pkg.parent.name), patch.object(U, "package_dir", return_value=pkg), \
+                    patch.dict(os.environ, {"PYTHONPATH": ""}):
+                result, why = U.import_check()
+                self.assertIs(result, ok, why)
+                self.assertIn(fragment, why)
+        with patch.object(U, "package_dir", return_value=good), \
+                patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("py", 1)):
+            self.assertEqual(U.import_check(), (None, "timed out"))
+
+    def test_import_check_child_skips_import_time_side_effects(self):
+        home = self.tmp / "childhome"
+        env = dict(os.environ, CLAUDE_HOME=str(home), PYTHONPATH=str(ROOT / "src"),
+                   CLAUDE_SQUARED_IMPORT_CHECK="1")
+        code = ("import threading, claude_squared.server as s; "
+                "print(s._WAIT_SCRIPT_PATH, s._AUTO_WATCH_SCRIPT_PATH, s.self_update._supported[0], "
+                "[t.name for t in threading.enumerate() if t.name == 'codex-orphan-recovery'])")
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["None", "None", "False", "[]"])
+        self.assertFalse((home / "pairs" / "wait.py").exists())
+        self.assertFalse((home / "pairs" / "auto_watch.py").exists())
+
+    def test_exit_skips_the_own_task_sweep(self):
+        # ORIGINAL_EXIT is the real _exit (Base patches the module's name).
+        ran = []
+        with patch.object(C, "shutdown", side_effect=lambda: ran.append("completion")), \
+                patch("atexit._run_exitfuncs", side_effect=lambda: ran.append("handlers")), \
+                patch("atexit.unregister", side_effect=lambda fn: ran.append(fn.__name__)), \
+                patch.object(U, "REPLY_GRACE_SECONDS", 0), \
+                patch("os._exit", side_effect=lambda code: ran.append(("exit", code))):
+            ORIGINAL_EXIT()
+        self.assertEqual(ran, ["completion", "_cleanup_orphaned_running_tasks", "handlers", ("exit", 0)])
 
     def test_exit_handlers_leave_no_loss_handoff_or_crash_bookkeeping(self):
-        # What _exit runs after the eviction: the process's exit handlers with
-        # an empty runtime registry. An idle pair's activity file is closed as
-        # "exited" with nothing lost, and no handoff receipt is published.
+        # What _exit runs after the graceful close: the process's exit
+        # handlers with an empty runtime registry. An idle pair's activity
+        # file is closed as "exited" with nothing lost, no receipt published.
         home = self.tmp / "home"
         w = V.writer("quiet")
         V.flush_all()
-        RT._REGISTRY._runtimes.clear()
         with patch.object(RT, "_REGISTRY", None):
             RT._shutdown_runtimes()
         pairs = R.pairs_dir()
@@ -334,6 +494,9 @@ class ExitPathTests(Base):
         self.assertFalse(RT._FAST_CLAUDE_SHUTDOWN.is_set())
         self.assertTrue(str(pairs).startswith(str(home)))
         del w
+
+
+ORIGINAL_EXIT = U._exit
 
 
 class SettingTests(Base):
@@ -352,6 +515,17 @@ class SettingTests(Base):
         tool(S.pair_settings_set)(auto_update=True)
         with patch.dict(os.environ, {U.ENV_SWITCH: "off"}):
             self.assertFalse(U.enabled())
+        self.assertTrue(U.enabled())
+
+    def test_unreadable_setting_skips_the_round(self):
+        ST.defaults_path().parent.mkdir(parents=True, exist_ok=True)
+        ST.defaults_path().write_text("{not json", encoding="utf-8")
+        self.assertIsNone(U.enabled())
+        self.change()
+        with patch.object(U, "import_check", return_value=(True, "")):
+            self.assertEqual(self.settle(), "unreadable-setting")
+        self.exit.assert_not_called()
+        ST.defaults_path().unlink()
         self.assertTrue(U.enabled())
 
 
@@ -402,10 +576,12 @@ class EndToEndTests(unittest.TestCase):
             except OSError:
                 pass
 
-    def start(self, quiet="1"):
+    def start(self, quiet="1", client="claude-code", hold=None):
         env = dict(os.environ, CLAUDE_HOME=str(self.home), CODEX_HOME=str(self.tmp / "codex"),
                    PYTHONPATH=str(self.src), PYTHONIOENCODING="utf-8")
         env.update({U.ENV_SWITCH: "on", U.ENV_INTERVAL: "0.2", U.ENV_QUIET: quiet})
+        if hold:
+            env[U.ENV_TEST_HOLD] = hold
         env.pop("CLAUDE_CONFIG_DIR", None)
         self.proc = subprocess.Popen([sys.executable, "-m", "claude_squared"], cwd=str(self.tmp),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -416,16 +592,16 @@ class EndToEndTests(unittest.TestCase):
         threading.Thread(target=lambda: [self.err.append(l.decode("utf-8", "replace"))
                                          for l in self.proc.stderr], daemon=True).start()
         self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                "clientInfo": {"name": "self-update-test", "version": "0"}}, 1)
+                                "clientInfo": {"name": client, "version": "0"}}, 1)
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def send(self, msg):
         self.proc.stdin.write((json.dumps(msg) + "\n").encode())
         self.proc.stdin.flush()
 
-    def rpc(self, method, params, rid):
+    def rpc(self, method, params, rid, timeout=60):
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 msg = json.loads(self.out.get(timeout=1))
@@ -449,6 +625,14 @@ class EndToEndTests(unittest.TestCase):
         except subprocess.TimeoutExpired:
             return None
 
+    def wait_stderr(self, fragment, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if fragment in "".join(self.err):
+                return True
+            time.sleep(.1)
+        return False
+
     def test_outdated_server_exits_cleanly_when_idle(self):
         self.start(quiet="2")
         self.assertIn("no live runtimes", self.call("pair_runtimes", 2))
@@ -467,6 +651,21 @@ class EndToEndTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8", errors="replace")
                 for marker in ("BACKGROUND LOST", "ORPHANED", "CRASHED"):
                     self.assertNotIn(marker, text, path)
+
+    def test_another_host_is_not_armed(self):
+        self.start(quiet="0.5", client="codex-mcp-client")
+        self.edit("\n# changed on disk\n")
+        self.assertIsNone(self.wait_exit(5))
+        self.assertIn("restart this session to use it", self.call("pair_runtimes", 2))
+
+    def test_a_call_after_the_commit_gets_an_explicit_error(self):
+        self.start(quiet="0.5", hold="5")
+        self.edit("\n# changed on disk\n")
+        self.assertTrue(self.wait_stderr("idle, exiting", 60), "".join(self.err)[-2000:])
+        reply = self.rpc("tools/call", {"name": "pair_runtimes", "arguments": {}}, 7, timeout=10)
+        text = json.dumps(reply)
+        self.assertIn("restarting to load updated code", text)
+        self.assertEqual(self.wait_exit(30), 0)
 
     def test_import_failure_stays_up_until_fixed(self):
         self.start(quiet="0.5")

@@ -67,12 +67,13 @@ def local_running_tasks(pair_name: str) -> dict[str, AsyncTaskState]:
                 and state.status == "running"}
 
 
-def local_running_task_ids() -> list[tuple[str, str]]:
-    """(task id, pair) of every task this process owns that is still running,
-    queued ones included: the self-update idle gate (v0.27)."""
+def local_task_entries() -> list[tuple[str, str, str]]:
+    """(task id, pair, status) of every task this process still holds, for
+    the self-update idle gate (v0.27). Whatever the status: _finish_task flips
+    it before the record is saved and drops the entry only afterwards."""
     with _states_guard:
-        return [(tid, state.pair_name) for tid, state in _local_states.items()
-                if state.owner_pid == os.getpid() and state.status == "running"]
+        return [(tid, state.pair_name, state.status) for tid, state in _local_states.items()
+                if state.owner_pid == os.getpid()]
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -1256,5 +1257,8 @@ atexit.register(_cleanup_orphaned_running_tasks)
 
 # Long detached transcripts must not delay the MCP startup handshake. Polls
 # and explicit sweeps can still collect a task synchronously under its lock.
-threading.Thread(target=_sweep_dead_predecessor_orphans, daemon=True,
-                 name="codex-orphan-recovery").start()
+# v0.27: not in the self-update import-check child, which exits right after
+# importing and would freeze a recovery mid-way (a real server does it).
+if os.environ.get("CLAUDE_SQUARED_IMPORT_CHECK") != "1":
+    threading.Thread(target=_sweep_dead_predecessor_orphans, daemon=True,
+                     name="codex-orphan-recovery").start()

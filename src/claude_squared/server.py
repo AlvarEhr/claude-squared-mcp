@@ -132,7 +132,8 @@ self_update.install(mcp)
 # own subprocess env, NOT in any pip-installed site-packages).
 from claude_squared._wait_script import install_wait_script as _install_wait_script
 try:
-    _WAIT_SCRIPT_PATH = _install_wait_script()
+    # v0.27: the self-update import-check child only proves the code imports.
+    _WAIT_SCRIPT_PATH = None if self_update.import_check_child() else _install_wait_script()
 except OSError:
     # Non-fatal: the runtime hint will fall back to the in-package form.
     # User can still poll manually via pair_poll.
@@ -141,7 +142,8 @@ except OSError:
 from claude_squared._auto_watch_script import auto_watch_configured, install_auto_watch_script
 from claude_squared._auto_watch import DEFAULT_CONTEXT_ADVISORY_AT, context_advisory
 try:
-    _AUTO_WATCH_SCRIPT_PATH = install_auto_watch_script(reg_mod.pairs_dir() / "auto_watch.py")
+    _AUTO_WATCH_SCRIPT_PATH = (None if self_update.import_check_child()
+                               else install_auto_watch_script(reg_mod.pairs_dir() / "auto_watch.py"))
 except OSError:
     _AUTO_WATCH_SCRIPT_PATH = None
 
@@ -5098,11 +5100,13 @@ def pair_settings_set(
             pair can flag a plan-changing finding mid-turn. Never on steers, slash
             commands, pair_send or Codex pairs. False turns it off for ALL pairs.
         auto_update: Default True. When the installed code changes on disk (a
-            merge into an editable install, a reinstall), each server exits at
-            its first fully idle moment (no request for 30 s, no turn, queued
-            send, background work or async task) after checking the new code
-            imports; the host starts the new code at the next pair tool call.
-            False keeps every server on the code it loaded until restarted.
+            merge into an editable install, a reinstall), each server under
+            Claude Code exits at its first fully idle moment (nothing for 5
+            minutes; no turn, queued send, background work or async task)
+            after checking the new code compiles and imports, closing its idle
+            pairs gracefully; Claude Code starts the new code at the next pair
+            tool call. Other hosts only report the pending update. False keeps
+            every server on the code it loaded until restarted.
         verbose: If True, return full JSON + change messages.
     """
     # Build the kwargs dict with only the fields actually passed (None means

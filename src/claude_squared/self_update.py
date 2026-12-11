@@ -2,32 +2,36 @@
 
 The installed server is usually an editable install, so a merge or reinstall
 changes the code on disk while every running server keeps what it imported.
-Probed 2026-12-11 (CLI 2.1.332 and Desktop's bundled 2.1.345, headless
-stream-json): when a stdio MCP server exits cleanly (code 0) after answering
-a call, the CLI starts a fresh server at the NEXT tool call for it; that call
-succeeds normally (no error, no retry). So a server that sees new code on disk
-and exits at a fully idle moment comes back on the new code at the next call.
+Probed 2026-12-11 (CLI 2.1.332/2.1.339 and Desktop's bundled 2.1.345,
+headless stream-json): when a stdio MCP server exits cleanly (code 0) after
+answering a call, Claude Code starts a fresh server at the NEXT tool call for
+it; that call succeeds normally (no error, no retry). No other host has been
+measured, so the exit is armed only when the client named itself
+``claude-code`` in the initialize handshake (both CLIs above do); any other
+host gets a status line asking for a restart.
 
 Detection is cheap: a stat fingerprint (relative path, size, mtime_ns of every
 ``.py`` file in the package) every ``CHECK_INTERVAL_SECONDS``; contents are
 hashed only when that changes, and a touch with identical contents just moves
 the baseline. A new tree must also hold still for one interval (a merge or
-install in progress is not acted on) and import in a child interpreter.
+install in progress is not acted on) and compile and import in a child
+interpreter.
 
-The exit is gated on this process being fully idle (``busy_reasons``) and on
+The exit is gated on this process being fully idle (``busy_reasons``, with a
+``QUIET_SECONDS`` window over MCP traffic and every runtime's activity) and on
 the request gate: every MCP message passes ``GateMiddleware`` and every stdin
-read calls ``note_input``, both under ``_gate``. The decision, the eviction of
-idle runtimes and the commit are fenced by that gate; what remains is a
-request the host writes after the commit (it gets a closed connection, and the
-host's next call starts the new server). Exit runs the process's normal
-atexit handlers (runtimes, activity files, own-task sweep) and then
-``os._exit(0)``: no runtime is left to hand off, so no receipt, loss or crash
-bookkeeping is written.
+read calls ``note_input``, both under ``_gate``. The decision, the graceful
+close of idle runtimes and the commit are fenced by that gate. A message that
+arrives after the commit is answered with an error asking to call again. Exit
+runs the process's normal atexit handlers (minus the own-task sweep the gate
+made moot) and then ``os._exit(0)``. Details: docs/self-update.md.
 """
 from __future__ import annotations
 
 import atexit
+from datetime import datetime, timedelta
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -36,28 +40,50 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import claude_squared
 
 logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL_SECONDS = 60.0
-# No MCP message (nor stdin byte) for this long before an exit is considered.
-QUIET_SECONDS = 30.0
+# Nothing for this long before an exit is considered: no MCP message, no
+# stdin byte, and no runtime log or stdout activity (a manager waiting with
+# wait.py sends no MCP traffic while its pair works). Nothing here is urgent.
+QUIET_SECONDS = 300.0
 IMPORT_CHECK_TIMEOUT_SECONDS = 60.0
+# Closed runtimes get this long (in all) to exit on stdin EOF; one that is
+# still running after it vetoes the exit until it is gone.
+RUNTIME_EXIT_WAIT_SECONDS = 20.0
 # Bound on atexit handlers during the exit; past it the process exits anyway
 # (a hung handler must not leave a server that parks every request).
 EXIT_HANDLERS_BUDGET_SECONDS = 5.0
+# After the handlers: time for error replies to messages that lost the race
+# to be written before the process ends.
+REPLY_GRACE_SECONDS = 0.5
 # A request that arrives while idle runtimes are being closed waits at most
 # this long for that phase to end, then proceeds (the exit is vetoed).
-EVICT_PHASE_WAIT_SECONDS = 30.0
+CLOSE_PHASE_WAIT_SECONDS = 30.0
+# The only host measured to restart a server that exited (clientInfo.name).
+RESTARTING_CLIENTS = frozenset({"claude-code"})
+RESTARTING_MESSAGE = ("claude-squared is restarting to load updated code; this call was not run. "
+                      "Call again: the next call starts the new server.")
 
 ENV_SWITCH = "CLAUDE_SQUARED_AUTO_UPDATE"            # on|off: overrides the setting
 ENV_INTERVAL = "CLAUDE_SQUARED_AUTO_UPDATE_INTERVAL"  # seconds (tests, live checks)
 ENV_QUIET = "CLAUDE_SQUARED_AUTO_UPDATE_QUIET"        # seconds (tests, live checks)
+# Seconds to hold between the commit and the exit (tests, live checks only):
+# widens the window so a late call can be observed.
+ENV_TEST_HOLD = "CLAUDE_SQUARED_AUTO_UPDATE_TEST_HOLD"
+# Set in the import-check child: skip import-time side effects (the orphan
+# sweep, the wait.py / auto_watch.py installs, the fingerprint).
+ENV_IMPORT_CHECK = "CLAUDE_SQUARED_IMPORT_CHECK"
 
 _VERSION_RE = re.compile(r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.M)
+
+
+def import_check_child() -> bool:
+    return os.environ.get(ENV_IMPORT_CHECK) == "1"
 
 
 def package_dir() -> Path:
@@ -114,11 +140,12 @@ def disk_version(root: Path | None = None) -> str | None:
 _gate = threading.Lock()
 _in_flight = 0
 _last_activity = time.monotonic()  # server start counts as activity
-_phase: str | None = None          # None | "evicting" | "committed"
+_phase: str | None = None          # None | "closing" | "committed"
 _vetoed = False
 _phase_over = threading.Event()
 _phase_over.set()
 _supported = [False]               # set when the middleware is installed
+_client: dict[str, str | None] = {"name": None, "version": None}
 
 
 def note_input() -> None:
@@ -127,7 +154,7 @@ def note_input() -> None:
     global _last_activity, _vetoed
     with _gate:
         _last_activity = time.monotonic()
-        if _phase == "evicting":
+        if _phase == "closing":
             _vetoed = True
 
 
@@ -136,7 +163,7 @@ def _enter() -> str | None:
     global _in_flight, _last_activity, _vetoed
     with _gate:
         _last_activity = time.monotonic()
-        if _phase == "evicting":
+        if _phase == "closing":
             _vetoed = True
         elif _phase == "committed":
             return "committed"
@@ -151,28 +178,59 @@ def _leave() -> None:
         _last_activity = time.monotonic()
 
 
+def note_client(info: Any) -> None:
+    """The initialize handshake's clientInfo (an object or a dict)."""
+    get = info.get if isinstance(info, dict) else (lambda k: getattr(info, k, None))
+    name = get("name")
+    if isinstance(name, str):
+        _client.update(name=name, version=get("version") if isinstance(get("version"), str) else None)
+
+
+def _client_from(context: Any) -> None:
+    if context.method == "initialize":
+        params = getattr(context.message, "params", None)
+        info = getattr(params, "clientInfo", None)
+        if info is not None:
+            note_client(info)
+            return
+    if _client["name"] is None:
+        # Older FastMCP versions may not route initialize through middleware:
+        # the session keeps the handshake's parameters.
+        try:
+            note_client(context.fastmcp_context.session.client_params.clientInfo)
+        except Exception:
+            pass
+
+
 def _make_middleware():
     try:
         from fastmcp.server.middleware import Middleware
+        from mcp.shared.exceptions import McpError
+        from mcp.types import ErrorData
     except ImportError:  # fastmcp < 2.9: no middleware, so no self-update
         return None
-    import anyio
     from anyio import to_thread
 
     class GateMiddleware(Middleware):
-        """Counts every MCP message in flight for the self-update gate."""
+        """Counts every MCP message in flight for the self-update gate and
+        records which host connected."""
 
         async def on_message(self, context, call_next):
+            try:
+                _client_from(context)
+            except Exception:
+                pass
             phase = _enter()
             if phase == "committed":
-                # The process is exiting; this message lost the race. Park it
-                # rather than start work that os._exit would cut short.
-                await anyio.sleep_forever()
+                # The process is exiting: this message lost the race. Refuse
+                # it before any work starts (nothing ran, so calling again is
+                # safe); the exit allows REPLY_GRACE_SECONDS for the reply.
+                raise McpError(ErrorData(code=-32000, message=RESTARTING_MESSAGE))
             try:
-                if phase == "evicting":
+                if phase == "closing":
                     # Idle runtimes are being closed; the exit is vetoed. Let
                     # that finish before touching them (bounded).
-                    await to_thread.run_sync(_phase_over.wait, EVICT_PHASE_WAIT_SECONDS)
+                    await to_thread.run_sync(_phase_over.wait, CLOSE_PHASE_WAIT_SECONDS)
                 return await call_next(context)
             finally:
                 _leave()
@@ -181,6 +239,8 @@ def _make_middleware():
 
 
 def install(mcp) -> bool:
+    if import_check_child():
+        return False
     mw = _make_middleware()
     if mw is None:
         return False
@@ -199,6 +259,9 @@ def install(mcp) -> bool:
 # ---------------------------------------------------------------------------
 
 _probes: list[tuple[str, Callable[[], list[str]]]] = []
+# Runtimes closed by an exit attempt that have not exited yet (a vetoed
+# attempt, or a CLI slow to exit on EOF): busy until their process is gone.
+_closing: list[tuple[str, Any]] = []
 
 
 def add_busy_probe(name: str, probe: Callable[[], list[str]]) -> None:
@@ -206,33 +269,62 @@ def add_busy_probe(name: str, probe: Callable[[], list[str]]) -> None:
     _probes.append((name, probe))
 
 
-def _runtime_reasons() -> list[str]:
-    from claude_squared import runtime
-    reg = runtime._REGISTRY
-    if reg is None:
-        return []
+def _runtime_busy(name: str, rt: Any, quiet: float) -> list[str]:
     out = []
-    with reg._lock:
-        runtimes = list(reg._runtimes.items())
-    for name, rt in runtimes:
-        scope = rt._current_scope
-        if scope is not None and scope.result_snapshot is None:
-            out.append(f"{name}: turn open")
-        elif scope is not None:
-            out.append(f"{name}: turn closing")
-        for item in rt.pending_work():
-            out.append(f"{name}: {item.get('kind') or 'background'} pending")
-        if rt._input_lock.locked():
-            out.append(f"{name}: input in use")
+    scope = rt._current_scope
+    if scope is not None and scope.result_snapshot is None:
+        out.append(f"{name}: turn open")
+    elif scope is not None:
+        out.append(f"{name}: turn closing")
+    for item in rt.pending_work():
+        out.append(f"{name}: {item.get('kind') or 'background'} pending")
+    if rt._input_lock.locked():
+        out.append(f"{name}: input in use")
+    if quiet > 0:
+        stamps = [t for t in (getattr(rt, "last_activity", None), getattr(rt, "_last_log_activity_at", None))
+                  if isinstance(t, datetime)]
+        if stamps and datetime.utcnow() - max(stamps) < timedelta(seconds=quiet):
+            out.append(f"{name}: active {(datetime.utcnow() - max(stamps)).total_seconds():.0f}s ago")
+    return out
+
+
+def _runtime_reasons(quiet: float) -> list[str]:
+    from claude_squared import runtime
+    out = []
+    reg = runtime._REGISTRY
+    if reg is not None:
+        with reg._lock:
+            runtimes = list(reg._runtimes.items())
+        for name, rt in runtimes:
+            out.extend(_runtime_busy(name, rt, quiet))
+    for name, proc in list(_closing):
+        if proc.poll() is None:
+            out.append(f"{name}: closed runtime still exiting")
+        else:
+            _closing.remove((name, proc))
     return out
 
 
 def _task_reasons() -> list[str]:
     from claude_squared import async_tasks
-    out = [f"task {tid} ({pair}) running" for tid, pair in async_tasks.local_running_task_ids()]
+    # Any entry this process owns, whatever its status: a finishing task's
+    # status flips before its record is saved (and before it is dropped).
+    out = [f"task {tid} ({pair}) {status}" for tid, pair, status in async_tasks.local_task_entries()]
     if async_tasks._unsaved_results:
         out.append(f"{len(async_tasks._unsaved_results)} task result(s) not yet saved")
     return out
+
+
+def _completion_reasons() -> list[str]:
+    """Codex manager completion notices: a record that is not terminal may
+    still be waiting or sending (a dropped send is marked uncertain and never
+    resent), so a running dispatcher holds the exit."""
+    from claude_squared import completion
+    thread = completion._thread
+    if thread is None or not thread.is_alive():
+        return []
+    pending = [r for r in completion.records() if r.get("status") not in completion.TERMINAL]
+    return [f"{len(pending)} Codex completion notice(s) not delivered"] if pending else []
 
 
 def busy_reasons(now: float | None = None, quiet: float | None = None) -> list[str]:
@@ -245,7 +337,8 @@ def busy_reasons(now: float | None = None, quiet: float | None = None) -> list[s
             out.append(f"{_in_flight} MCP request(s) in flight")
         elif now - _last_activity < quiet:
             out.append(f"last MCP request {now - _last_activity:.0f}s ago")
-    for fn in (_runtime_reasons, _task_reasons, *[p for _, p in _probes]):
+    checks = [lambda: _runtime_reasons(quiet), _task_reasons, _completion_reasons, *[p for _, p in _probes]]
+    for fn in checks:
         try:
             out.extend(fn())
         except Exception as exc:  # an unreadable state is never "idle"
@@ -272,7 +365,10 @@ def quiet_seconds() -> float:
     return _env_float(ENV_QUIET, QUIET_SECONDS)
 
 
-def enabled() -> bool:
+def enabled() -> bool | None:
+    """True/False, or None when the setting can't be read (skip this round).
+    Reads defaults.json directly: settings.load_defaults() treats a corrupt
+    file as empty (= on) and can time out on its lock."""
     env = os.environ.get(ENV_SWITCH, "").strip().lower()
     if env in ("0", "off", "false", "no"):
         return False
@@ -280,10 +376,20 @@ def enabled() -> bool:
         return True
     try:
         from claude_squared import settings
-        value = settings.load_defaults().auto_update
-    except Exception:
-        value = None
-    return value is not False
+        path = settings.defaults_path()
+        if not path.exists():
+            return True
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get("auto_update") is not False
+
+
+def armed() -> bool:
+    """Whether the connected host is one measured to restart this server."""
+    return _client["name"] in RESTARTING_CLIENTS
 
 
 class _State:
@@ -296,7 +402,7 @@ class _State:
         self.hashed: tuple[str, str] | None = None  # (stat fp, content fp)
         self.outdated: str | None = None          # disk content fp when newer
         self.new_version: str | None = None
-        self.import_checked: dict[str, bool] = {}
+        self.import_checked: dict[str, bool] = {}  # definitive results only
         self.import_logged: set[str] = set()
         self.status: str | None = None
 
@@ -328,17 +434,40 @@ def record_baseline(root: Path | None = None) -> None:
 # The check
 # ---------------------------------------------------------------------------
 
-def import_check(timeout: float | None = None) -> tuple[bool, str]:
-    """Import the new code in a child interpreter (same executable, env)."""
+# Compile every source (a module imported late, with merge-conflict markers,
+# would pass a bare import), then import the server from the same package.
+_CHECK_SCRIPT = r"""
+import pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+for path in sorted(root.rglob("*.py")):
+    if "__pycache__" not in path.parts:
+        compile(path.read_bytes(), str(path), "exec")
+import claude_squared, claude_squared.server
+loaded = pathlib.Path(claude_squared.__file__).resolve().parent
+if loaded != root:
+    sys.exit("imported claude_squared from %s, not %s" % (loaded, root))
+"""
+
+
+def import_check(timeout: float | None = None) -> tuple[bool | None, str]:
+    """Compile and import the new code in a child interpreter (same
+    executable and environment, run from the package's parent directory so
+    nothing in the server's cwd shadows it). Returns (True, "") on success,
+    (False, why) for a real compile/import error, (None, why) when the check
+    itself could not finish (timeout, start failure): retried next round."""
+    root = package_dir()
+    env = dict(os.environ)
+    env[ENV_IMPORT_CHECK] = "1"
     try:
-        proc = subprocess.run([sys.executable, "-c", "import claude_squared.server"],
+        proc = subprocess.run([sys.executable, "-c", _CHECK_SCRIPT, str(root)],
+                              cwd=str(root.parent), env=env,
                               capture_output=True, text=True, errors="replace",
                               timeout=timeout or IMPORT_CHECK_TIMEOUT_SECONDS,
                               stdin=subprocess.DEVNULL, **_hidden())
     except subprocess.TimeoutExpired:
-        return False, "timed out"
+        return None, "timed out"
     except OSError as exc:
-        return False, f"could not start ({exc})"
+        return None, f"could not start ({exc})"
     if proc.returncode != 0:
         tail = (proc.stderr or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"]
         return False, tail[0][:300]
@@ -366,7 +495,8 @@ def _log(message: str) -> None:
 
 def check_once() -> str:
     """One pass. Returns what it decided (tests read it): current, settling,
-    off, busy, import-failed, vetoed, exit."""
+    not-armed, off, unreadable-setting, busy, import-failed, import-unchecked,
+    vetoed, exit."""
     st = _state
     if st.root is None:
         record_baseline()
@@ -390,8 +520,16 @@ def check_once() -> str:
     st.outdated = disk_content
     st.new_version = disk_version(st.root)
     change = _change_text()
-    if not enabled():
-        _set_status(f"update pending ({change}): auto_update is off; restart to switch")
+    if not armed():
+        host = _client["name"] or "unknown"
+        _set_status(f"update pending ({change}): restart this session to use it "
+                    f"(host '{host}' is not known to restart an exited server)")
+        return "not-armed"
+    on = enabled()
+    if on is None:
+        return "unreadable-setting"  # keep the last status; try next round
+    if not on:
+        _set_status(f"update pending ({change}): auto_update is off; restart this session to use it")
         return "off"
     reasons = busy_reasons()
     if reasons:
@@ -400,6 +538,9 @@ def check_once() -> str:
         return "busy"
     if disk_content not in st.import_checked:
         ok, why = import_check()
+        if ok is None:
+            _set_status(f"update pending ({change}): could not check the new code ({why}); retrying")
+            return "import-unchecked"
         st.import_checked[disk_content] = ok
         if not ok and disk_content not in st.import_logged:
             st.import_logged.add(disk_content)
@@ -429,16 +570,18 @@ def _try_exit(change: str) -> str:
     with _gate:
         if _phase is not None or _in_flight or time.monotonic() - _last_activity < quiet:
             return "busy"
-        _phase, _vetoed = "evicting", False
+        _phase, _vetoed = "closing", False
         _phase_over.clear()
         started = time.monotonic()
     committed = False
     try:
         if not _close_idle_runtimes():
             return "vetoed"
-        reasons = busy_reasons(quiet=0)  # requests are fenced by the gate below
+        # Requests are fenced by the gate below; the closed runtimes are out
+        # of the registry, and a turn one started before its EOF is a task.
+        reasons = busy_reasons(quiet=0)
         with _gate:
-            if (_vetoed or _in_flight or _last_activity > started or reasons):
+            if _vetoed or _in_flight or _last_activity > started or reasons:
                 return "vetoed"
             from claude_squared import runtime
             runtime._SHUTTING_DOWN.set()  # no spawn from here on (NOT DELIVERED)
@@ -451,35 +594,56 @@ def _try_exit(change: str) -> str:
             _phase_over.set()
     _set_status(f"exiting for update ({change})")
     _log(f"code updated on disk ({change}); idle, exiting so the next call starts the new code")
+    hold = _env_float(ENV_TEST_HOLD, 0.0) if ENV_TEST_HOLD in os.environ else 0.0
+    if hold:
+        time.sleep(hold)
     _exit()
     return "exit"  # only reached when _exit is replaced (tests)
 
 
 def _close_idle_runtimes() -> bool:
-    """Evict each idle warm runtime the way the idle evictor does (reader
-    retired first, then the tree). False = the exit was vetoed."""
+    """Close each idle warm runtime GRACEFULLY, as a manual restart does:
+    out of the registry (a new send spawns a fresh one), stdin closed, and
+    the CLI exits by itself. No kill. Its reader stays live, so a turn the
+    CLI started just before the EOF is still tracked (a task, which blocks
+    the exit), and the reader's EOF with nothing pending records nothing (no
+    crash, no loss). False = the exit was vetoed."""
     from claude_squared import runtime
     reg = runtime._REGISTRY
-    if reg is None:
-        return True
-    with reg._lock:
-        runtimes = list(reg._runtimes.items())
-    for name, rt in runtimes:
-        with _gate:
-            if _vetoed or _in_flight:
+    closed: list[tuple[str, Any, Any]] = []
+    if reg is not None:
+        with reg._lock:
+            runtimes = list(reg._runtimes.items())
+        for name, rt in runtimes:
+            with _gate:
+                if _vetoed or _in_flight:
+                    return False
+            if _runtime_busy(name, rt, 0):
                 return False
-        scope = rt._current_scope
-        if scope is not None or rt.pending_work() or rt._input_lock.locked():
-            return False
-        reg.evict_if_current(name, rt, "the MCP server exited to load updated code (idle)")
+            if not reg.retire_if_current(name, rt):
+                continue
+            proc = rt.close_stdin()
+            if proc is not None:
+                _closing.append((name, proc))
+                closed.append((name, rt, proc))
+    deadline = time.monotonic() + RUNTIME_EXIT_WAIT_SECONDS
+    for name, rt, proc in closed:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return False  # still running: _closing keeps the exit blocked
+        reader = getattr(rt, "_reader_thread", None)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=5)  # its EOF handling settles before the final check
     return True
 
 
 def _exit() -> None:
-    """The normal exit handlers, then exit 0. No runtime is left, so
+    """The normal exit handlers, then exit 0. The registry is empty, so
     _shutdown_runtimes publishes nothing and goes straight to the activity
-    files; the own-task sweep finds nothing running."""
-    from claude_squared import completion
+    files. The own-task sweep is skipped: the gate proved this process owns
+    no task, and the sweep re-reads every task file."""
+    from claude_squared import async_tasks, completion
     done = threading.Event()
 
     def handlers() -> None:
@@ -488,6 +652,7 @@ def _exit() -> None:
         except Exception:
             pass
         try:
+            atexit.unregister(async_tasks._cleanup_orphaned_running_tasks)
             atexit._run_exitfuncs()
         except Exception:
             pass
@@ -495,6 +660,7 @@ def _exit() -> None:
 
     threading.Thread(target=handlers, daemon=True, name="self-update-exit").start()
     done.wait(EXIT_HANDLERS_BUDGET_SECONDS)
+    time.sleep(REPLY_GRACE_SECONDS)
     try:
         sys.stderr.flush()
     except Exception:
@@ -511,7 +677,7 @@ def _loop() -> None:
 
 
 def start() -> threading.Thread | None:
-    """Record what this process loaded and start the background check."""
+    """Start the background check (the baseline was recorded at import)."""
     global _thread
     if not _supported[0]:
         return None
