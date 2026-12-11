@@ -548,6 +548,13 @@ def _notice(pairs, name, code, message, reader):
         notice += " — " + advisory.split(" — ", 1)[1]
     if preview:
         notice += f"\n{preview}"
+    earlier = result.get("earlier_responses")
+    if isinstance(earlier, list) and earlier:
+        # The preview is the follow-up's reply; the task's first one would
+        # otherwise go unmentioned (a follow-up that ran as its own turn).
+        notice += (f"\nEarlier repl{'y' if len(earlier) == 1 else 'ies'} in this task: {len(earlier)} "
+                   f"(a follow-up ran as its own turn after the pair had finished; pair_poll shows "
+                   f"{'it' if len(earlier) == 1 else 'them'})")
     notice += f"\npair_poll('{tid}') for full reply."
     if code == 3:
         notice += (f" Work continues. Re-arm: CLAUDE_HOME={shlex.quote(pairs.parent.as_posix())} "

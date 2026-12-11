@@ -179,9 +179,10 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_forget(name, archive=True)` — remove from registry; optionally archives transcript
 
 ### Communication
-- `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued
-- `pair_send_async(name, message, hard_timeout_seconds?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately
+- `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued: a send to a pair mid-turn waits for that turn to end
+- `pair_send_async(name, message, hard_timeout_seconds?, steer?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately; by default joins a running send from this server as a follow-up, else queues (see "Steering a running pair")
 - `pair_poll(task_id_or_name, with_turn_log?, wait_seconds?, summary?, verbose?)` — check async status; summary mode saves the full reply to a report file
+- `pair_queue(name, task_id?, message?, cancel?)` — list a pair's queued (not yet delivered) sends, replace one's text, or cancel it (see "Editing or cancelling queued sends")
 
 ### Inspection
 - `pair_list(cwd?, prefix?, verbose?)` — filter by cwd subtree and name prefix; purposes limited to 80 characters unless verbose
@@ -301,27 +302,55 @@ memory and validates the live protocol across app updates. See
 wanted; unset means auto-detection. Remove the separate `codex_squared` entry
 and start fresh Codex chats. Existing chats keep their loaded servers.
 
-### Steering a running pair (0.22.0)
+### Steering a running pair (0.22.0; the default since 0.26.0)
 
-`pair_send_async(name="scout", message="Focus on the failing test first", steer=True)`
-writes a follow-up into a running **Claude warm-runtime send owned by this MCP
-process**. It returns the existing task ID; the task and its activity window stay
-open, so existing `wait.py` and auto-watch watchers keep following the work.
-The CLI takes the message at its next input boundary. If it finishes the original
-turn first, the same task waits for the follow-up's result. The final task reply is
-the latest result; earlier replies remain in `pair_log` and the transcript.
+`pair_send_async(name="scout", message="Focus on the failing test first")`
+checks for a running **Claude warm-runtime send owned by this MCP process**. If
+there is one, the message is written into that turn as a follow-up ("Follow-up
+written to the running Claude turn"). It returns the existing task ID; the task
+and its activity window stay open, so existing `wait.py` and auto-watch watchers
+keep following the work. The CLI takes the message at its next input boundary.
+If the pair is already writing its final answer, there is no boundary left: the
+CLI ends the original turn and runs the follow-up as a turn of its own. The same
+task waits for that result, and its reply becomes the task's response. The first
+reply is kept on the task (`result.earlier_responses`). `pair_poll` shows it
+first ("This task ran 2 turns: the follow-up "…" arrived after the pair had
+finished, so it ran as its own turn. Its first reply (main.log:a-b) was:"),
+then the follow-up's reply. Summary mode's report file holds both in full. The
+auto-watch notice and `wait.py` add a line saying there is an earlier reply.
 
-Otherwise the reply starts with `Not steered:` and the reason, and the
-message is **queued as a normal send** with a new task ID. It runs as its own
-turn, right away if the pair is idle, otherwise after the current turn. It
-never interrupts running work, and the pair's background sub-agents keep
-running. Reasons: the pair is idle; its turn is self-woken (it resumed on its
-own when background work finished, so no send owns it); another session's
-MCP server runs it; the running send is a one-shot override send; it is a
-Codex pair (its `exec` backend has no live input channel); or the runtime has
-not yet confirmed steering support.
-Ordinary sends remain FIFO. Steering cannot change the running model, effort,
-permissions or timeout: omit per-call overrides and `hard_timeout_seconds`.
+"This MCP server" includes your session's sub-agents and Workflow agents, which
+share it. Their default sends join each other's running sends, sharing one task
+ID and one reply. Pass `steer=False` for independent work.
+
+Otherwise the message is **queued as a normal send** with a new task ID. It runs
+as its own turn, right away if the pair is idle, otherwise after the current
+turn. It never interrupts running work, and the pair's background sub-agents
+keep running. When the pair is busy, the reply includes `Not steered:` and the
+reason: its turn is self-woken (it resumed on its own when background work
+finished, so no send owns it); another session's MCP server runs it; the running
+send is a one-shot override send; the running send has a `hard_timeout_seconds`
+(a follow-up would run under its kill ceiling); a send queued earlier for the
+pair hasn't run yet (a follow-up would overtake it); it is a Codex pair (its
+`exec` backend has no live input channel); the runtime has not yet confirmed
+steering support; or the call passes per-call overrides or
+`hard_timeout_seconds`, which cannot join a running turn. A send that can't join
+is queued instead of failing. Two cases still fail: a `cwd`/`extra_dirs` send
+to a busy pair is refused (see below), and a follow-up whose write may have
+partly reached the pair raises "delivery uncertain", because queueing it could
+deliver it twice.
+
+The `steer` argument picks the behaviour:
+
+- `steer` omitted (`None`): join a running send from this server, else queue, as above.
+- `steer=False`: queue for after this turn. Always its own turn, never written into a running one.
+- `steer=True`: strict. Per-call overrides, `hard_timeout_seconds`, `cwd`/`extra_dirs`
+  and an empty message are refused instead of queued, and the reply always says
+  `Not steered:` and why when the message is queued. It joins a running send even
+  when that send has a hard timeout or another send is queued behind it.
+
+Steering cannot change the running model, effort, permissions or timeout, so a
+send with overrides or `hard_timeout_seconds` queues (refused with `steer=True`).
 On the verified Claude CLI (2.1.296), the first turn after each spawn/respawn
 cannot be steered: correlation support is learned from its first result, so
 follow-ups during that turn queue normally. Steering does not restart or extend
@@ -350,17 +379,41 @@ for a finding that changes the plan. The message arrives in your session as a
 `<cross-session-message>` starting `[pair <name>]`. If your session is idle,
 it starts a new turn there. It is fire-and-forget: the pair's final reply still
 comes back as usual. `SendMessage` was probed at the `manual` (read-only) and
-`plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async(steer=True)`, not
-`SendMessage`: a steer is tracked as part of the running task, while a
-`SendMessage` into a pair skips the send queue and no task tracks it.
+`plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async`, not
+`SendMessage`: while its turn runs, your reply joins it as a tracked follow-up,
+while a `SendMessage` into a pair skips the send queue and no task tracks it.
+One exception: during the first turn after the pair's runtime starts, which
+includes `pair_create`'s briefing turn (where the pair first learns your
+address), a reply can't join. It queues and runs as the next turn.
 
 `pair_create`'s initial message carries the note too. After that it is repeated
 only when the manager session, the pair's session, or the pair's history
-changes (`pair_clear`, `pair_rewind`, any compaction). It is never added to
-steers, blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
+changes (`pair_clear`, `pair_rewind`, any compaction). It is added only to a
+send that is queued, never to a follow-up written into a running turn, nor to
+blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
 and the Pairs pane show your message without it. Your server must run under a
 `claude` CLI that registers sessions for messaging; otherwise no note is added.
 Turn it off for all pairs with `pair_settings_set(manager_messages=False)`.
+
+### Editing or cancelling queued sends
+
+A send that waits behind a running turn is *queued*: its task exists, but its
+message has not reached the pair. `pair_queue(name)` lists a pair's queued
+sends with their task id, age, owning MCP server and a preview.
+`pair_queue(name, task_id, message="…")` replaces one's text.
+`pair_queue(name, task_id, cancel=True)` drops it: its task ends `stopped`
+with the error "cancelled while queued", and `wait.py` and the auto-watch hook
+treat it like any stop. Edits work across MCP processes. The owning server
+re-reads the message from the task record at delivery, under the same lock
+the edit takes, so an edit is either delivered whole or refused as too late.
+The record keeps `original_message` and the current `message` in full, and
+each edit's time, first 200 characters and length (`message_edits`). `main.log` gets `[queue-edit <task>]` or `[queue-cancel
+<task>]`, and the `[send]` line shows the text actually delivered. The manager
+note follows the delivered text, so an edit to a slash command gets none. Once
+a send has started, `pair_queue` refuses it: add to the running turn with
+`pair_send_async` instead. It also refuses compactions, self-woken turns, and
+sends queued by a server older than this feature. Codex pairs work the same
+way.
 
 ### Host restarts
 
@@ -550,8 +603,9 @@ and matching that name prefix. Purposes are limited to 80 characters unless
 `pair_send_async(..., cwd="/repo/worktree", extra_dirs=["/repo"])`
 applies `pair_update` semantics for either or both path arguments, then enqueues
 the send under one lock. `extra_dirs` replaces the existing list; `[]` clears it.
-It refuses busy pairs or pending background work, even for unchanged values;
-path arguments cannot be used with steer.
+It refuses busy pairs or pending background work, even for unchanged values,
+whatever `steer` says. Path arguments can't be combined with `steer=True`. On an
+idle pair the send is queued as its own turn.
 Give read-only Claude reviewers the parent code folder in `extra_dirs` so they can read sibling worktrees.
 
 Async acks and completion notices add a short clearing/compaction advisory
@@ -774,11 +828,23 @@ message (a few lines, expandable). For a self-woken turn it is the background
 work that woke it and the last real send. When a follow-up was steered in, it
 shows **steered ×N** with the latest one, and queued sends are listed
 separately. A pair with only queued sends shows as **queued**, not working.
-**Details** loads the latest reply (marked interim, or as the latest reply
-while a newer turn runs) and the activity log, newest first. The log includes
-sends, steers and self-woken turn starts. Reply/log text wraps; **More reply** and
-**More activity** reveal the rest of the bounded content already loaded.
-Replies initially show 12 lines. Timestamps use the local time zone for each
+**Details** has three sections. **Conversation** (open, newest first) lists
+what was said: sends and steers to the pair (from its manager or this pane),
+the pair's own written messages, its `SendMessage` calls to other sessions,
+replies, and the turn events that matter (stopped, failed, crashed, orphaned,
+background lost). Each turn's group starts with a thin divider such as
+`── turn · 14:02 · send 8288a030 ──` or `── self-woken · 14:02 ──` (with
+`continues send …` when the server records which send a self-woken turn
+continues), and items from older turns are dimmed. The latest reply is an
+item there, expanded, marked interim or as the latest reply while a newer turn
+runs; other items show a few lines and expand on click. **All | Messages**
+(per pair, remembered) hides the pair's mid-turn text and events. Messages
+from other sessions *to* the pair are not in its log; the Transcript shows
+them. **Tool activity (N)** (collapsed) lists the pair's own tool calls and
+system events, never its sub-agents' lines; clicking a call opens its full
+input and output. **Sub-agents** opens by itself while one runs; picking one
+shows its calls in Tool activity. Replies initially show 12 lines; dates
+appear only for items not from today. Timestamps use the local time zone for each
 date, including DST; naive task timestamps are interpreted as UTC. Interrupted
 turns show **orphaned**, **failed**, **stopped**, or **crashed** and **No reply**,
 instead of treating an error message as a reply. Log lines follow physical file
@@ -793,18 +859,29 @@ is labelled `unknown`; orphaned tasks needing recovery stay visible as
 `needs attention`. Filtering, refreshing and closing the pane never stop or
 send work. It does not replace the completion hook.
 
-Two controls act on a pair, through this session's own `pair` server.
+Three controls act on a pair, through this session's own `pair` server.
 **Message** sends your text with `pair_send_async(steer=True)`, prefixed
 `[From the user via the Pairs pane, not your manager]`. It joins a running
 send from this session or queues as a normal send, and the pane shows which
-(with the task id and, when queued, why it wasn't steered). **Interrupt** is a soft `pair_stop` and needs a confirming second
+(with the task id and, when queued, why it wasn't steered). While the pair
+is busy, a dimmer **Queue after this turn** sends the same text with
+`steer=False`, so it waits for the running turn to end instead of joining it. **Interrupt** is a soft `pair_stop` and needs a confirming second
 click within 3 s. It can still end in a hard stop. On a Claude pair, an
 interrupt the runtime doesn't acknowledge within 3 s becomes a tree-kill, and
 so does one while a follow-up has not been taken in yet (the confirm warns
 then). On a Codex pair any stop kills the running exec; the thread is kept.
 It refuses if the pair has moved on to another turn, or taken a new
 follow-up, since the first click.
-After either action the pane adds a note to this session's next model request
+Each queued send listed on a card has **Edit** and **Cancel** (claude-squared
+0.26+, `pair_queue`). **Edit** opens the message box on the send's full text;
+saving replaces it, sent as from the user via the pane even when the manager
+wrote the original. **Cancel** needs a confirming second click within 3 s and
+ends the task `stopped`. Both are refused once delivery has started, and the
+card then says the send was already delivered. On a pair another session
+manages, they warn that the send is likely that session's. On an older server
+the buttons are hidden, or the first Edit or Cancel click says the server
+needs 0.26.
+After any of these actions the pane adds a note to this session's next model request
 (it never starts a turn), so the manager knows. For a pair another session
 drives, that session's manager gets no note, and a message sent here queues
 behind its turn. The pane never clears, forgets, rewinds,
@@ -856,8 +933,8 @@ The pane checks visibility every five seconds and starts a reader only while
 placed and shown. A bundled stdlib Python reader reuses `wait.py`'s activity
 rules and PID checks with a bounded input set. Session/all filtering happens
 before activity reads. Collapsed and filtered-out rows never read log detail;
-expanded rows read at most 8 KiB each and reply payloads within the task-file
-cap. View switches and expand/collapse redraw cached content immediately;
+an expanded row reads its log backward in 256 KiB chunks until it holds six
+turn starts (at most 1 MiB), plus its reply payload within the task-file cap. View switches and expand/collapse redraw cached content immediately;
 reads run in the background, with at most one reader at a time. More controls
 do no I/O. Transcripts are read only while open: on a page request, and every five seconds at **Latest**.
 
@@ -937,7 +1014,17 @@ its own async task, so nothing about it is hidden:
   queues behind it too) and its footer gives the self-woken count with a
   `pair_info` pointer. Verbose send/poll includes task ids, log ranges and cost;
 - `main.log` shows `=== SELF-WOKEN TURN (task …) ===`, `[background launch: …]`
-  and the CLI's `task_notification` so the wake-up has a visible cause.
+  and the CLI's `task_notification` so the wake-up has a visible cause;
+- the self-woken task's record links back to the send it continues. In
+  `async/<task>.json`, `continues_task` is the id of the original send whose
+  turn launched the background work, and `woken_by` lists the CLI's background
+  task ids whose completion woke it. A chain of self-woken turns, where one
+  launches more work that wakes another, points at the original send.
+  `continues_task` is set only when every `woken_by` id traces back to one send.
+  A turn woken by anything else, such as a message from another session, has
+  neither field. Each send's and self-woken turn's `result.background_launch_ids`
+  lists the background task ids its turn launched. `pair_poll` on a self-woken
+  task shows `continues send <id> (woken by …)`.
 
 **Background protection (0.16.0).** Killing a runtime kills its background work,
 and the pair never wakes for it. So:

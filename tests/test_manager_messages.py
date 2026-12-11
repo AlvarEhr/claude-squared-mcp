@@ -194,13 +194,13 @@ class ResolutionTests(Base):
     def test_the_ancestor_walk_runs_once_per_process(self):
         plant(os.getpid())
         spec = SimpleNamespace(backend="claude", name="p", session_id="s", manager_note_key=None)
-        self.assertIsNotNone(MM.pending_note(spec, "do X")[0])
-        self.assertIsNotNone(MM.pending_note(spec, "do Y")[0])
+        self.assertIsNotNone(MM.pending_note(spec)[0])
+        self.assertIsNotNone(MM.pending_note(spec)[0])
         self.assertEqual(self.ancestor.call_count, 1)
         self.assertEqual(MM._ANCESTOR, (os.getpid(), ME_STARTED))
         # The cached ancestor no longer matches (it exited, its PID reused): walk again.
         MM._ANCESTOR = (os.getpid(), ME_STARTED - 100)
-        self.assertIsNotNone(MM.pending_note(spec, "do Z")[0])
+        self.assertIsNotNone(MM.pending_note(spec)[0])
         self.assertEqual(self.ancestor.call_count, 2)
         # A failed walk is not cached.
         MM._ANCESTOR = None
@@ -297,9 +297,13 @@ class NoteDecisionTests(Base):
         self.assertIsNone(self.send())
 
     def test_slash_commands_never_carry_it(self):
+        # pair_queue: the runner decides on the note before a queued edit
+        # can change the text, so the rule sits in with_note, on the
+        # delivered text, and no key is stored for a command.
         for message in ("/model sonnet", "  /compact keep the plan", "/review"):
             with self.subTest(message=message):
-                self.assertIsNone(self.send(message=message))
+                note = self.send(message=message)
+                self.assertEqual(MM.with_note(message, note), message)
                 self.assertIsNone(self.key())  # the next plain message is told
         self.assertIsNotNone(self.send(message="do X /not-a-command"))
         self.assertIsNotNone(self.key())
@@ -352,7 +356,7 @@ class NoteDecisionTests(Base):
         self.assertIsNone(self.send(manager_note=False))  # blocking pair_send / steer fallback
         self.assertIsNone(self.key())
         codex = R.get_pair(self.name).model_copy(update={"backend": "codex", "model": "gpt-5.5"})
-        self.assertEqual(MM.pending_note(codex, "do X"), (None, None))
+        self.assertEqual(MM.pending_note(codex), (None, None))
         with patch.object(S, "_adapter_for", return_value=Mock()):  # not a ClaudeAdapter
             with patch.object(MM, "pending_note", side_effect=AssertionError("not consulted")):
                 runner = S._build_send_runner(self.name, "do X", hard_timeout_seconds=5, override_model=None,
@@ -454,16 +458,29 @@ class ToolWiringTests(Base):
     def flag(self):
         return self.build.call_args.kwargs.get("manager_note", False)
 
-    def test_async_send_asks_steer_and_blocking_send_do_not(self):
+    def test_queued_async_sends_ask_and_blocking_send_does_not(self):
         tool(S.pair_send_async)(self.name, "do X")
+        self.assertTrue(self.flag())
+        tool(S.pair_send_async)(self.name, "do X", steer=False)
         self.assertTrue(self.flag())
         with patch.object(S.runtime_mod, "registry", return_value=SimpleNamespace(get_or_none=lambda n: None)):
             reply = tool(S.pair_send_async)(self.name, "follow-up", steer=True)
-        self.assertIn("Not steered", reply)  # queued as a normal send ...
-        self.assertFalse(self.flag())  # ... still no note
+        # A strict steer that falls back is queued as its own turn, so it
+        # carries the note like any queued send (the note follows the outcome).
+        self.assertIn("Not steered", reply)
+        self.assertTrue(self.flag())
+        self.build.reset_mock()
         with patch.object(AT, "wait_for_task", return_value=SimpleNamespace(status="stopped")):
             asyncio.run(tool(S.pair_send)(self.name, "do X"))
         self.assertFalse(self.flag())
+
+    def test_a_follow_up_written_into_a_running_turn_builds_no_runner(self):
+        runtime = SimpleNamespace(spec=R.get_pair(self.name),
+                                  steer=lambda message, **kw: ("running-task", "Follow-up written to the running Claude turn"))
+        with patch.object(S.runtime_mod, "registry", return_value=SimpleNamespace(get_or_none=lambda n: runtime)):
+            reply = tool(S.pair_send_async)(self.name, "follow-up")  # the default, steer=None
+        self.assertIn("Follow-up written to the running Claude turn", reply)
+        self.build.assert_not_called()
 
     def test_pair_create_initial_message_asks(self):
         name = "mmc-" + uuid.uuid4().hex[:8]
@@ -538,7 +555,7 @@ class PreviewTests(Base):
             adapter.send(self.spec, "do X", effort="low", task_id="send-2", note=self.NOTE)
         self.assertEqual(seen["prompt"], "do X\n\n" + self.NOTE)
         log = (R.logs_dir() / self.spec.name / "main.log").read_text(encoding="utf-8")
-        self.assertIn("[send send-2] do X", log)
+        self.assertRegex(log, r"\[send send-2\] \(one-shot, started \d\d:\d\d:\d\d\) do X$")
         self.assertNotIn("claude-squared-note", log)
 
     def test_rewind_points_and_transcript_strip_it(self):

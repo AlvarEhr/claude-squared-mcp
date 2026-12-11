@@ -54,7 +54,7 @@ from claude_squared.models import (
 )
 from claude_squared.registry import logs_dir
 from claude_squared.process_spawn import hidden_process_kwargs
-from claude_squared.runtime import ToolCounter, send_log_line
+from claude_squared.runtime import ToolCounter, append_main_log, date_log_line, send_log_line
 from claude_squared.tool_details import save_codex_item
 
 
@@ -2565,9 +2565,9 @@ class CodexAdapter(PairAdapter):
         try:
             log_dir = logs_dir() / spec.name
             log_dir.mkdir(parents=True, exist_ok=True)
-            with open(log_dir / "main.log", "a", encoding="utf-8") as f:
-                f.write(f"[{datetime.now().strftime('%H:%M:%S')}] === COMPACTED {pre:,} -> {post:,} "
-                        f"tokens (manual, codex app-server) ===\n")
+            append_main_log(log_dir / "main.log",
+                            f"[{datetime.now().strftime('%H:%M:%S')}] === COMPACTED {pre:,} -> {post:,} "
+                            f"tokens (manual, codex app-server) ===")
         except Exception:
             pass
         return CompactResult(name=spec.name, session_id=spec.session_id, pre_tokens=pre,
@@ -2924,6 +2924,15 @@ class CodexAdapter(PairAdapter):
         codex_turns.prune_turns(turn_dir)
         main_log = log_dir / "main.log"
         counter = ToolCounter(index_path=log_dir / "main.idx.json") if log else None
+        if log:
+            # 2026-12-11: each exec is a Codex process start, dated like the
+            # Claude runtime's RUNTIME START — and like that banner, before
+            # the turn's range opens, so a send's line still leads its turn.
+            # A spawn failure below keeps it: its attempt is logged too.
+            try:
+                append_main_log(main_log, date_log_line())
+            except OSError:
+                pass
         start_line = self._count_lines(main_log) + 1
         tags: dict[str, str] = {}
         run_id = task_id or uuid.uuid4().hex
@@ -2981,10 +2990,10 @@ class CodexAdapter(PairAdapter):
             if log:
                 ts = datetime.now().strftime("%H:%M:%S")
                 try:
-                    with open(main_log, "a", encoding="utf-8") as f:
-                        f.write(f"[{ts}] === CODEX TURN START (pair={spec.name}, model={model_used}, "
-                                f"exe={args[0]}) ===\n"
-                                f"[{ts}] === TURN ERROR: {msg.replace(chr(10), ' / ')[:500]} ===\n")
+                    append_main_log(main_log,
+                                    f"[{ts}] === CODEX TURN START (pair={spec.name}, model={model_used}, "
+                                    f"exe={args[0]}) ===\n"
+                                    f"[{ts}] === TURN ERROR: {msg.replace(chr(10), ' / ')[:500]} ===")
                 except OSError:
                     pass
             for suffix in ("events.jsonl", "events.receipt.json", "stderr.log", "stdin.txt"):
@@ -3189,8 +3198,7 @@ class CodexAdapter(PairAdapter):
         try:
             log_dir = logs_dir() / spec.name
             log_dir.mkdir(parents=True, exist_ok=True)
-            with open(log_dir / "main.log", "a", encoding="utf-8") as f:
-                f.write(f"[{datetime.now().strftime('%H:%M:%S')}] {text}\n")
+            append_main_log(log_dir / "main.log", f"[{datetime.now().strftime('%H:%M:%S')}] {text}")
         except OSError:
             pass
 

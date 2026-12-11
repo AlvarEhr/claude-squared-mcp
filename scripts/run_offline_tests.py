@@ -153,9 +153,21 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_attribution.py", "-v",
     ]))
+    commands.append(("self_woken_link", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_self_woken_link.py", "-v",
+    ]))
+    commands.append(("main_log_lines", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_main_log_lines.py", "-v",
+    ]))
     commands.append(("quiet_cancellation", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_quiet_cancellation.py", "-v",
+    ]))
+    commands.append(("pair_queue", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_pair_queue.py", "-v",
     ]))
     commands.append(("offline_runner", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),

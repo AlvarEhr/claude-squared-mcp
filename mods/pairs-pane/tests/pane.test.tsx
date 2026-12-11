@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { PANE_PREFIX, TASK_RE, parseLog, sendLine, sendNote, shortReason } from '../hooks/register'
+import { FOREIGN_QUEUED, PANE_PREFIX, TASK_RE, dividerLine, itemWhen, parseLog, queueAfterLine, queueAfterNote, queueNote, queueOutcome, sendLine, sendNote, shortReason } from '../hooks/register'
 import { localTime } from '../hooks/time'
 
 const PANE = {
@@ -195,6 +195,7 @@ test('clicking an activity entry loads that call in full and clicking again clos
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'detail-scout' })
   await clock.advance(1)
+  await ui.press({ key: 'tools-toggle-scout' })
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
   await ui.press({ key: 'entry-scout-1' })
   expect(requests.at(-1)?.tool).toEqual({ pair: 'scout', tag: 'T-7' })
@@ -235,6 +236,7 @@ test('sub-agents list in the details and swap the activity list to their own cal
   await clock.advance(1)
   expect((await ui.find({ type: 'Text', text: /#7 coder/ }))?.text).toContain('Fix C4')
   // The launch line in the pair's own activity opens that sub-agent too.
+  await ui.press({ key: 'tools-toggle-scout' })
   await ui.press({ key: 'entry-scout-0' })
   await clock.advance(1)
   expect(requests.at(-1)?.focus).toEqual({ scout: 8 })
@@ -244,7 +246,7 @@ test('sub-agents list in the details and swap the activity list to their own cal
   await ui.press({ key: 'unfocus-scout' })
   await clock.advance(1)
   expect(requests.at(-1)?.focus).toEqual({})
-  expect((await ui.find({ type: 'Text', text: /Activity · newest first/ }))?.text).toBeDefined()
+  expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▾ Tool activity (1)')
   await ui.unmount()
 })
 
@@ -320,6 +322,9 @@ test('scope and expansion reach the reader; collapsed rows show no log detail', 
   await clock.advance(1)
   expect(requests.at(-1)?.expanded).toEqual(['scout'])
   expect(requests.at(-1)?.cache).toEqual({ tasks: { example: { summary: { status: 'running' } } } })
+  // Tool activity starts collapsed in an expanded card too.
+  expect(await ui.find({ type: 'Text', text: /Running the tests/ })).toBeUndefined()
+  await ui.press({ key: 'tools-toggle-scout' })
   expect((await ui.find({ type: 'Text', text: /Running the tests/ }))?.text).toBe('Running the tests')
   await ui.press({ key: 'all' })
   await clock.advance(1)
@@ -518,6 +523,7 @@ test('expanded reply and log controls are local; transcript pages load only on r
   expect((await ui.find({ type: 'Text', text: /^Latest reply · / }))?.text).toBe(`Latest reply · ${localTime('2026-10-26T20:30:00Z')} · a newer turn is running`)
   expect((await ui.find({ type: 'Text', text: /Check the change/ }))?.text).toBe('↳ Check the change')
   expect((await ui.find({ key: 'reply-scout' }))?.props.text).not.toContain('reply line 19')
+  await ui.press({ key: 'tools-toggle-scout' })
   expect(await ui.find({ type: 'Text', text: /log line 0 / })).toBeUndefined()
   // Newest first: the latest entry leads the list.
   expect((await ui.findAll({ type: 'Text', text: /log line \d+ / }))[0]?.text).toContain('log line 21 ')
@@ -647,6 +653,7 @@ test('expanded detail never retains an old log tail when its refresh is unavaila
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'detail-scout' })
+  await ui.press({ key: 'tools-toggle-scout' })
   expect((await ui.find({ type: 'Text', text: /older day/ }))?.text).toBe('older day')
   await clock.advance(1)
   expect(await ui.find({ type: 'Text', text: /older day/ })).toBeUndefined()
@@ -765,6 +772,10 @@ test('the pane line shortens each server reason and the task id; the note keeps 
     ['the running turn is being stopped', {}, 'turn being stopped'],
     ["the running turn already holds the CLI's maximum of 64 messages (the original plus 63 follow-ups)", {}, 'follow-up limit reached'],
     ["the pair's runtime is no longer alive", {}, 'runtime gone'],
+    // A default (steer=None) send's reasons (claude-squared 0.26); the pane's strict Send never gets them.
+    ['the running turn ended before the follow-up was delivered', {}, 'turn ended'],
+    ['this call passes per-call overrides or hard_timeout_seconds, which cannot join a running turn', {}, 'overrides'],
+    ['the message is empty', {}, 'empty message'],
     ['some new reason: with detail (and more)', {}, 'some new reason'],
   ]
   for (const [reason, context, short] of cases) expect(shortReason(reason, context)).toBe(short)
@@ -841,7 +852,7 @@ test('a collapsed card keeps its detail only while the turn is the same', async 
   await clock.advance(5000)
   await ui.press({ key: 'detail-scout' })
   expect(await ui.find({ key: 'reply-scout' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /Loading reply/ }))?.text).toContain('Loading')
+  expect((await ui.find({ type: 'Text', text: /Loading conversation/ }))?.text).toBe('Loading conversation…')
   await clock.advance(1)
   expect((await ui.find({ key: 'reply-scout' }))?.props.text).toBe('Reply of turn-2')
   await ui.unmount()
@@ -1178,4 +1189,941 @@ test('a session that ends while a send is in flight gets no note; its successor 
   expect(session.appended()).toHaveLength(0)
   expect(await ui.find({ type: 'Text', text: /Queued as task/ })).toBeUndefined()
   await ui.unmount()
+})
+
+// Main.log's conversation as the 0.4.0 reader sends it: oldest first, turns counted in its window.
+function day(now = new Date()) {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+const TODAY = day()
+const EARLIER = TODAY.endsWith('-01-05') ? `${TODAY.slice(0, 4)}-01-06` : `${TODAY.slice(0, 4)}-01-05`
+const EARLIER_LABEL = EARLIER.endsWith('-06') ? 'Jan 6' : 'Jan 5'
+const LONG = `Reading the parser module first. ${'It handles nested quotes and escapes. '.repeat(10)}The end of the thought.`
+const CONVERSATION = [
+  { kind: 'turn', turn: 1, at: '09:00:00', date: EARLIER, text: null, start: 'send', task: '8288a030' },
+  { kind: 'send', turn: 1, at: '09:00:00', date: EARLIER, text: 'Review the parser' },
+  { kind: 'text', turn: 1, at: '09:01:00', date: EARLIER, text: 'Looking at it now' },
+  { kind: 'reply', turn: 1, at: '09:05:00', date: EARLIER, text: 'Older answer', latest: false },
+  { kind: 'event', turn: 1, at: '09:06:00', date: EARLIER, text: null, label: 'stopped' },
+  { kind: 'turn', turn: 2, at: '10:00:00', date: EARLIER, text: null, start: 'self_woken', task: 'abcd1234', continues: null },
+  { kind: 'text', turn: 2, at: '10:00:05', date: EARLIER, text: 'Quiet background check' },
+  { kind: 'turn', turn: 3, at: '14:02:00', date: TODAY, text: null, start: 'self_woken', task: 'ef015678', continues: '8288a030' },
+  { kind: 'text', turn: 3, at: '14:02:10', date: TODAY, text: LONG },
+  { kind: 'steer', turn: 3, at: '14:03:00', date: TODAY, text: `${PANE_PREFIX}also the docs` },
+  { kind: 'to_session', turn: 3, at: '14:04:00', date: TODAY, text: 'status: parser reviewed', to: 'session', tag: 'T-9' },
+  { kind: 'event', turn: 3, at: '14:04:30', date: TODAY, text: 'agent: lost on restart', label: 'background lost' },
+  { kind: 'reply', turn: 3, at: '14:05:00', date: TODAY, text: null, latest: true },
+]
+// Drawn turns newest first, each under its divider: 0 divider, 1 latest reply, 2 event, 3 to_session,
+// 4 steer, 5 long text, 6 divider, 7 quiet text, 8 divider, 9 event, 10 older reply, 11 text, 12 send.
+function talker(name: string, extra: Record<string, unknown> = {}) {
+  return { ...row(name, 'manager-session'), status: 'idle', turn: null,
+    detail: { reply: 'Finished reply', reply_at: null, logs: ['[14:01:00] [T-3] [tool_use] Read({"file_path": "parser.py"})'],
+      note: null, conversation: CONVERSATION, ...extra } }
+}
+
+test('the conversation lists turns newest first under their dividers, older turns dimmed, on desktop and terminal', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout')] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ key: 'conv-toggle-scout' })).toBeUndefined()
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    expect((await ui.find({ key: 'conv-toggle-scout' }))?.props.label).toBe('▾ Conversation')
+    // Thirteen entries: the oldest send waits behind Show more.
+    expect(await ui.find({ type: 'Text', text: /^Review the parser$/ })).toBeUndefined()
+    await ui.press({ key: 'conv-more-scout' })
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    // Each turn under its divider, newest turn first, its items newest first.
+    const order = ['── self-woken · 14:02 · continues send 8288a030 ──', 'Latest reply', 'background lost · 14:04',
+      'pair → session · 14:04', 'you (pane) · steer · 14:03', 'pair · 14:02',
+      `── self-woken · ${EARLIER_LABEL} 10:00 ──`, `pair · ${EARLIER_LABEL} 10:00`,
+      `── turn · ${EARLIER_LABEL} 09:00 · send 8288a030 ──`, `stopped · ${EARLIER_LABEL} 09:06`, `reply · ${EARLIER_LABEL} 09:05`,
+      `pair · ${EARLIER_LABEL} 09:01`, `manager · ${EARLIER_LABEL} 09:00`]
+    for (const label of order) expect(texts).toContain(label)
+    expect(order.map(label => texts.indexOf(label))).toEqual(order.map(label => texts.indexOf(label)).slice().sort((a, b) => a - b))
+    // The pane's prefix is the author, not the words.
+    expect(texts).toContain('also the docs')
+    expect(texts.some(item => item.includes(PANE_PREFIX))).toBe(false)
+    // The newest turn reads plainly; older turns are dimmed.
+    expect((await ui.find({ type: 'Text', text: /^also the docs$/ }))?.props.dimColor).toBe(false)
+    expect((await ui.find({ type: 'Text', text: /^Older answer$/ }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ type: 'Text', text: /^Review the parser$/ }))?.props.dimColor).toBe(true)
+    // Events take a warning or error colour, dimmed when their turn is over.
+    const lost = await ui.find({ type: 'Text', text: /^background lost/ })
+    expect(lost?.props.color).toBe('warning')
+    expect(lost?.props.dimColor).toBe(false)
+    expect((await ui.find({ type: 'Text', text: /^stopped · / }))?.props.dimColor).toBe(true)
+    // The latest reply is open, as the old block drew it.
+    if (surface === 'desktop') expect((await ui.find({ key: 'reply-scout' }))?.props.text).toBe('Finished reply')
+    else expect((await ui.find({ type: 'Text', text: /^Finished reply$/ }))?.text).toBe('Finished reply')
+    await ui.press({ key: 'conv-more-scout' })
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('a self-woken divider without a continued send, an event in error colour, and the date only off today', async () => {
+  const today = '2026-12-11'
+  expect(dividerLine({ kind: 'turn', turn: 1, at: '14:02:03', date: today, text: null, start: 'send', task: '8288a030' }, today))
+    .toBe('── turn · 14:02 · send 8288a030 ──')
+  expect(dividerLine({ kind: 'turn', turn: 1, at: '14:02:03', date: '2026-12-09', text: null, start: 'self_woken', task: 'ab', continues: null }, today))
+    .toBe('── self-woken · Dec 9 14:02 ──')
+  expect(dividerLine({ kind: 'turn', turn: 1, at: null, date: null, text: null, start: 'self_woken', continues: '8288a030' }, today))
+    .toBe('── self-woken · continues send 8288a030 ──')
+  expect(itemWhen({ at: '23:59:00', date: '2025-12-31' }, today)).toBe('Dec 31 2025 23:59')
+  expect(itemWhen({ at: '08:00:00', date: null }, today)).toBe('08:00')
+})
+
+test('the latest reply folds and unfolds; a long item opens on click; a message to a session opens its call', async ($, on) => {
+  const clock = base(on)
+  const requests = reader(on, request => request.tool ? { tool: { input: '{"to": "uds:x", "message": "status"}', language: 'json' } }
+    : { rows: [talker('scout', { reply: Array.from({ length: 20 }, (_, i) => `reply line ${i}`).join('\n') })] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'detail-scout' })
+  await clock.advance(1)
+  expect((await ui.find({ key: 'reply-scout' }))?.props.text).not.toContain('reply line 19')
+  expect(await ui.find({ key: 'reply-more-scout' })).toBeDefined()
+  await ui.press({ key: 'conv-item-scout-1' })
+  expect(await ui.find({ key: 'reply-scout' })).toBeUndefined()
+  expect(await ui.find({ key: 'reply-more-scout' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^reply line 0/ }))?.text).toBe('reply line 0\nreply line 1\nreply line 2 …')
+  expect((await ui.find({ type: 'Text', text: /^Latest reply$/ }))?.text).toBe('Latest reply')
+  await ui.press({ key: 'conv-body-scout-1' })
+  expect((await ui.find({ key: 'reply-scout' }))?.props.text).toContain('reply line 11')
+  // A long item shows its first few lines until clicked.
+  const short = (await ui.find({ type: 'Text', text: /^Reading the parser/ }))?.text
+  expect(short?.endsWith('…')).toBe(true)
+  expect(short!.length).toBeLessThan(LONG.length)
+  await ui.press({ key: 'conv-item-scout-5' })
+  expect((await ui.find({ type: 'Text', text: /^Reading the parser/ }))?.text).toBe(LONG)
+  await ui.press({ key: 'conv-item-scout-5' })
+  expect((await ui.find({ type: 'Text', text: /^Reading the parser/ }))?.text).toBe(short)
+  // A short item has nothing to open: no button.
+  expect(await ui.find({ key: 'conv-item-scout-4' })).toBeUndefined()
+  await ui.press({ key: 'conv-item-scout-3' })
+  expect(requests.at(-1)?.tool).toEqual({ pair: 'scout', tag: 'T-9' })
+  expect((await ui.find({ type: 'Code' }))?.props.source).toBe('{"to": "uds:x", "message": "status"}')
+  await ui.press({ key: 'conv-item-scout-3' })
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
+  await ui.press({ key: 'conv-item-scout-1' })
+  expect(await ui.find({ key: 'reply-scout' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Messages hides the narration and events, drops a divider left empty, and is kept per pair', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout'), talker('helper')] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await ui.press({ key: 'detail-helper' })
+    await clock.advance(1)
+    if (surface === 'desktop') {
+      expect((await ui.find({ key: 'conv-all-scout' }))?.props.dimColor).toBe(false)
+      expect((await ui.find({ key: 'conv-messages-scout' }))?.props.dimColor).toBe(true)
+      await ui.press({ key: 'conv-messages-scout' })
+    }
+    // The switch outlives a remount and the card's closing; the terminal sees the desktop's choice.
+    await ui.press({ key: 'detail-scout' })
+    await ui.press({ key: 'detail-scout' })
+    expect((await ui.find({ key: 'conv-all-scout' }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ key: 'conv-messages-scout' }))?.props.dimColor).toBe(false)
+    const scout = await ui.find({ key: 'row-scout' })
+    const helper = await ui.find({ key: 'row-helper' })
+    const shown = JSON.stringify(scout)
+    for (const gone of ['Looking at it now', 'Reading the parser', 'stopped · ', 'background lost', 'Quiet background check', '── self-woken · Jan'])
+      expect(shown).not.toContain(gone)
+    for (const kept of ['Latest reply', 'Older answer', 'also the docs', 'status: parser reviewed', 'Review the parser',
+      '── self-woken · 14:02 · continues send 8288a030 ──', '── turn · '])
+      expect(shown).toContain(kept)
+    // The other pair keeps All.
+    expect(JSON.stringify(helper)).toContain('Looking at it now')
+    expect((await ui.find({ key: 'conv-all-helper' }))?.props.dimColor).toBe(false)
+    if (surface === 'terminal') {
+      await ui.press({ key: 'conv-all-scout' })
+      expect(JSON.stringify(await ui.find({ key: 'row-scout' }))).toContain('Looking at it now')
+    }
+    await ui.press({ key: 'detail-scout' })
+    await ui.press({ key: 'detail-helper' })
+    await ui.unmount()
+  }
+})
+
+test('Tool activity starts folded with its count; Sub-agents opens while one runs, and picking one opens its calls', async ($, on) => {
+  const clock = base(on)
+  let running = false
+  const requests = reader(on, request => {
+    const focused = request.focus?.scout === 8
+    return { rows: [talker('scout', {
+      logs: focused ? ['[20:41:27] [toolu_01X] [tool_use] Bash({"command": "ls"})']
+        : ['[20:20:00] [T-1] [tool_use] Read({"file_path": "a.py"})', '[20:20:01] [T-1] [tool_result] exit 0 ok',
+          '[20:20:02] [T-2] [tool_result ERR] exit 1 boom'],
+      subagents: [{ id: 8, type: 'docs-writer', description: 'Condense the plan', status: running ? 'running' : 'done', at: '20:22' }],
+      ...(focused ? { focus: { id: 8, type: 'docs-writer', description: 'Condense the plan', status: 'running' } } : {}) })] }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    running = false
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    // The quiet success is not counted: it repeats its call.
+    expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▸ Tool activity (2)')
+    expect(await ui.find({ type: 'Text', text: /file_path/ })).toBeUndefined()
+    expect((await ui.find({ key: 'subs-toggle-scout' }))?.props.label).toBe('▸ Sub-agents (1)')
+    expect(await ui.find({ type: 'Text', text: /#8 docs-writer/ })).toBeUndefined()
+    await ui.press({ key: 'tools-toggle-scout' })
+    expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▾ Tool activity (2)')
+    expect((await ui.find({ type: 'Text', text: /file_path/ }))?.text).toContain('a.py')
+    await ui.press({ key: 'tools-toggle-scout' })
+    running = true
+    await clock.advance(5000)
+    expect((await ui.find({ key: 'subs-toggle-scout' }))?.props.label).toBe('▾ Sub-agents (1)')
+    await ui.press({ key: 'sub-scout-8' })
+    await clock.advance(1)
+    expect(requests.at(-1)?.focus).toEqual({ scout: 8 })
+    expect((await ui.find({ type: 'Text', text: /Activity · #8/ }))?.text).toBe('▾ Activity · #8 docs-writer · live')
+    expect((await ui.find({ type: 'Text', text: /"command": "ls"/ }))?.text).toBeDefined()
+    expect(await ui.find({ key: 'unfocus-scout' })).toBeDefined()
+    await ui.press({ key: 'sub-scout-8' })
+    await clock.advance(1)
+    expect(requests.at(-1)?.focus).toEqual({})
+    // Back on the pair's own calls, the section stays open.
+    expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▾ Tool activity (2)')
+    await ui.press({ key: 'tools-toggle-scout' })
+    if (surface === 'terminal') {
+      // The person's choice beats the running default.
+      await ui.press({ key: 'subs-toggle-scout' })
+      expect(await ui.find({ type: 'Text', text: /#8 docs-writer/ })).toBeUndefined()
+      expect((await ui.find({ key: 'subs-toggle-scout' }))?.props.label).toBe('▸ Sub-agents (1)')
+    }
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('without conversation items (an older reader, an unreadable log) the latest reply stands alone', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout', { conversation: undefined, note: 'Reply over the read limit' }),
+    talker('helper', { conversation: [] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    for (const name of ['scout', 'helper']) {
+      await ui.press({ key: `detail-${name}` })
+      await clock.advance(1)
+      const card = JSON.stringify(await ui.find({ key: `row-${name}` }))
+      expect(card).toContain('Latest reply')
+      expect(card).toContain('Finished reply')
+      expect(card).not.toContain('──')
+      expect(card).not.toContain('No messages yet')
+      expect(await ui.find({ key: `conv-more-${name}` })).toBeUndefined()
+      await ui.press({ key: `detail-${name}` })
+    }
+    await ui.press({ key: 'detail-scout' })
+    expect((await ui.find({ type: 'Text', text: /^Reply over the read limit$/ }))?.props.dimColor).toBe(true)
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('a long conversation shows its newest twelve entries until asked for more', async ($, on) => {
+  const clock = base(on)
+  const many = Array.from({ length: 20 }, (_, i) => ({ kind: 'text', turn: 1, at: `12:${String(i).padStart(2, '0')}:00`, date: null, text: `note ${i}` }))
+  reader(on, () => ({ rows: [talker('scout', { conversation: [{ kind: 'turn', turn: 1, at: '12:00:00', date: null, text: null, start: 'send', task: 'aa' }, ...many,
+    { kind: 'reply', turn: 1, at: null, date: null, text: null, latest: true }] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'detail-scout' })
+  await clock.advance(1)
+  // The divider heads its turn; the cut counts it.
+  const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+  expect(texts.indexOf('── turn · 12:00 · send aa ──')).toBeLessThan(texts.indexOf('Latest reply'))
+  expect(texts.indexOf('Latest reply')).toBeLessThan(texts.indexOf('note 19'))
+  expect((await ui.findAll({ type: 'Text', text: /^note \d+$/ })).map(item => item.text)[0]).toBe('note 19')
+  expect(await ui.findAll({ type: 'Text', text: /^note \d+$/ })).toHaveLength(10)
+  expect((await ui.find({ key: 'conv-more-scout' }))?.props.label).toBe('Show 10 more')
+  await ui.press({ key: 'conv-more-scout' })
+  expect(await ui.findAll({ type: 'Text', text: /^note \d+$/ })).toHaveLength(20)
+  expect((await ui.find({ type: 'Text', text: /^── turn/ }))?.text).toBe('── turn · 12:00 · send aa ──')
+  await ui.press({ key: 'conv-toggle-scout' })
+  expect(await ui.find({ type: 'Text', text: /^note \d+$/ })).toBeUndefined()
+  expect(await ui.find({ key: 'conv-messages-scout' })).toBeUndefined()
+  await ui.unmount()
+})
+
+// 0.4.0: a queued send's Edit and Cancel (claude-squared 0.26's pair_queue).
+const QTASK = '1a2b3c4d-0000-4000-8000-000000000001'
+const MTASK = '5e6f7a8b-0000-4000-8000-000000000002'
+const PAIR_TOOLS = [{ name: 'mcp__pair__pair_send_async', description: '', mcp: true },
+  { name: 'mcp__pair__pair_queue', description: '', mcp: true }]
+// pair_queue's replies as server.py words them (claude-squared 0.26, tests/test_pair_queue.py).
+function edited(task: string, pair = 'scout') {
+  return `Edited queued send ${task} for '${pair}' (edit 1): it delivers the new text when it takes the pair's lock; `
+    + 'the task record keeps the original.'
+}
+function cancelled(task: string, pair = 'scout') {
+  return `Cancelled queued send ${task} for '${pair}': it will not be delivered; its task reads stopped (cancelled while queued).`
+}
+// A PairError as FastMCP returns it: an error result.
+function refusal(message: string) {
+  return { content: [{ type: 'text', text: `Error calling tool 'pair_queue': ${message}` }], isError: true }
+}
+function waiting(name = 'scout') {
+  return { ...row(name, 'manager-session'), status: 'queued', turn: null, queued_count: 2, queued: [
+    { task_id: QTASK, preview: `${PANE_PREFIX}Check the parser / and then…`, at: null },
+    { task_id: MTASK, preview: 'Manager work', at: null }] }
+}
+const notes = (session: any) => session.appended().map((item: any) => (item.message.content[0] as any).text)
+
+test('Edit opens the send box on the full text without the pane prefix; Save replaces it through pair_queue, always as from the user', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  const full = 'Check the parser\nand then the lexer, in full this time'
+  const requests = reader(on, request => request.queued
+    ? { queued: { message: request.queued.task_id === QTASK ? `${PANE_PREFIX}${full}` : 'Manager work in full', note: null } }
+    : { rows: [waiting()] })
+  const snapshots = () => requests.filter(request => !request.queued).length
+  const calls: any[] = []
+  on('mcp.call', async (_, e) => {
+    calls.push(e)
+    await clock.sleep(1000)
+    return { value: text(edited(String(e.args.task_id))) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^queued \(2\)/ }))?.text).toBe('queued (2): you (pane): Check the parser / and then…')
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(requests.filter(request => request.queued)).toEqual([{ queued: { pair: 'scout', task_id: QTASK } }])
+  // The whole text, not the cut preview, and without the prefix.
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe(full)
+  expect((await ui.find({ type: 'Text', text: /^Editing queued send/ }))?.text).toBe('Editing queued send 1a2b3c4d')
+  expect((await ui.find({ key: 'message-scout' }))?.props.label).toBe('Cancel editing')
+  expect(await ui.find({ key: 'send-scout' })).toBeUndefined()
+  const before = snapshots()
+  await ui.input({ key: `edit-scout-${QTASK}`, text: '  Check the lexer only  ' })
+  expect((await ui.find({ type: 'Text', text: /^Updating queued send/ }))?.text).toBe('Updating queued send 1a2b3c4d…')
+  await ui.input({ key: `edit-scout-${QTASK}`, text: 'Check the lexer only' }) // in flight: ignored
+  await clock.advance(1000)
+  await clock.advance(1)
+  expect(calls).toEqual([{ server: 'pair', tool: 'pair_queue',
+    args: { name: 'scout', task_id: QTASK, message: `${PANE_PREFIX}Check the lexer only` } }])
+  expect((await ui.find({ type: 'Text', text: /^Queued send 1a2b3c4d/ }))?.text).toBe('Queued send 1a2b3c4d edited')
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ key: 'message-scout' }))?.props.label).toBe('Message')
+  expect(notes(session)).toEqual([`The user edited queued send ${QTASK} to scout in the Pairs pane: «Check the lexer only». `
+    + `It keeps its task id; pair_poll('${QTASK}') as before.`])
+  expect(snapshots()).toBeGreaterThan(before)
+  // The manager's send had no prefix; the edited words are the user's and get one.
+  await ui.press({ key: `queue-edit-scout-${MTASK}` })
+  expect((await ui.find({ key: `edit-scout-${MTASK}` }))?.props.value).toBe('Manager work in full')
+  // Cancel editing leaves the send alone, and the box is a plain send box again.
+  await ui.press({ key: 'message-scout' })
+  expect(await ui.find({ key: `edit-scout-${MTASK}` })).toBeUndefined()
+  await ui.press({ key: 'message-scout' })
+  expect(await ui.find({ key: 'send-scout' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Editing queued send/ })).toBeUndefined()
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-scout-${MTASK}` })
+  await ui.input({ key: `edit-scout-${MTASK}`, text: 'Manager work, shorter' })
+  await clock.advance(1000)
+  expect(calls.at(-1)?.args).toEqual({ name: 'scout', task_id: MTASK, message: `${PANE_PREFIX}Manager work, shorter` })
+  expect(calls).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('Edit of a send whose full text cannot be read says why and prefills nothing', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  let answer: any = { queued: { message: null, note: 'its text is over the 64 KiB the pane reads' } }
+  reader(on, request => request.queued ? answer : { rows: [waiting()] })
+  const calls: any[] = []
+  on('mcp.call', (_, e) => { calls.push(e); return { value: text('edited') } })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text)
+    .toBe("Can't edit queued send 1a2b3c4d: its text is over the 64 KiB the pane reads.")
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(await ui.find({ key: 'send-scout' })).toBeUndefined()
+  answer = { queued: { message: null, note: 'it was already delivered' } }
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text).toBe("Can't edit queued send 1a2b3c4d: it was already delivered.")
+  answer = { rows: [] } // an older reader that knows no such request
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text).toBe("Can't edit queued send 1a2b3c4d: its text could not be read.")
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(calls).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('Cancel arms a confirm that lapses in 3 s; a confirmed cancel drops the send, once, and tells the manager', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, () => ({ rows: [waiting()] }))
+  const calls: any[] = []
+  on('mcp.call', async (_, e) => {
+    calls.push(e)
+    await clock.sleep(1000)
+    return { value: text(cancelled(QTASK)) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const cancel = `queue-cancel-scout-${QTASK}`
+  await ui.press({ key: cancel })
+  expect((await ui.find({ key: cancel }))?.props.label).toBe('Confirm cancel')
+  expect((await ui.find({ type: 'Text', text: /^Confirm within 3 s/ }))?.text)
+    .toBe('Confirm within 3 s to drop queued send 1a2b3c4d; the task ends stopped.')
+  await clock.advance(3000)
+  expect((await ui.find({ key: cancel }))?.props.label).toBe('Cancel')
+  expect(await ui.find({ type: 'Text', text: /^Confirm within/ })).toBeUndefined()
+  expect(calls).toHaveLength(0)
+  // Arming another send disarms the first.
+  await ui.press({ key: cancel })
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  expect((await ui.find({ key: cancel }))?.props.label).toBe('Cancel')
+  expect((await ui.find({ key: `queue-cancel-scout-${MTASK}` }))?.props.label).toBe('Confirm cancel')
+  await ui.press({ key: cancel })
+  await ui.press({ key: cancel })
+  await ui.press({ key: cancel }) // in flight: ignored, and not a new arm
+  await ui.press({ key: `queue-edit-scout-${QTASK}` }) // nor an edit of the same send
+  expect(calls).toEqual([{ server: 'pair', tool: 'pair_queue', args: { name: 'scout', task_id: QTASK, cancel: true } }])
+  await clock.advance(1000)
+  expect(calls).toHaveLength(1)
+  expect((await ui.find({ type: 'Text', text: /^Queued send 1a2b3c4d/ }))?.text).toBe('Queued send 1a2b3c4d cancelled')
+  expect((await ui.find({ key: cancel }))?.props.label).toBe('Cancel')
+  expect(notes(session)).toEqual([`The user cancelled queued send ${QTASK} to scout in the Pairs pane (the task ends stopped).`])
+  await ui.unmount()
+})
+
+test('a send already delivered is not changed: an outcome line and no note', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [waiting()] })
+  on('mcp.call', () => ({ value: refusal(`Task ${QTASK} was already delivered at 14:02:11; use pair_send_async('scout', ...) `
+    + '— it joins the running turn by default.') }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Not changed/ }))?.text).toBe('Not changed: 1a2b3c4d was already delivered')
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await ui.input({ key: `edit-scout-${QTASK}`, text: 'Check the lexer' })
+  expect((await ui.find({ type: 'Text', text: /^Not changed/ }))?.text).toBe('Not changed: 1a2b3c4d was already delivered')
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(session.appended()).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('an older server: a tool list without pair_queue hides the buttons; else the first Edit or Cancel click asks the server', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  let tools: any[] = [{ name: 'mcp__pair__pair_send_async', description: '', mcp: true }]
+  on('tool.list', () => ({ value: tools }))
+  const requests = reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [waiting()] })
+  let answer: any = new Error("Unknown tool: 'pair_queue'")
+  const calls: any[] = []
+  on('mcp.call', (_, e) => { calls.push(e); return answer instanceof Error ? { deny: answer.message } : { value: answer } })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // The list names the pair server's tools but not pair_queue.
+  expect((await ui.find({ type: 'Text', text: /^queued \(2\)/ }))?.text).toBe('queued (2): you (pane): Check the parser / and then…')
+  expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeUndefined()
+  expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeUndefined()
+  // The tool appears (an upgraded server): the buttons come back at the next listing.
+  tools = PAIR_TOOLS
+  await clock.advance(30000)
+  expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeDefined()
+  await ui.unmount()
+  // A new session whose tool list names no pair tool (a renamed server) can't
+  // tell: the buttons show, and the first click asks the server, which lists only.
+  await $.session.end({ reason: 'clear', sessionId: 'manager-session' } as any)
+  tools = []
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(calls).toEqual([{ server: 'pair', tool: 'pair_queue', args: { name: 'scout' } }])
+  expect(requests.filter(request => request.queued)).toEqual([])
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /needs claude-squared/ }))?.text).toBe('Editing queued sends needs claude-squared 0.26')
+  expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeUndefined()
+  expect(await ui.find({ key: `queue-cancel-scout-${MTASK}` })).toBeUndefined()
+  await clock.advance(5000)
+  expect(await ui.find({ key: `queue-edit-scout-${MTASK}` })).toBeUndefined()
+  // Ten minutes on, the pane asks again: this time the server has it.
+  await clock.advance(10 * 60 * 1000)
+  expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeDefined()
+  answer = text(`Queued sends for 'scout' (1, not yet delivered; each is delivered when it takes the pair's lock, roughly in `
+    + `this order):\n- ${QTASK} | age 5s | owner this process | editable | edits 0 | Check the parser\n`
+    + `Edit: pair_queue('scout', task_id, message='...'). Cancel: pair_queue('scout', task_id, cancel=True).`)
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  expect(calls.at(-1)).toEqual({ server: 'pair', tool: 'pair_queue', args: { name: 'scout' } })
+  expect((await ui.find({ key: `queue-cancel-scout-${QTASK}` }))?.props.label).toBe('Confirm cancel')
+  answer = text(cancelled(QTASK))
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  expect(calls.at(-1)?.args).toEqual({ name: 'scout', task_id: QTASK, cancel: true })
+  // Settled: a later click asks no more.
+  const count = calls.length
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  expect(calls).toHaveLength(count)
+  expect(session.appended()).toHaveLength(1)
+  await ui.unmount()
+  // The same refusal as an error result reads the same.
+  expect(queueOutcome("Unknown tool: 'pair_queue'", false, 'edit', QTASK).kind).toBe('unsupported')
+})
+
+test('Edit and Cancel on a pair another session manages warn, and the note says it was likely that session\'s send', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, request => request.queued ? { queued: { message: 'Their work', note: null } } : { rows: [
+    { ...waiting('reviewer'), watches: row('reviewer', 'another-session').watches }, waiting('scout')] })
+  on('mcp.call', (_, e) => ({ value: text(e.args.cancel ? cancelled(String(e.args.task_id), 'reviewer') : edited(String(e.args.task_id), 'reviewer')) }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'all' })
+  await clock.advance(1)
+  // This session's own pair: no warning.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ type: 'Text', text: /likely its own/ })).toBeUndefined()
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-reviewer-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /likely its own/ }))?.text).toBe(FOREIGN_QUEUED)
+  expect(FOREIGN_QUEUED).toBe("Another session manages this pair, so this send is likely its own: editing or cancelling it "
+    + "changes that session's work, and its manager gets no note.")
+  await ui.input({ key: `edit-reviewer-${QTASK}`, text: 'My words now' })
+  await ui.press({ key: `queue-cancel-reviewer-${MTASK}` })
+  expect((await ui.find({ type: 'Text', text: /likely its own/ }))?.text).toBe(FOREIGN_QUEUED)
+  await ui.press({ key: `queue-cancel-reviewer-${MTASK}` })
+  expect(notes(session)).toEqual([
+    `The user edited queued send ${QTASK} to reviewer in the Pairs pane: «My words now». `
+    + "The pair is managed by another session, so this was likely that session's send, not yours. It keeps its task id.",
+    `The user cancelled queued send ${MTASK} to reviewer in the Pairs pane (the task ends stopped). `
+    + "The pair is managed by another session, so this was likely that session's send, not yours."])
+  await ui.unmount()
+})
+
+// A reader whose queued-text reads take half a second.
+function slowReader(on: On, clock: any, rows: () => unknown[]) {
+  const requests: any[] = []
+  on('process.run', async (_, e) => {
+    const request = JSON.parse(e.init?.stdin || '{}')
+    requests.push(request)
+    if (request.queued) await clock.sleep(500)
+    const data = request.queued ? { queued: { message: 'The full queued text', note: null } } : { rows: rows() }
+    return { value: { exitCode: 0, stdout: JSON.stringify(data), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  return requests
+}
+
+test('Edit waits for a send in flight; a send failing under an edit box keeps its text, and one that goes closes it', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  const busy = () => [{ ...row('scout', 'manager-session'), queued: [{ task_id: QTASK, preview: 'The full…', at: null }], queued_count: 1 }]
+  const requests = slowReader(on, clock, busy)
+  let fail = true
+  const calls: any[] = []
+  on('mcp.call', async (_, e) => {
+    calls.push(e)
+    await clock.sleep(1000)
+    return { value: fail ? { content: [{ type: 'text', text: 'Unknown pair: scout' }], isError: true } : text(steeredReply('6f1e2d3c')) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A send in flight: Edit waits.
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'Steer this' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /still being sent/ }))?.text).toBe('A message to scout is still being sent; edit once it is done.')
+  expect(requests.filter(request => request.queued)).toHaveLength(0)
+  await clock.advance(1000)
+  // An edit read that started first opens under a send that then fails: the edit keeps its text.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await ui.input({ key: 'send-scout', text: 'Steer this' })
+  await clock.advance(500)
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('The full queued text')
+  await clock.advance(500)
+  expect((await ui.find({ type: 'Text', text: /^Unknown pair/ }))?.props.color).toBe('error')
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('The full queued text')
+  await ui.press({ key: 'message-scout' })
+  // The same race with a send that goes: the edit closes with the box.
+  fail = false
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await ui.input({ key: 'send-scout', text: 'Steer this' })
+  await clock.advance(500)
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeDefined()
+  await clock.advance(500)
+  expect((await ui.find({ type: 'Text', text: /^Steered/ }))?.text).toBe('Steered into the running turn · task 6f1e2d3c')
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ key: `queue-edit-scout-${QTASK}` }))?.props.label).toBe('Edit')
+  expect((await ui.find({ key: 'message-scout' }))?.props.label).toBe('Message')
+  expect(calls.filter(call => call.tool === 'pair_queue')).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('Cancel message while an Edit is still reading keeps the edit box from opening', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  slowReader(on, clock, () => [waiting()])
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Reading queued send/ }))?.text).toBe('Reading queued send 1a2b3c4d…')
+  await ui.press({ key: 'message-scout' })
+  await clock.advance(500)
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Reading queued send/ })).toBeUndefined()
+  expect((await ui.find({ key: 'message-scout' }))?.props.label).toBe('Message')
+  // Edit then works as before.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  await clock.advance(500)
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('The full queued text')
+  await ui.unmount()
+})
+
+test('a cancel finishing after the session ended writes no outcome and no note', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, () => ({ rows: [waiting()] }))
+  on('mcp.call', async () => {
+    await clock.sleep(1000)
+    return { value: text(cancelled(QTASK)) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  await ui.press({ key: `queue-cancel-scout-${QTASK}` })
+  await $.session.end({ reason: 'clear', sessionId: 'manager-session' } as any)
+  await clock.advance(1000)
+  expect(session.appended()).toHaveLength(0)
+  expect(await ui.find({ type: 'Text', text: /cancelled/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('pair_queue replies classify as edited, cancelled, already delivered, unsupported or the error line', async () => {
+  expect(queueOutcome(edited(QTASK), true, 'edit', QTASK)).toEqual({ kind: 'edited', line: 'Queued send 1a2b3c4d edited' })
+  expect(queueOutcome(cancelled(QTASK), true, 'cancel', QTASK)).toEqual({ kind: 'cancelled', line: 'Queued send 1a2b3c4d cancelled' })
+  // Success is the call's ok: a reworded or empty reply is done, with the pane's own line.
+  expect(queueOutcome('Done: the send now reads the new text.', true, 'edit', QTASK)).toEqual({ kind: 'edited', line: 'Queued send 1a2b3c4d edited' })
+  expect(queueOutcome('', true, 'cancel', QTASK)).toEqual({ kind: 'cancelled', line: 'Queued send 1a2b3c4d cancelled' })
+  const delivered = `Task ${QTASK} was already delivered at 14:02:11; use pair_send_async('scout', ...) — it joins the running turn by default.`
+  for (const action of ['edit', 'cancel'] as const) {
+    expect(queueOutcome(refusal(delivered).content[0]!.text, false, action, QTASK))
+      .toEqual({ kind: 'delivered', line: 'Not changed: 1a2b3c4d was already delivered' })
+    expect(queueOutcome(delivered, false, action, QTASK).kind).toBe('delivered') // a rejected call's message
+  }
+  const refusals: [string, string][] = [
+    [`Task ${QTASK} was already cancelled at 14:03:00.`, 'Not changed: 1a2b3c4d was already cancelled'],
+    [`Task ${QTASK} already finished (stopped); there is nothing queued to change.`, 'Not changed: 1a2b3c4d already finished (stopped)'],
+    [`Task ${QTASK} is not an editable send: compaction, self-woken, or queued by a server from before pair_queue — restart that server.`,
+      "Not changed: 1a2b3c4d can't be edited (a compaction, a self-woken turn, or queued by an older server)"],
+    [`Task ${QTASK}'s MCP server (pid 4242) has exited; the send was never delivered and will read NOT DELIVERED. Send it again instead.`,
+      "Not changed: 1a2b3c4d's server (pid 4242) has exited; it will not be delivered, so send it again"],
+    [`No queued send ${QTASK}; a steer has no task of its own — it joined the running turn.`, 'Not changed: no queued send 1a2b3c4d'],
+    [`Task ${QTASK} belongs to pair 'builder', not 'scout'.`, 'Not changed: 1a2b3c4d belongs to pair builder'],
+    ["Pair 'scout' is busy: a stop or a delivery holds its queue lock. Try again.", 'Not changed: a stop or a delivery holds the queue; try 1a2b3c4d again'],
+    ['The new message must not be empty; to drop the send use cancel=True.', 'The new message must not be empty; to drop the send use cancel=True.'],
+  ]
+  for (const [message, line] of refusals) {
+    expect(queueOutcome(refusal(message).content[0]!.text, false, 'edit', QTASK)).toEqual({ kind: 'error', line })
+  }
+  for (const reply of ["Unknown tool: 'pair_queue'", "Error calling tool 'pair_queue': Unknown tool: 'pair_queue'",
+    'MCP error -32602: Tool pair_queue not found', 'No such tool: pair_queue']) {
+    expect(queueOutcome(reply, false, 'cancel', QTASK)).toEqual({ kind: 'unsupported', line: 'Editing queued sends needs claude-squared 0.26' })
+  }
+  expect(queueOutcome('Unknown pair: scout\nPairs: builder, reviewer', false, 'edit', QTASK))
+    .toEqual({ kind: 'error', line: 'Unknown pair: scout' })
+  expect(queueOutcome('', false, 'cancel', QTASK)).toEqual({ kind: 'error', line: 'The call failed.' })
+  expect(queueNote('scout', QTASK, 'edit', 'x'.repeat(600))).toContain(`«${'x'.repeat(499)}…»`)
+})
+
+// Queue after this turn: pair_send_async with steer=False, beside Send (steer=True).
+test('Queue after this turn shows only while the pair is busy, and not while editing a queued send', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [
+    { ...row('scout', 'manager-session'), queued: [{ task_id: QTASK, preview: 'Check the parser', at: null }], queued_count: 1 },
+    { ...row('resting', 'manager-session'), status: 'idle', turn: null }, waiting('waiter')] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  const button = await ui.find({ key: 'queue-after-scout' })
+  expect(button?.props.label).toBe('Queue after this turn')
+  expect(button?.props.dimColor).toBe(true)
+  await ui.press({ key: 'message-resting' })
+  expect(await ui.find({ key: 'send-resting' })).toBeDefined()
+  expect(await ui.find({ key: 'queue-after-resting' })).toBeUndefined()
+  await ui.press({ key: 'message-waiter' })
+  expect(await ui.find({ key: 'queue-after-waiter' })).toBeUndefined()
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeDefined()
+  expect(await ui.find({ key: 'queue-after-scout' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Queue after this turn sends steer false, refuses empty text, takes one call per pair at a time and tells the manager', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  const requests = reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
+  const snapshots = () => requests.length
+  const calls: any[] = []
+  on('mcp.call', async (_, e) => {
+    calls.push(e)
+    await clock.sleep(1000)
+    return { value: text(e.args.steer ? steeredReply('6f1e2d3c') : `Async task: ${QTASK}\nscout: claude-opus-5-5; auto-watch hook armed`) }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect((await ui.find({ type: 'Text', text: /nothing was sent/ }))?.text).toBe('Type a message first; nothing was sent.')
+  await ui.input({ key: 'send-scout', text: '   ', kind: 'change' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect(calls).toHaveLength(0)
+  // A Send in flight: a Queue click is ignored.
+  await ui.input({ key: 'send-scout', text: 'Steer this in', kind: 'change' })
+  await ui.input({ key: 'send-scout', text: 'Steer this in' })
+  await ui.press({ key: 'queue-after-scout' })
+  await clock.advance(1000)
+  expect(calls).toEqual([{ server: 'pair', tool: 'pair_send_async',
+    args: { name: 'scout', message: `${PANE_PREFIX}Steer this in`, steer: true } }])
+  expect((await ui.find({ type: 'Text', text: /^Steered/ }))?.text).toBe('Steered into the running turn · task 6f1e2d3c')
+  // Queue after this turn: steer=False, and a second click or an Enter in flight is ignored.
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'After this, update the docs', kind: 'change' })
+  const before = snapshots()
+  await ui.press({ key: 'queue-after-scout' })
+  expect((await ui.find({ type: 'Text', text: /^Sending/ }))?.text).toBe('Sending…')
+  await ui.press({ key: 'queue-after-scout' })
+  await ui.input({ key: 'send-scout', text: 'After this, update the docs' })
+  await clock.advance(1000)
+  await clock.advance(1)
+  expect(calls.slice(1)).toEqual([{ server: 'pair', tool: 'pair_send_async',
+    args: { name: 'scout', message: `${PANE_PREFIX}After this, update the docs`, steer: false } }])
+  expect((await ui.find({ type: 'Text', text: /^Queued after/ }))?.text).toBe('Queued after the current turn as task 1a2b3c4d')
+  expect(await ui.find({ key: 'send-scout' })).toBeUndefined()
+  expect(snapshots()).toBeGreaterThan(before)
+  expect(notes(session)).toEqual([
+    'The user messaged pair scout from the Pairs pane: «Steer this in». '
+    + "It joined task 6f1e2d3c (the manager's send) as a follow-up; any watch on that task still applies.",
+    'The user messaged pair scout from the Pairs pane and chose to queue it after the current turn: «After this, update the docs». '
+    + `Queued as task ${QTASK}. pair_poll('${QTASK}') for its reply (the auto-watch hook reports it if this session has one).`])
+  // The box opens empty again: the queued text went with it.
+  await ui.press({ key: 'message-scout' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect(calls).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('a Queue after this turn the server refuses shows the error, keeps the text and tells no one', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  reader(on, () => ({ rows: [row('scout', 'manager-session')] }))
+  let answer: any = { content: [{ type: 'text', text: 'Unknown pair: scout' }], isError: true }
+  const calls: any[] = []
+  on('mcp.call', (_, e) => { calls.push(e); return answer instanceof Error ? { deny: answer.message } : { value: answer } })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'message-scout' })
+  await ui.input({ key: 'send-scout', text: 'Later, please', kind: 'change' })
+  await ui.press({ key: 'queue-after-scout' })
+  expect((await ui.find({ type: 'Text', text: /^Unknown pair/ }))?.props.color).toBe('error')
+  expect((await ui.find({ key: 'send-scout' }))?.props.value).toBe('Later, please')
+  answer = new Error('MCP server "pair" is not connected')
+  await ui.press({ key: 'queue-after-scout' }) // the kept text goes again
+  expect((await ui.find({ type: 'Text', text: /not connected/ }))?.props.color).toBe('error')
+  expect(calls.map(call => call.args)).toEqual([1, 2].map(() => ({ name: 'scout', message: `${PANE_PREFIX}Later, please`, steer: false })))
+  expect(session.appended()).toHaveLength(0)
+  expect(queueAfterLine('no handle here')).toBe('Sent; the reply named no task.')
+  expect(queueAfterNote('scout', 'x', 'no handle')).toBe(
+    'The user messaged pair scout from the Pairs pane and chose to queue it after the current turn: «x». The reply named no task.')
+  await ui.unmount()
+})
+
+test('a reader that marks queued sends editable shows Edit and Cancel only on those; an older reader on all', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  let editable: any = { [QTASK]: true, [MTASK]: false }
+  let answer: any = { queued: { message: null, note: "it can't be edited: its server has exited", editable: false } }
+  reader(on, request => request.queued ? answer : { rows: [{ ...waiting(), queued: waiting().queued.map(item =>
+    editable ? { ...item, editable: editable[item.task_id] } : item) }] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeDefined()
+  expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeDefined()
+  expect(await ui.find({ key: `queue-edit-scout-${MTASK}` })).toBeUndefined()
+  expect(await ui.find({ key: `queue-cancel-scout-${MTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^queued: Manager work$/ }))?.text).toBe('queued: Manager work')
+  // The full-text read says it can no longer change: no box, the reader's reason.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text).toBe("Can't edit queued send 1a2b3c4d: it can't be edited: its server has exited.")
+  answer = { queued: { message: 'Check the parser', note: null, editable: false } }
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text)
+    .toBe("Can't edit queued send 1a2b3c4d: it can no longer be edited (delivered, its server has exited, or it was queued by an older server).")
+  answer = { queued: { message: 'Check the parser', note: null, editable: true } }
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('Check the parser')
+  // An older reader sends no `editable`: every send with a task id has the buttons.
+  editable = null
+  await clock.advance(5000)
+  expect(await ui.find({ key: `queue-edit-scout-${MTASK}` })).toBeDefined()
+  await ui.unmount()
+})
+
+test('pair_queue changes in the conversation are quiet one-line events; a failed send is an error event', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout', { conversation: [
+    { kind: 'turn', turn: 1, at: '14:00:00', date: TODAY, text: null, start: 'send', task: '8288a030' },
+    { kind: 'send', turn: 1, at: '14:00:00', date: TODAY, text: 'Review the parser' },
+    { kind: 'event', turn: 1, at: '14:01:00', date: TODAY, text: 'Review the lexer instead', label: 'queued send edited', task: '1a2b3c4d' },
+    { kind: 'event', turn: 1, at: '14:02:00', date: TODAY, text: null, label: 'queued send cancelled', task: '5e6f7a8b' },
+    { kind: 'event', turn: 1, at: '14:03:00', date: TODAY, text: 'claude exited with code 1', label: 'failed' },
+    { kind: 'reply', turn: 1, at: '14:05:00', date: TODAY, text: null, latest: true }] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'desktop') {
+      await ui.press({ key: 'detail-scout' })
+      await clock.advance(1)
+    }
+    const edited = await ui.find({ type: 'Text', text: /^queued send 1a2b3c4d edited/ })
+    expect(edited?.text).toBe('queued send 1a2b3c4d edited: Review the lexer instead · 14:01')
+    expect(edited?.props.dimColor).toBe(true)
+    expect(edited?.props.color).toBeUndefined()
+    const dropped = await ui.find({ type: 'Text', text: /^queued send 5e6f7a8b/ })
+    expect(dropped?.text).toBe('queued send 5e6f7a8b cancelled · 14:02')
+    expect(dropped?.props.color).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /^failed · 14:03$/ }))?.props.color).toBe('error')
+    expect((await ui.find({ type: 'Text', text: /^claude exited with code 1$/ }))?.text).toBeDefined()
+    // Bookkeeping, not messages: Messages leaves them out.
+    await ui.press({ key: 'conv-messages-scout' })
+    expect(await ui.find({ type: 'Text', text: /^queued send/ })).toBeUndefined()
+    await ui.press({ key: 'conv-all-scout' })
+    await ui.unmount()
+  }
+})
+
+test('Queue after this turn and Send read pair_send_async as claude-squared 0.26 words it', async () => {
+  // steer=False: no "Not steered" reason, in either handle layout (server.py _format_async_handle).
+  expect(queueAfterLine(`Async task: ${QTASK}\nscout: claude-opus-5-5; auto-watch hook armed`))
+    .toBe('Queued after the current turn as task 1a2b3c4d')
+  expect(queueAfterLine(`\nAsync task: ${QTASK}\n  pair_poll('scout')                          # instant status\n`))
+    .toBe('Queued after the current turn as task 1a2b3c4d')
+  // steer=True (Send): steered and strict-queued replies are worded as before.
+  expect(sendLine(steeredReply(QTASK))).toBe('Steered into the running turn · task 1a2b3c4d')
+  expect(sendLine(queuedReply(QTASK, 'the running turn is being stopped'), { busy: true, kind: 'send' }))
+    .toBe('Queued as task 1a2b3c4d · turn being stopped')
+})
+
+test('a reworded pair_queue success still counts as done: the outcome line, the note and a refresh', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  const requests = reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [waiting()] })
+  on('mcp.call', () => ({ value: text('Done; the send now reads the new text.') }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  const before = requests.length
+  await ui.input({ key: `edit-scout-${QTASK}`, text: 'Check the lexer' })
+  await clock.advance(1)
+  const line = await ui.find({ type: 'Text', text: /^Queued send 1a2b3c4d edited$/ })
+  expect(line?.props.color).toBeUndefined()
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(requests.length).toBeGreaterThan(before)
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Queued send 5e6f7a8b cancelled$/ }))?.props.color).toBeUndefined()
+  expect(notes(session)).toEqual([
+    `The user edited queued send ${QTASK} to scout in the Pairs pane: «Check the lexer». It keeps its task id; pair_poll('${QTASK}') as before.`,
+    `The user cancelled queued send ${MTASK} to scout in the Pairs pane (the task ends stopped).`])
+  await ui.unmount()
+})
+
+test('a compaction reads as one: its divider, a neutral latest item, and a quiet token line', async ($, on) => {
+  const clock = base(on)
+  const summary = 'Summary of the work so far.\nThe parser is reviewed.\nThe lexer is next.\nTests pass.'
+  let reply: string | null = summary
+  reader(on, () => ({ rows: [talker('scout', { reply, reply_at: null, note: 'Latest reply unavailable within the read limits.',
+    conversation: [
+      { kind: 'turn', turn: 1, at: '13:00:00', date: EARLIER, text: null, start: 'send', task: '8288a030' },
+      { kind: 'reply', turn: 1, at: '13:05:00', date: EARLIER, text: 'Older answer', latest: false },
+      { kind: 'turn', turn: 2, at: '14:02:00', date: TODAY, text: null, start: 'compaction', task: 'c0ffee12' },
+      { kind: 'event', turn: 2, at: '14:02:30', date: TODAY, text: '150k → 30k tokens (auto)', label: 'compacted' },
+      { kind: 'reply', turn: 2, at: '14:03:00', date: TODAY, text: null, latest: true, compaction: true }] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'desktop') {
+      await ui.press({ key: 'detail-scout' })
+      await clock.advance(1)
+    }
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(texts).toContain('── compaction · 14:02 ──')
+    expect(texts).toContain(`── turn · ${EARLIER_LABEL} 13:00 · send 8288a030 ──`)
+    expect(texts).toContain('compaction · 14:03')
+    expect(texts.some(item => /Latest reply|No reply|unavailable/.test(item))).toBe(false)
+    const tokens = await ui.find({ type: 'Text', text: /^compacted / })
+    expect(tokens?.text).toBe('compacted 150k → 30k tokens (auto) · 14:02')
+    expect(tokens?.props.dimColor).toBe(true)
+    expect(tokens?.props.color).toBeUndefined()
+    // The summary starts collapsed and opens on a click.
+    expect(texts).toContain('Summary of the work so far.\nThe parser is reviewed.\nThe lexer is next. …')
+    expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+    await ui.press({ key: 'conv-item-scout-1' })
+    expect((await ui.find({ type: 'Text', text: /^Summary/ }))?.text).toBe(summary)
+    await ui.press({ key: 'conv-item-scout-1' })
+    await ui.press({ key: 'conv-messages-scout' })
+    expect(await ui.find({ type: 'Text', text: /^compacted / })).toBeUndefined()
+    await ui.press({ key: 'conv-all-scout' })
+    await ui.unmount()
+  }
+  // No text left: the item alone.
+  reply = null
+  await clock.advance(5000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^compaction · / }))?.text).toBe('compaction · 14:03')
+  expect(await ui.find({ type: 'Text', text: /^Summary/ })).toBeUndefined()
+  await ui.unmount()
+  expect(dividerLine({ kind: 'turn', turn: 1, at: '09:15:00', date: EARLIER, text: null, start: 'compaction', task: 'c0ffee12' }, TODAY))
+    .toBe(`── compaction · ${EARLIER_LABEL} 09:15 ──`)
 })

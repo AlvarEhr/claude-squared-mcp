@@ -4,6 +4,131 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Self-woken turns link back to their send** (Claude). When background work
+  a send launched wakes the pair, the self-woken task's record
+  (`async/<task>.json`) now has `continues_task` (the original send, also
+  through a chain of self-woken turns) and `woken_by` (the CLI background task
+  ids whose completion woke it). The runtime learns these from the stream and,
+  when the turn closes, from the CLI's task-notification rows in the session
+  file. `continues_task` is set only when every waking id traces back to one
+  send. A turn woken by anything else has neither field. Each turn's record
+  lists the background task ids it launched (`result.background_launch_ids`).
+  `pair_poll` on a self-woken task shows `continues send <id> (woken by …)`.
+- **`pair_queue`: edit or cancel queued sends.** `pair_queue(name)` lists a
+  pair's sends that are queued but not yet delivered. With `task_id` and
+  `message` it replaces one's text; with `cancel=True` it drops it (task
+  `stopped`, "cancelled while queued"). The owning server, even another MCP
+  process, re-reads the text at delivery under the lock the edit takes, so an
+  edit is delivered whole or refused. The task record keeps the original and
+  current text in full, plus each edit's time, preview and length (so task
+  files stay small). `main.log` gets `[queue-edit …]` /
+  `[queue-cancel …]` lines, and `[send]` shows the delivered text. Started
+  sends, steers, compactions and self-woken turns are refused.
+- **Dates in `main.log`.** Lines keep their `[HH:MM:SS]` stamp, so no parser
+  changes. A `=== DATE YYYY-MM-DD ===` line is written at each process start
+  (a Claude runtime start, and every Codex exec). The same line goes before the
+  first line written on a new local day, whichever process writes it. The
+  `RUNTIME START`, `BACKGROUND LOST` and self-woken end lines carry the date
+  too. The Pairs pane hides DATE lines; `pair_log` and `pair_poll`'s turn log
+  show them.
+
+### Changed
+
+- **`pair_send_async` steers by default.** `steer` is now `bool | None`,
+  default `None` (auto). If a send from this MCP server is running on a Claude
+  pair, a plain `pair_send_async` joins that turn as a follow-up, exactly as
+  `steer=True` did. Otherwise it queues as before, and when the pair is busy
+  the reply says why (`Not steered: …`). A send that can't join is queued, not
+  refused: one with per-call overrides, `hard_timeout_seconds` or an empty
+  message. It also queues when the running send has a `hard_timeout_seconds`, so
+  the follow-up doesn't run under that kill ceiling. And it queues when a send
+  queued earlier for the pair hasn't run yet, so the follow-up doesn't overtake
+  it. Two cases still fail. A `cwd`/`extra_dirs` send to a busy pair is refused,
+  as before; on an idle pair it is queued. A follow-up whose write may have
+  partly reached the pair raises "delivery uncertain", because queueing it
+  could deliver it twice. The first turn after a runtime starts can't be
+  joined; this includes `pair_create`'s briefing turn. "This MCP server"
+  includes the session's sub-agents and Workflow agents, so their default
+  sends join each other's running sends; pass `steer=False` for independent
+  work. `steer=False` always queues the send for after the current turn.
+  `steer=True` stays strict, with its refusals, and joins in the two cases
+  above. The manager note now follows the outcome: a send that ends up queued
+  gets it, including a `steer=True` fallback, and a steered one never does.
+  Blocking `pair_send` is unchanged (it waits behind a running turn).
+- **Pairs pane 0.4.0: Details is a conversation.** An expanded card now shows
+  three sections. **Conversation** (open, newest first) lists what was said:
+  sends and steers to the pair (the manager's or the pane's), the pair's own
+  written messages, its `SendMessage` calls to other sessions, replies, and
+  the turn events that matter (stopped, failed, crashed, orphaned, background
+  lost). A thin divider marks each turn's start (`turn · 14:02 · send
+  8288a030`, or `self-woken`), and items from older turns are dimmed, so an
+  older reply is never read as the current one. The latest reply is the
+  newest item, expanded, with the same interim / background continued / no
+  reply wording as before. An **All | Messages** switch per pair hides the
+  pair's mid-turn text. **Tool activity (N)** (collapsed) holds only the
+  pair's own tool calls and system events: no sub-agent lines, which made up
+  about three quarters of the old Activity list on a busy pair.
+  **Sub-agents** opens by itself while one runs; picking one shows its calls
+  in Tool activity. Incoming messages from other sessions aren't in the pair's
+  log, so they stay in the Transcript only.
+- **Pairs pane: edit or cancel a queued send.** Each queued send on a card
+  gets **Edit** (the message box opens on its full text; saving replaces it
+  through `pair_queue`) and **Cancel** (confirm within 3 s; the task ends
+  `stopped`). The card shows edited, cancelled or "already delivered", and the
+  manager gets a note. On a server without `pair_queue` the buttons are hidden
+  or say it needs 0.26.
+- **Pairs pane: Queue after this turn.** While a pair is busy, the message
+  box has a dimmer second button that sends with `steer=False`, so the message
+  waits for the running turn instead of joining it. **Send** still steers
+  when it can.
+- The pane reads dates from main.log's `=== DATE … ===` markers when a server
+  writes them, and otherwise infers each line's day from the log's
+  modification time. A self-woken turn's divider names the send it continues
+  when the task record says so (`continues_task`).
+
+### Fixed
+
+- **A follow-up no longer replaces the task's first reply.** A follow-up
+  written while the pair writes its final answer runs as a turn of its own
+  after the original turn ends. The task's response becomes the follow-up's
+  reply, and the original reply used to survive only in `pair_log`. The task
+  now keeps it in `result.earlier_responses`, with its log range and the
+  follow-up's preview. `pair_poll` shows it ahead of the final reply: "This
+  task ran 2 turns: the follow-up "…" arrived after the pair had finished, so
+  it ran as its own turn. Its first reply (main.log:a-b) was:". Summary mode
+  shows both excerpts, and its report file holds both replies in full. The
+  auto-watch notice and `wait.py` add a line saying there is an earlier reply.
+  Steering since 0.22.0 had the same gap; steering by default made it the usual
+  case.
+- A follow-up that never reached the pair (the turn ended first, so it was
+  queued) used to leave a `[steer]` line and a steer count, and then a `[send]`
+  line for the same message. Both are now written only after the write.
+- A self-woken turn's link no longer picks up a `<task-id>` quoted inside a
+  background task's result text. The task-file fallback for unknown launches
+  now scans once per turn. It reads only this pair's records (newest 400, among
+  the newest 4000 files), and runs before the lock a queued send's start waits
+  on.
+- `pair_stop` on a per-call-override (one-shot) send now logs `[stopped] send
+  <task> stopped by pair_stop…`, matching the task's status. It used to log
+  `[error] send <task> failed` if the process then failed, and nothing if it
+  finished. A one-shot process can't be interrupted, so when it ran to the end
+  the line says the reply is kept on the task.
+- A runtime that exits with 0xC000013A now says so in words ("console close,
+  logoff or shutdown event") in its `CRASHED:` task error, `BACKGROUND LOST`
+  line and self-woken failure. A self-woken failure also names the exit code
+  now.
+- A per-send-override (one-shot) Claude send that ran but failed logged only
+  its `[send]` line. It is now followed by `[error] send <task> failed:
+  <reason>`.
+- A one-shot send's `[send]` line, written once its process has run, was
+  stamped with the spawn time, so it could land after later lines. It is now
+  stamped when written and names the spawn time:
+  `[HH:MM:SS] [send <task>] (one-shot, started HH:MM:SS) <preview>`.
+
 ## [0.25.1] — 2026-12-11
 
 ### Fixed

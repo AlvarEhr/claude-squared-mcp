@@ -343,6 +343,19 @@ def _task_exit(data) -> int | None:
     return None
 
 
+def _earlier_note(data) -> str:
+    """A line for a task whose follow-up ran as its own turn after the pair
+    had finished: its reply is the task's response, and the earlier ones
+    are only in pair_poll. "" for any other task."""
+    result = data.get("result") if isinstance(data, dict) else None
+    earlier = result.get("earlier_responses") if isinstance(result, dict) else None
+    if not isinstance(earlier, list) or not earlier:
+        return ""
+    tid = str(data.get("task_id") or "")
+    return (f"task {tid[:8]} ran {len(earlier) + 1} turns: a follow-up ran as its own turn after "
+            f"the pair had finished; pair_poll('{tid}') shows every reply")
+
+
 def _dead_owner_exit(data, now) -> int | None:
     """A running task whose owner MCP process died. None = keep waiting
     (a detached Codex turn still runs), else the exit code. Same identity
@@ -408,6 +421,9 @@ def wait_task(task_id: str, arg: str, timeout_s: float, poll_s: float, alert: Al
             continue
         code = _task_exit(data)
         if code is not None:
+            note = _earlier_note(data) if code == 0 else ""
+            if note:
+                print(note)
             return code
         now = _av_now()
         if data.get("status") == "running":
@@ -463,6 +479,13 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
                f"{len(interims)} interim)")
     for t in turns[-8:]:
         out.append(_turn_line(t))
+    # One task-file read per send listed (at most 8): a turn's preview is
+    # its final reply, and a follow-up may have replaced an earlier one.
+    for tid in dict.fromkeys(t.get("task_id") for t in turns[-8:]
+                             if t.get("task_id") and t.get("kind") != "self_woken"):
+        note = _earlier_note(_read(_state_path(tid)))
+        if note:
+            out.append("  " + note)
     flagged = [t for t in interims if isinstance(t.get("triage"), dict)
                and t["triage"].get("needs_attention")]
     pending = [t for t in interims if isinstance(t.get("triage"), dict)

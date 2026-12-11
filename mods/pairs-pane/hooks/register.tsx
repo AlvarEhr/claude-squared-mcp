@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
-import type { ControlView, EntryView, PairRow, PairTurn, PairsView, TranscriptView } from '../types'
+import type { ControlView, ConvFilter, ConvItem, EntryView, PairRow, PairTurn, PairsView, SectionsView, TranscriptView } from '../types'
 import { instant, localTime } from './time'
 
 const PANE = 'pairs'
@@ -18,6 +18,11 @@ const entry = atom({ plugin: 'pairs-pane', key: 'entry' } as const, null as Entr
 // The sub-agent whose activity a pair's card shows instead of the pair's own, by pair.
 const focus = atom({ plugin: 'pairs-pane', key: 'focus' } as const, {} as Record<string, number>)
 const controls = atom({ plugin: 'pairs-pane', key: 'controls' } as const, {} as Record<string, ControlView>)
+// By pair: the conversation's All | Messages switch, the Details sections the
+// person opened or closed, and the conversation items toggled from their default.
+const conv = atom({ plugin: 'pairs-pane', key: 'conv' } as const, {} as Record<string, ConvFilter>)
+const sections = atom({ plugin: 'pairs-pane', key: 'sections' } as const, {} as Record<string, SectionsView>)
+const items = atom({ plugin: 'pairs-pane', key: 'items' } as const, {} as Record<string, string[]>)
 
 // Pane sends carry this so the pair, and anyone reading its log, can tell them
 // from its manager's. Pinned: the server and the pair see these exact words.
@@ -181,6 +186,62 @@ function clip(lines: string[]): string {
   return head.join('\n') + (fences % 2 ? '\n```' : '') + (lines.length > 12 ? '\n\n…' : '')
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+// Today's local date as main.log's markers write it.
+function localDay(now = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+// When a conversation item happened: HH:MM, after the day when that is not today.
+export function itemWhen(item: Pick<ConvItem, 'at' | 'date'>, today = localDay()): string {
+  const time = typeof item.at === 'string' ? item.at.slice(0, 5) : ''
+  const day = /^(\d{4})-(\d\d)-(\d\d)$/.exec(typeof item.date === 'string' ? item.date : '')
+  const label = day && item.date !== today
+    ? `${MONTHS[Number(day[2]) - 1] || day[2]} ${Number(day[3])}${day[1] !== today.slice(0, 4) ? ` ${day[1]}` : ''}` : ''
+  return [label, time].filter(Boolean).join(' ')
+}
+
+// A turn's divider: what started it, when, and the send behind it.
+export function dividerLine(item: ConvItem, today = localDay()): string {
+  const when = itemWhen(item, today)
+  const parts = item.start === 'self_woken'
+    ? ['self-woken', when, item.continues ? `continues send ${item.continues}` : '']
+    : item.start === 'compaction' ? ['compaction', when]
+    : ['turn', when, item.task ? `send ${item.task}` : '']
+  return `── ${parts.filter(Boolean).join(' · ')} ──`
+}
+
+const QUEUE_EVENTS = new Set(['queued send edited', 'queued send cancelled'])
+
+// The Messages switch keeps who said what to whom; the pair's own narration and events go.
+const MESSAGE_KINDS = new Set(['turn', 'send', 'steer', 'reply', 'to_session', 'from_session'])
+const LATEST: ConvItem = { kind: 'reply', latest: true, turn: 0, at: null, date: null, text: null }
+
+// What the conversation draws: turns newest first, each headed by its divider,
+// its items newest first. Items before the window's first divider have none and
+// stay at the bottom. An older reader sends no items (or an unreadable log
+// none): the latest reply then stands alone, as it used to.
+export function conversationItems(list: ConvItem[] | null | undefined, filter: ConvFilter): ConvItem[] {
+  const source = Array.isArray(list) ? list.filter(item => item && typeof item.kind === 'string') : []
+  const groups: { divider: ConvItem | null; items: ConvItem[] }[] = [{ divider: null, items: [] }]
+  for (const item of source.length ? source : [LATEST]) {
+    if (item.kind === 'turn') groups.push({ divider: item, items: [] })
+    else if (filter === 'all' || MESSAGE_KINDS.has(item.kind)) groups[groups.length - 1].items.push(item)
+  }
+  // Under Messages, a divider whose turn holds no message left says nothing.
+  return groups.reverse().flatMap(group => [
+    ...(group.divider && (filter === 'all' || group.items.length) ? [group.divider] : []), ...group.items.reverse()])
+}
+
+// A conversation item's identity across refreshes (turn numbers shift as the
+// reader's window slides). The latest reply is keyed by its time, so a new
+// reply opens expanded again.
+function itemKey(item: ConvItem, replyAt: string | null | undefined): string {
+  if (item.kind === 'reply' && item.latest) return `latest|${replyAt ?? ''}`
+  return [item.kind, item.date ?? '', item.at ?? '', item.task ?? item.tag ?? '', (item.text ?? '').slice(0, 40)].join('|')
+}
+
 type LogEntry = { at: string; kind: string; text: string; color?: string; dim?: boolean; quiet?: boolean; tag?: string; sub?: number }
 
 // Codex item types, named as a reader would say them.
@@ -265,6 +326,28 @@ let epoch = 0
 const sending = new Set<string>()
 const stopping = new Set<string>()
 const arms = new Map<string, { key: string; steers: number; cancel: () => void }>()
+// Queued sends' Edit and Cancel, by "pair|task": a read, save or cancel in
+// flight; and by pair, the one queued send whose Cancel is armed.
+const queueing = new Set<string>()
+// What the send box holds as typed, by pair: Queue after this turn is a
+// Button, which gets no text of its own.
+const typed = new Map<string, string>()
+const queueArms = new Map<string, { task: string; cancel: () => void }>()
+// Whether the pair server has pair_queue (claude-squared 0.26): the session's
+// tool list says so when it lists the server's tools ('yes' / 'no'; null when
+// it can't tell). When it can't, the first Edit or Cancel click asks the server
+// (pair_queue with the name alone only lists): a success settles it
+// (`queueProbed`), an unknown-tool refusal hides the buttons (`queueRefused`)
+// until a tool list names pair_queue where it did not, or ten minutes pass
+// (a server upgraded mid-session).
+let queueTool: 'yes' | 'no' | null = null
+let queueListedAt: number | null = null
+let queueRefused = false
+let queueRefusedAt = 0
+let queueProbed = false
+const QUEUE_TOOL = 'mcp__pair__pair_queue'
+const QUEUE_LIST_MS = 30000
+const QUEUE_RETRY_MS = 10 * 60 * 1000
 
 function requestRefresh($: EngineInterface) {
   if (!active) return
@@ -334,6 +417,8 @@ async function refresh($: EngineInterface) {
           ? previousView.rows.find(old => old.name === row.name && old.finished_at === row.finished_at
             && old.status === row.status && old.outcome === row.outcome && turnKey(old.turn) === turnKey(row.turn))?.detail
           : null) }))
+      // Before the drawing below, which shows or hides the queued sends' buttons.
+      if (rows.some(row => (row.queued || []).length > 0)) await listQueueTool($)
       const snapshot = { rows, error: data.error || null, notice: data.notice || null, session, home,
         budget_limited: !!data.budget_limited }
       scopeCache[String(showAll)] = snapshot
@@ -352,6 +437,24 @@ async function refresh($: EngineInterface) {
     refreshing = false
     if (pending && active) { pending = false; requestRefresh($) }
   }
+}
+
+// Reads the session's tool list at most every 30 s while a card lists queued
+// sends. Only a list that names the pair server's other tools but not
+// pair_queue hides the buttons: one naming none of them (a deferred or
+// renamed server) can't tell, and the call's own refusal decides then.
+async function listQueueTool($: EngineInterface) {
+  try {
+    const now = await $.clock.now()
+    if (queueRefused && now - queueRefusedAt >= QUEUE_RETRY_MS) { queueRefused = false; queueProbed = false }
+    if (queueListedAt != null && now - queueListedAt < QUEUE_LIST_MS) return
+    queueListedAt = now
+    const names = (await $.tool.list()).map(tool => tool.name)
+    const listed = names.includes(QUEUE_TOOL) ? 'yes' : names.some(name => name.startsWith('mcp__pair__')) ? 'no' : null
+    // The tool appeared: the server was upgraded (or reconnected) since its refusal.
+    if (listed === 'yes' && queueTool !== 'yes') queueRefused = false
+    queueTool = listed
+  } catch { queueTool = null }
 }
 
 function start($: EngineInterface) {
@@ -451,6 +554,29 @@ async function focusSub($: EngineInterface, pair: string, id: number | null) {
   requestRefresh($)
 }
 
+// Picking a sub-agent shows its calls in Tool activity, so that section opens.
+async function pickSub($: EngineInterface, pair: string, id: number, current: number | undefined) {
+  if (current === id) { await focusSub($, pair, null); return }
+  await setSection($, pair, 'tools', true)
+  await focusSub($, pair, id)
+}
+
+async function setSection($: EngineInterface, pair: string, part: keyof SectionsView, open: boolean) {
+  await update($, sections, value => ({ ...value, [pair]: { ...(value[pair] || {}), [part]: open } }))
+}
+
+async function setFilter($: EngineInterface, pair: string, filter: ConvFilter) {
+  await update($, conv, value => ({ ...value, [pair]: filter }))
+}
+
+// Flips a conversation item from its default; the newest hundred flips are kept.
+async function toggleItem($: EngineInterface, pair: string, key: string) {
+  await update($, items, value => {
+    const list = value[pair] || []
+    return { ...value, [pair]: list.includes(key) ? list.filter(item => item !== key) : [...list, key].slice(-100) }
+  })
+}
+
 async function closeTranscript($: EngineInterface) {
   await update($, transcript, () => null)
   requestRefresh($)
@@ -510,6 +636,11 @@ export function shortReason(reason: string, context: SendContext = {}): string {
   if (/is being stopped/.test(reason)) return 'turn being stopped'
   if (/maximum of 64 messages/.test(reason)) return 'follow-up limit reached'
   if (/no longer alive/.test(reason)) return 'runtime gone'
+  // Only a default (steer=None) send words these (claude-squared 0.26); the pane's
+  // Send is strict (steer=True), where they raise instead. Kept for an older pane's words.
+  if (/^the running turn ended before the follow-up was delivered/.test(reason)) return 'turn ended'
+  if (/per-call overrides or hard_timeout_seconds/.test(reason)) return 'overrides'
+  if (/^the message is empty/.test(reason)) return 'empty message'
   return reason.split(/[:;(]/)[0]?.trim() || reason
 }
 
@@ -533,6 +664,21 @@ export function sendNote(name: string, text: string, reply: string): string {
     + ` pair_poll('${task}') for its reply (the auto-watch hook reports it if this session has one).`
 }
 
+// Queue after this turn (pair_send_async with steer=False): the pane's line and
+// the manager's note. The person chose to queue it; no steer was refused.
+export function queueAfterLine(reply: string): string {
+  const task = TASK_RE.exec(reply)?.[1] ?? null
+  return task ? `Queued after the current turn as task ${task.slice(0, 8)}` : 'Sent; the reply named no task.'
+}
+
+export function queueAfterNote(name: string, text: string, reply: string): string {
+  const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
+  const task = TASK_RE.exec(reply)?.[1] ?? null
+  const head = `The user messaged pair ${name} from the Pairs pane and chose to queue it after the current turn: «${quoted}». `
+  if (!task) return `${head}The reply named no task.`
+  return `${head}Queued as task ${task}. pair_poll('${task}') for its reply (the auto-watch hook reports it if this session has one).`
+}
+
 // Tells the manager what the person did behind its back. Closing the pane
 // mid-call must not lose the note; a session that ended meanwhile (clear,
 // resume) must not get it in its successor's conversation.
@@ -541,11 +687,19 @@ function tellManager($: EngineInterface, text: string, since: number) {
   void $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => {})
 }
 
+// Closing the box while it edits a queued send leaves that send as it was and
+// the box a plain send box again.
 async function toggleCompose($: EngineInterface, name: string) {
-  await setControl($, name, value => ({ ...value, composing: !value.composing, hint: null }))
+  typed.delete(name)
+  // An Edit still reading its text does not open the box when the read returns.
+  await setControl($, name, value => value.editing
+    ? { ...value, composing: false, editing: null, draft: undefined, hint: null, loadingEdit: null }
+    : { ...value, composing: !value.composing, hint: null, loadingEdit: null })
 }
 
-async function sendMessage($: EngineInterface, name: string, value: string) {
+// Send steers into a running turn from this session, else queues; Queue after
+// this turn (steer=False) always queues behind it. One call per pair at a time.
+async function sendMessage($: EngineInterface, name: string, value: string, steer = true) {
   const text = value.trim()
   if (!text) { await setControl($, name, current => ({ ...current, hint: 'Type a message first; nothing was sent.' })); return }
   if (sending.has(name)) return
@@ -561,14 +715,19 @@ async function sendMessage($: EngineInterface, name: string, value: string) {
     let reply = ''
     let ok = false
     try {
-      const result = await $.mcp.call('pair', 'pair_send_async', { name, message: PANE_PREFIX + text, steer: true })
+      const result = await $.mcp.call('pair', 'pair_send_async', { name, message: PANE_PREFIX + text, steer })
       ok = !result.isError
       reply = replyText(result) || (ok ? 'Sent.' : 'The send failed.')
     } catch (error) { reply = error instanceof Error ? error.message : String(error) }
     // Success closes the box, which drops the typed text; a failure keeps it to retry.
-    await setControl($, name, current => ok ? { ...current, sending: false, composing: false, draft: undefined, reply: { text: sendLine(reply, context), error: false } }
-      : { ...current, sending: false, draft: value, reply: { text: reply, error: true } }, since)
-    if (ok) tellManager($, sendNote(name, text, reply), since)
+    if (ok && since === epoch) typed.delete(name)
+    const line = steer ? sendLine(reply, context) : queueAfterLine(reply)
+    // An edit box opened meanwhile keeps its own text: a failed send's text
+    // must never become a queued send's (Edit waits for a send in flight).
+    await setControl($, name, current => ok
+      ? { ...current, sending: false, composing: false, editing: null, draft: undefined, reply: { text: line, error: false } }
+      : { ...current, sending: false, ...(current.editing ? {} : { draft: value }), reply: { text: reply, error: true } }, since)
+    if (ok) tellManager($, steer ? sendNote(name, text, reply) : queueAfterNote(name, text, reply), since)
     // A steer moves the card's steer count, which an armed interrupt checks.
     if (since === epoch) requestRefresh($)
   } finally { sending.delete(name) }
@@ -640,6 +799,218 @@ async function interrupt($: EngineInterface, row: PairRow) {
   } finally { stopping.delete(name) }
 }
 
+// What pair_queue (claude-squared 0.26) did with an edit or a cancel, read from
+// its replies (server.py pair_queue / _refuse_queue_change, tests/test_pair_queue.py).
+// Success is the call's ok ("Edited queued send <id> for '<pair>' (edit n): …",
+// "Cancelled queued send <id> for '<pair>': …"). A refusal is a PairError, which reaches
+// $.mcp.call as an error result ("Error calling tool 'pair_queue': <message>");
+// a server without the tool answers "Unknown tool: 'pair_queue'", as a result
+// or a rejected call. Anything else shows its first line.
+export type QueueOutcome = { kind: 'edited' | 'cancelled' | 'delivered' | 'unsupported' | 'error'; line: string }
+
+// By a queued send's Edit box and armed Cancel on a pair another session manages.
+export const FOREIGN_QUEUED = 'Another session manages this pair, so this send is likely its own: '
+  + "editing or cancelling it changes that session's work, and its manager gets no note."
+
+export const QUEUE_UNSUPPORTED = 'Editing queued sends needs claude-squared 0.26'
+
+// _refuse_queue_change's reasons, and the queue lock's, in a few words each.
+const QUEUE_REFUSALS: [RegExp, (id: string, match: RegExpExecArray) => string][] = [
+  [/was already cancelled at/, id => `Not changed: ${id} was already cancelled`],
+  [/already finished \(([a-z_]+)\)/, (id, m) => `Not changed: ${id} already finished (${m[1]})`],
+  [/is not an editable send/, id => `Not changed: ${id} can't be edited (a compaction, a self-woken turn, or queued by an older server)`],
+  [/MCP server \(pid (\d+)\) has exited/, (id, m) => `Not changed: ${id}'s server (pid ${m[1]}) has exited; it will not be delivered, so send it again`],
+  [/^No queued send /, id => `Not changed: no queued send ${id}`],
+  [/belongs to pair '([^']*)'/, (id, m) => `Not changed: ${id} belongs to pair ${m[1]}`],
+  [/is busy: a stop or a delivery holds its queue lock/, id => `Not changed: a stop or a delivery holds the queue; try ${id} again`],
+]
+
+export function queueOutcome(reply: string, ok: boolean, action: 'edit' | 'cancel', task: string): QueueOutcome {
+  const id = task.slice(0, 8)
+  const lines = reply.split('\n').map(line => line.trim().replace(/^(?:Error calling tool '?pair_queue'?:\s*|Error:\s*)/i, ''))
+  const first = lines.find(Boolean) || 'The call failed.'
+  if (!ok && /unknown tool|no such tool|tool\b[^\n]*\bnot (found|available|exist)|not a known tool/i.test(reply)) {
+    return { kind: 'unsupported', line: QUEUE_UNSUPPORTED }
+  }
+  if (/was already delivered at/.test(reply)) return { kind: 'delivered', line: `Not changed: ${id} was already delivered` }
+  if (!ok) {
+    for (const [pattern, say] of QUEUE_REFUSALS) {
+      const match = pattern.exec(first)
+      if (match) return { kind: 'error', line: say(id, match) }
+    }
+    return { kind: 'error', line: oneLine(first, 300) }
+  }
+  // An edit or a cancel ends in its success reply or a raised PairError, so an
+  // ok result is done whatever its words ("Edited queued send …" / "Cancelled
+  // queued send …" today); the pane's line is the same either way.
+  return action === 'edit' ? { kind: 'edited', line: `Queued send ${id} edited` }
+    : { kind: 'cancelled', line: `Queued send ${id} cancelled` }
+}
+
+// `foreign`: only another session watches the pair (the card's row-level
+// signal, as for Send and Interrupt; the card can't tell who queued each send),
+// so the send is likely that session's, not this manager's to poll.
+export const FOREIGN_SEND = 'The pair is managed by another session, so this was likely that session\'s send, not yours.'
+
+export function queueNote(name: string, task: string, action: 'edit' | 'cancel', text = '', foreign = false): string {
+  if (action === 'cancel') return `The user cancelled queued send ${task} to ${name} in the Pairs pane (the task ends stopped).`
+    + (foreign ? ` ${FOREIGN_SEND}` : '')
+  const quoted = text.length > 500 ? `${text.slice(0, 499)}…` : text
+  return `The user edited queued send ${task} to ${name} in the Pairs pane: «${quoted}». `
+    + (foreign ? `${FOREIGN_SEND} It keeps its task id.` : `It keeps its task id; pair_poll('${task}') as before.`)
+}
+
+// The Edit and Cancel buttons show unless the server is known to lack pair_queue.
+function queueEditable(): boolean {
+  return !queueRefused && queueTool !== 'no'
+}
+
+// The first Edit or Cancel click when the tool list could not tell: pair_queue
+// with the name alone (it only lists) settles whether the server has the tool.
+// Any answer but an unknown-tool refusal lets the click go on.
+async function queueSupported($: EngineInterface, name: string, since: number): Promise<boolean> {
+  if (queueTool === 'yes' || queueProbed) return true
+  let reply = ''
+  let ok = false
+  try {
+    const result = await $.mcp.call('pair', 'pair_queue', { name })
+    ok = !result.isError
+    reply = replyText(result)
+  } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+  if (since !== epoch) return false
+  if (queueOutcome(reply, ok, 'cancel', '').kind !== 'unsupported') {
+    if (ok) queueProbed = true
+    return true
+  }
+  await queueDone($, name, '', 'cancel', { kind: 'unsupported', line: QUEUE_UNSUPPORTED }, since)
+  return false
+}
+
+// An outcome's effect on the card: the edit box closes on anything but an
+// error (a retry keeps the typed text), and a server without the tool hides
+// the buttons for the rest of the session.
+async function queueDone($: EngineInterface, name: string, task: string, action: 'edit' | 'cancel',
+  outcome: QueueOutcome, since: number, value = '') {
+  if (since !== epoch) return
+  if (outcome.kind === 'unsupported') { queueRefused = true; queueRefusedAt = await $.clock.now() }
+  const failed = outcome.kind === 'error'
+  await setControl($, name, current => {
+    const mine = current.editing?.task === task
+    const close = mine && !(failed && action === 'edit')
+    return { ...current, queueBusy: current.queueBusy === task ? null : current.queueBusy,
+      ...(close ? { composing: false, editing: null, draft: undefined } : {}),
+      ...(failed && action === 'edit' && mine ? { draft: value } : {}),
+      reply: { text: outcome.line, error: outcome.kind !== 'edited' && outcome.kind !== 'cancelled' } }
+  }, since)
+  requestRefresh($)
+}
+
+// Edit: read the queued send's full text (the card's preview is cut and
+// flattened) and open the send box on it, without the pane prefix.
+async function editQueued($: EngineInterface, name: string, task: string, foreign = false) {
+  const key = `${name}|${task}`
+  if (queueing.has(key) || !queueEditable()) return
+  // A send in flight would write its text back into the box on failure.
+  if (sending.has(name)) {
+    await setControl($, name, current => ({ ...current, hint: `A message to ${name} is still being sent; edit once it is done.` }))
+    return
+  }
+  queueing.add(key)
+  const since = epoch
+  try {
+    await setControl($, name, current => ({ ...current, loadingEdit: task, hint: null, reply: null }), since)
+    if (!await queueSupported($, name, since)) {
+      await setControl($, name, current => current.loadingEdit === task ? { ...current, loadingEdit: null } : current, since)
+      return
+    }
+    let message: string | null = null
+    let note = 'its text could not be read'
+    try {
+      const data = (await readOnce($, { queued: { pair: name, task_id: task } }))?.queued
+      if (data?.editable === false) note = typeof data?.note === 'string' && data.note ? data.note
+        : 'it can no longer be edited (delivered, its server has exited, or it was queued by an older server)'
+      else if (typeof data?.message === 'string' && data.message.trim()) message = data.message
+      else if (typeof data?.note === 'string' && data.note) note = data.note
+    } catch (error) { note = `the pair reader failed (${error instanceof Error ? error.message : String(error)})` }
+    const text = message == null ? null : message.startsWith(PANE_PREFIX) ? message.slice(PANE_PREFIX.length) : message
+    // A later Edit (another task, or a closed box) wins over this read.
+    await setControl($, name, current => current.loadingEdit !== task ? current
+      : text != null ? { ...current, loadingEdit: null, composing: true, editing: { task, foreign }, draft: text, hint: null }
+      : { ...current, loadingEdit: null, hint: `Can't edit queued send ${task.slice(0, 8)}: ${note}.` }, since)
+    if (text == null && since === epoch) requestRefresh($)
+  } finally { queueing.delete(key) }
+}
+
+// Save: the edited text always carries the pane prefix, the manager's send too:
+// the words are now the user's, and the pair should know that.
+async function saveQueued($: EngineInterface, name: string, task: string, value: string, foreign = false) {
+  const text = value.trim()
+  if (!text) {
+    await setControl($, name, current => ({ ...current, hint: 'Type the new text first; nothing was changed. Cancel drops the send.' }))
+    return
+  }
+  const key = `${name}|${task}`
+  if (queueing.has(key)) return
+  queueing.add(key)
+  const since = epoch
+  try {
+    await setControl($, name, current => ({ ...current, queueBusy: task, hint: null, reply: null }), since)
+    const message = PANE_PREFIX + text
+    let reply = ''
+    let ok = false
+    try {
+      const result = await $.mcp.call('pair', 'pair_queue', { name, task_id: task, message })
+      ok = !result.isError
+      reply = replyText(result)
+    } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+    const outcome = queueOutcome(reply, ok, 'edit', task)
+    await queueDone($, name, task, 'edit', outcome, since, value)
+    if (outcome.kind === 'edited') tellManager($, queueNote(name, task, 'edit', text, foreign), since)
+  } finally { queueing.delete(key) }
+}
+
+// Cancel: the first click arms a confirm for three seconds; the second drops the send.
+async function cancelQueued($: EngineInterface, name: string, task: string, foreign = false) {
+  const key = `${name}|${task}`
+  if (queueing.has(key) || !queueEditable()) return
+  const since = epoch
+  const arm = queueArms.get(name)
+  if (arm?.task !== task) {
+    arm?.cancel()
+    if (queueTool !== 'yes' && !queueProbed) {
+      queueArms.delete(name)
+      queueing.add(key)
+      try { if (!await queueSupported($, name, since)) return } finally { queueing.delete(key) }
+    }
+    const armed = { task, cancel: () => {} }
+    const timer = $.clock.after(3000, () => {
+      if (queueArms.get(name) !== armed) return
+      queueArms.delete(name)
+      void setControl($, name, value => value.queueArmed === task ? { ...value, queueArmed: null } : value, since)
+    })
+    armed.cancel = () => timer.cancel()
+    queueArms.set(name, armed)
+    await setControl($, name, value => ({ ...value, queueArmed: task, hint: null }), since)
+    return
+  }
+  queueArms.delete(name)
+  arm.cancel()
+  queueing.add(key)
+  try {
+    await setControl($, name, value => ({ ...value, queueArmed: null, queueBusy: task, hint: null, reply: null }), since)
+    let reply = ''
+    let ok = false
+    try {
+      const result = await $.mcp.call('pair', 'pair_queue', { name, task_id: task, cancel: true })
+      ok = !result.isError
+      reply = replyText(result)
+    } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+    const outcome = queueOutcome(reply, ok, 'cancel', task)
+    await queueDone($, name, task, 'cancel', outcome, since)
+    if (outcome.kind === 'cancelled') tellManager($, queueNote(name, task, 'cancel', '', foreign), since)
+  } finally { queueing.delete(key) }
+}
+
 export const register: Register = (on, configured) => {
   options = configured
   on('session.start', async ($, e, next) => {
@@ -663,6 +1034,13 @@ export const register: Register = (on, configured) => {
     epoch++
     for (const arm of arms.values()) arm.cancel()
     arms.clear()
+    for (const arm of queueArms.values()) arm.cancel()
+    queueArms.clear()
+    typed.clear()
+    queueTool = null
+    queueListedAt = null
+    queueRefused = false
+    queueProbed = false
     readerCache = {}
     scopeCache = {}
     await update($, expanded, () => [])
@@ -674,7 +1052,10 @@ export const register: Register = (on, configured) => {
     await update($, entry, () => null)
     await update($, focus, () => ({}))
     await update($, controls, () => ({}))
-    await update($, view, () => ({ rows: [], error: null, notice: null, session: '', home: '' }))
+    await update($, conv, () => ({}))
+    await update($, sections, () => ({}))
+    await update($, items, () => ({}))
+    await update($, view,() => ({ rows: [], error: null, notice: null, session: '', home: '' }))
     return next(e)
   })
 
@@ -702,6 +1083,9 @@ export const register: Register = (on, configured) => {
     const opened = await read($, entry)
     const focused = await read($, focus)
     const control = await read($, controls)
+    const filters = await read($, conv)
+    const opens = await read($, sections)
+    const toggled = await read($, items)
     // A pane opened before any surface attached stopped polling; the first
     // drawing after a surface places it starts the reads again.
     if (wanted && !cancel) { start($); requestRefresh($) }
@@ -761,11 +1145,14 @@ export const register: Register = (on, configured) => {
       {shown.output ? block(shown.output) : null}
     </Box>
 
+    // Newest first, one line each: new entries land on top instead of
+    // pushing the list around as the log grows.
+    // Successful tool results only repeat the call above them; failures stay.
+    const entriesOf = (row: PairRow) => (row.detail!.logs || []).slice().reverse().map(parseLog)
+      .filter(item => !item.quiet && (item.text || item.kind))
+
     const activity = (row: PairRow) => {
-      // Newest first, one line each: new entries land on top instead of
-      // pushing the list around as the log grows.
-      // Successful tool results only repeat the call above them; failures stay.
-      const entries = row.detail!.logs.slice().reverse().map(parseLog).filter(item => !item.quiet && (item.text || item.kind))
+      const entries = entriesOf(row)
       const open = moreLogs.includes(row.name)
       const sub = row.detail!.focus && focused[row.name] === row.detail!.focus.id ? row.detail!.focus.id : undefined
       if (focused[row.name] != null && sub === undefined) return <Text {...cap} dimColor>Loading sub-agent…</Text>
@@ -800,12 +1187,11 @@ export const register: Register = (on, configured) => {
     const subagentList = (row: PairRow) => {
       const list = row.detail!.subagents!.slice(0, moreLogs.includes(`${row.name}#subs`) ? 12 : 4)
       return <Box flexDirection="column">
-        <Text {...cap} {...semi} dimColor>Sub-agents</Text>
         {list.map(item => <Box key={`sub-${row.name}-${item.id}`} gap={1} minWidth={0}>
           <Text {...cap} color={item.status === 'running' ? 'success' : undefined} dimColor={item.status !== 'running'}>{item.status === 'running' ? '●' : '○'}</Text>
           <Box flexShrink={1} flexGrow={1} minWidth={0} overflow="hidden">
             <Button key={`sub-${row.name}-${item.id}`} plain dimColor={focused[row.name] !== item.id}
-              onPress={() => { void focusSub($, row.name, focused[row.name] === item.id ? null : item.id) }}>
+              onPress={() => { void pickSub($, row.name, item.id, focused[row.name]) }}>
               <Text {...cap} wrap="truncate-end">#{item.id} {item.type}{item.description ? ` · ${item.description}` : ''}</Text>
             </Button>
           </Box>
@@ -814,6 +1200,153 @@ export const register: Register = (on, configured) => {
         {row.detail!.subagents!.length > 4 && <Button key={`subs-more-${row.name}`} plain dimColor
           label={moreLogs.includes(`${row.name}#subs`) ? 'Show fewer' : `Show ${row.detail!.subagents!.length - 4} more`}
           onPress={() => { void toggleMore($, `${row.name}#subs`, 'log') }} />}
+      </Box>
+    }
+
+    // A Details section's state: the person's choice, else its default.
+    const sectionOpen = (row: PairRow, part: keyof SectionsView) => {
+      const chosen = opens[row.name]?.[part]
+      if (typeof chosen === 'boolean') return chosen
+      if (part === 'conversation') return true
+      if (part === 'subagents') return (row.detail?.subagents || []).some(item => item.status === 'running')
+      return false
+    }
+
+    const sectionToggle = (row: PairRow, part: keyof SectionsView, label: string) => {
+      const open = sectionOpen(row, part)
+      const key = part === 'conversation' ? 'conv' : part === 'tools' ? 'tools' : 'subs'
+      return <Button key={`${key}-toggle-${row.name}`} plain dimColor label={`${open ? '▾' : '▸'} ${label}`}
+        onPress={() => { void setSection($, row.name, part, !open) }} />
+    }
+
+    // The latest reply: today's heading and Markdown, expanded unless the person folded it.
+    const latestReply = (row: PairRow, index: number, open: boolean, toggle: () => void) => {
+      const d = row.detail!
+      const replyLines = d.reply?.split('\n') || []
+      const fullReply = moreReplies.includes(row.name)
+      return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
+        <Button key={`conv-item-${row.name}-${index}`} plain onPress={toggle}>
+          <Text {...cap} {...semi} dimColor>{replyHeading(row)}</Text>
+        </Button>
+        {open && d.reply != null && (Markdown
+          ? <Markdown key={`reply-${row.name}`} text={fullReply ? d.reply : clip(replyLines)} />
+          : <Text wrap="wrap">{fullReply ? d.reply : replyLines.slice(0, 12).join('\n')}</Text>)}
+        {open && replyLines.length > 12 && <Button key={`reply-more-${row.name}`} plain dimColor
+          label={fullReply ? 'Show less' : `Show full reply (${replyLines.length} lines)`} onPress={() => { void toggleMore($, row.name, 'reply') }} />}
+        {!open && d.reply && <Button key={`conv-body-${row.name}-${index}`} plain onPress={toggle}>
+          <Text {...cap} wrap="wrap">{excerpt(d.reply)}</Text>
+        </Button>}
+        {d.note && <Text {...cap} dimColor>{d.note}</Text>}
+      </Box>
+    }
+
+    // The latest task was a compaction (pair_compact): a neutral item, never a
+    // missing reply; whatever text it left shows as an excerpt until clicked.
+    const compactionItem = (row: PairRow, item: ConvItem, index: number, open: boolean, toggle: () => void) => {
+      const text = typeof row.detail!.reply === 'string' ? row.detail!.reply.trim() : ''
+      const when = itemWhen(item)
+      const short = excerpt(text)
+      return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
+        <Text {...cap} {...semi} dimColor>compaction{when ? ` · ${when}` : ''}</Text>
+        {text && (short !== text
+          ? <Button key={`conv-item-${row.name}-${index}`} plain onPress={toggle}>
+            <Text {...cap} wrap="wrap" dimColor>{open ? text : short}</Text>
+          </Button>
+          : <Text {...cap} wrap="wrap" dimColor>{text}</Text>)}
+      </Box>
+    }
+
+    // Who said it, and when: the manager or the person through this pane, the
+    // pair, a peer session, or the runtime's own events.
+    const itemLabel = (item: ConvItem): { who: string; color?: string; body: string; quiet?: boolean } => {
+      const raw = typeof item.text === 'string' ? item.text : ''
+      const pane = raw.startsWith(PANE_PREFIX)
+      const body = pane ? raw.slice(PANE_PREFIX.length) : raw
+      if (item.kind === 'send') return { who: pane ? 'you (pane)' : 'manager', body }
+      if (item.kind === 'steer') return { who: pane ? 'you (pane) · steer' : 'manager · steer', body }
+      if (item.kind === 'text') return { who: 'pair', body }
+      if (item.kind === 'reply') return { who: 'reply', body: item.truncated && !body.endsWith('…') ? `${body}…` : body }
+      if (item.kind === 'to_session') return { who: `pair → ${item.to || 'session'}`, body }
+      if (item.kind === 'from_session') return { who: `from ${item.label || item.to || 'session'}`, body }
+      if (item.kind === 'event' && QUEUE_EVENTS.has(item.label || '')) {
+        // pair_queue's own changes (reader 0.4.0): bookkeeping, not trouble.
+        const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${item.label === 'queued send edited' ? 'edited' : 'cancelled'}`
+        return { who: body ? `${what}: ${body}` : what, body: '', quiet: true }
+      }
+      // A compaction's token counts ("150k → 30k tokens (auto)"): bookkeeping too.
+      if (item.kind === 'event' && item.label === 'compacted') return { who: body ? `compacted ${body}` : 'compacted', body: '', quiet: true }
+      if (item.kind === 'event') {
+        const label = item.label || 'event'
+        return { who: label, body, color: /failed|crashed/.test(label) ? 'error' : 'warning' }
+      }
+      return { who: item.kind, body }
+    }
+
+    // Turns newest first, each under its divider, items newest first.
+    // Older turns are dimmed; each item shows a few lines until clicked.
+    const conversation = (row: PairRow) => {
+      const d = row.detail!
+      const filter: ConvFilter = filters[row.name] === 'messages' ? 'messages' : 'all'
+      const list = conversationItems(d.conversation, filter)
+      const all = conversationItems(d.conversation, 'all')
+      const newest = Math.max(0, ...all.map(item => typeof item.turn === 'number' ? item.turn : 0))
+      const flipped = toggled[row.name] || []
+      const more = moreLogs.includes(`${row.name}#conv`)
+      const today = localDay()
+      const hasLatest = all.some(item => item.kind === 'reply' && item.latest)
+      return <Box flexDirection="column" minWidth={0}>
+        {!hasLatest && d.note && <Text {...cap} dimColor>{d.note}</Text>}
+        {(more ? list : list.slice(0, 12)).map((item, index) => {
+          const dim = (typeof item.turn === 'number' ? item.turn : 0) < newest
+          if (item.kind === 'turn') return <Text key={`conv-${row.name}-${index}`} {...cap} dimColor wrap="truncate-end">{dividerLine(item, today)}</Text>
+          const key = itemKey(item, d.reply_at)
+          const latest = item.kind === 'reply' && !!item.latest
+          const open = flipped.includes(key) !== latest
+          const toggle = () => { void toggleItem($, row.name, key) }
+          // Collapsed by default, unlike a reply.
+          if (latest && item.compaction) return compactionItem(row, item, index, flipped.includes(key), toggle)
+          if (latest) return latestReply(row, index, open, toggle)
+          const { who, color, body, quiet } = itemLabel(item)
+          const when = itemWhen(item, today)
+          if (quiet) return <Text key={`conv-${row.name}-${index}`} {...cap} dimColor wrap="truncate-end">
+            {who}{when ? ` · ${when}` : ''}</Text>
+          const short = excerpt(body)
+          // A message to another session opens its full call, as Tool activity does.
+          const call = item.kind === 'to_session' && item.tag ? `conv|${key}` : null
+          const shown = call && opened?.pair === row.name && opened.key === call ? opened : null
+          const press = call ? () => { void toggleEntry($, row.name, call, item.tag!) } : toggle
+          return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
+            <Text {...cap} {...semi} color={color} dimColor={!color || dim}>{who}{when ? ` · ${when}` : ''}</Text>
+            {body && (short !== body || call
+              ? <Button key={`conv-item-${row.name}-${index}`} plain onPress={press}>
+                <Text {...cap} wrap="wrap" dimColor={dim}>{open && !call ? body : short}</Text>
+              </Button>
+              : <Text {...cap} wrap="wrap" dimColor={dim}>{body}</Text>)}
+            {shown && entryDetail({ at: item.at || '', kind: item.kind, text: body }, shown)}
+          </Box>
+        })}
+        {list.length === 0 && <Text {...cap} dimColor>No messages yet.</Text>}
+        {list.length > 12 && <Button key={`conv-more-${row.name}`} plain dimColor
+          label={more ? 'Show fewer' : `Show ${list.length - 12} more`} onPress={() => { void toggleMore($, `${row.name}#conv`, 'log') }} />}
+      </Box>
+    }
+
+    // Tool activity: the pair's own calls, or a picked sub-agent's with a way back.
+    const tools = (row: PairRow) => {
+      const d = row.detail!
+      const open = sectionOpen(row, 'tools')
+      const sub = d.focus && focused[row.name] === d.focus.id ? d.focus : null
+      const loading = focused[row.name] != null && !sub
+      return <Box flexDirection="column" minWidth={0}>
+        {sub
+          ? <Box gap={1} flexWrap="wrap">
+            <Button key={`unfocus-${row.name}`} plain dimColor label={`‹ ${row.name}`} onPress={() => { void focusSub($, row.name, null) }} />
+            <Button key={`tools-toggle-${row.name}`} plain onPress={() => { void setSection($, row.name, 'tools', !open) }}>
+              <Text {...cap} {...semi} dimColor>{open ? '▾' : '▸'} Activity · #{sub.id} {sub.type}{sub.status === 'running' ? ' · live' : ''}</Text>
+            </Button>
+          </Box>
+          : sectionToggle(row, 'tools', loading ? 'Tool activity' : `Tool activity (${entriesOf(row).length})`)}
+        {open && activity(row)}
       </Box>
     }
 
@@ -847,18 +1380,38 @@ export const register: Register = (on, configured) => {
         parts.push(line(`steered ×${turn.steer_count || 1}${at ? ` · ${at}` : ''} · ${preview(turn.last_steer!.preview, 200)}`,
           { color: 'permission', dimColor: false }))
       }
-      queued.forEach((item, index) => parts.push(line(
-        `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${preview(item?.preview, 200)}`)))
+      // Each queued send with a task id gets Edit and Cancel (claude-squared 0.26's
+      // pair_queue), a pair another session manages too: they warn there.
+      const c = control[row.name] || {}
+      const foreign = foreignRow(row)
+      queued.forEach((item, index) => {
+        const text = `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${preview(item?.preview, 200)}`
+        const task = typeof item?.task_id === 'string' && item.task_id ? item.task_id : null
+        // A reader that sends `editable` (claude-squared 0.26) says whether the
+        // send can still change: queued by a pair_queue server that is alive.
+        if (!task || !queueEditable() || item.editable === false) { parts.push(line(text)); return }
+        parts.push(<Box key={`queued-${row.name}-${task}`} gap={1} minWidth={0}>
+          <Box flexShrink={1} flexGrow={1} minWidth={0} overflow="hidden">{line(text)}</Box>
+          <Button key={`queue-edit-${row.name}-${task}`} plain dimColor label={c.editing?.task === task ? 'Editing' : 'Edit'}
+            onPress={() => { void editQueued($, row.name, task, foreign) }} />
+          <Button key={`queue-cancel-${row.name}-${task}`} plain dimColor={c.queueArmed !== task}
+            label={c.queueArmed === task ? 'Confirm cancel' : 'Cancel'}
+            onPress={() => { void cancelQueued($, row.name, task, foreign) }} />
+        </Box>)
+      })
       if (total > queued.length) parts.push(line(`+${total - queued.length} more queued`))
       return <Box flexDirection="column" minWidth={0}>{parts}</Box>
     }
 
+    // Only another session watches it: its server runs the pair, and its
+    // manager hears nothing from here.
+    const foreignRow = (row: PairRow) => row.watches.length > 0 && row.watches.every(w => w.session_id !== current.session)
+
     // The send box, the interrupt's confirm, and what the server said back.
     const controlsOf = (row: PairRow) => {
       const c = control[row.name] || {}
-      // Only another session watches it: its server runs the pair, and its
-      // manager hears nothing from here.
-      const foreign = row.watches.length > 0 && row.watches.every(w => w.session_id !== current.session)
+      const foreign = foreignRow(row)
+      const edit = c.editing || null
       return <Box flexDirection="column" minWidth={0}>
         {c.armed && <Text {...cap} dimColor wrap="wrap">{row.backend === 'codex'
           ? 'Interrupt stops the running exec; the thread stays.'
@@ -867,12 +1420,26 @@ export const register: Register = (on, configured) => {
           A follow-up message may not have been taken in yet: interrupting now hard-stops the runtime and discards it.</Text>}
         {c.armed && foreign && <Text {...cap} color="warning" wrap="wrap">
           Another session manages this pair: interrupting stops that session's work, and its manager gets no note.</Text>}
-        {c.composing && <Input key={`send-${row.name}`} placeholder={`Message ${row.name}`} submitLabel={c.sending ? 'sending…' : 'send'}
-          {...(c.draft != null ? { value: c.draft } : {})} onSubmit={value => { void sendMessage($, row.name, value) }} />}
-        {c.composing && foreign && <Text {...cap} dimColor wrap="wrap">
+        {c.composing && edit && <Text {...cap} {...semi} dimColor>Editing queued send {edit.task.slice(0, 8)}</Text>}
+        {c.composing && edit && <Input key={`edit-${row.name}-${edit.task}`} placeholder={`New text for queued send ${edit.task.slice(0, 8)}`}
+          submitLabel={c.queueBusy === edit.task ? 'saving…' : 'save'} {...(c.draft != null ? { value: c.draft } : {})}
+          onSubmit={value => { void saveQueued($, row.name, edit.task, value, !!edit.foreign) }} />}
+        {c.composing && edit && foreign && <Text {...cap} color="warning" wrap="wrap">{FOREIGN_QUEUED}</Text>}
+        {c.composing && !edit && <Input key={`send-${row.name}`} placeholder={`Message ${row.name}`} submitLabel={c.sending ? 'sending…' : 'send'}
+          {...(c.draft != null ? { value: c.draft } : {})} onInput={value => { typed.set(row.name, value) }}
+          onSubmit={value => { void sendMessage($, row.name, value) }} />}
+        {/* Busy in the card's last snapshot; a click after the pair went idle
+            just queues, which delivers at once. */}
+        {c.composing && !edit && row.status === 'busy' && <Button key={`queue-after-${row.name}`} plain dimColor
+          label="Queue after this turn" onPress={() => { void sendMessage($, row.name, typed.get(row.name) ?? c.draft ?? '', false) }} />}
+        {c.composing && !edit && foreign && <Text {...cap} dimColor wrap="wrap">
           Another session manages this pair: a message from here queues behind that session's turn, and its manager gets no note.</Text>}
         {c.sending && <Text {...cap} dimColor>Sending…</Text>}
         {c.stopping && <Text {...cap} dimColor>Checking the turn, then interrupting…</Text>}
+        {c.loadingEdit && <Text {...cap} dimColor>Reading queued send {c.loadingEdit.slice(0, 8)}…</Text>}
+        {c.queueBusy && <Text {...cap} dimColor>Updating queued send {c.queueBusy.slice(0, 8)}…</Text>}
+        {c.queueArmed && <Text {...cap} dimColor wrap="wrap">Confirm within 3 s to drop queued send {c.queueArmed.slice(0, 8)}; the task ends stopped.</Text>}
+        {c.queueArmed && foreign && <Text {...cap} color="warning" wrap="wrap">{FOREIGN_QUEUED}</Text>}
         {c.hint && <Text {...cap} color="warning" wrap="wrap">{c.hint}</Text>}
         {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : undefined} dimColor={!c.reply.error}>{c.reply.text}</Text>}
       </Box>
@@ -881,8 +1448,6 @@ export const register: Register = (on, configured) => {
     const card = (row: PairRow) => {
       const open = details.includes(row.name)
       const d = row.detail
-      const replyLines = d?.reply?.split('\n') || []
-      const fullReply = moreReplies.includes(row.name)
       return <Box key={`row-${row.name}`} flexDirection="column" marginTop={1} paddingX={1} minWidth={0} overflow="hidden"
         borderStyle="round" borderDimColor={row.status !== 'busy'} borderColor={row.status === 'busy' ? 'claude' : undefined}>
         <Box justifyContent="space-between" gap={1}>
@@ -911,30 +1476,33 @@ export const register: Register = (on, configured) => {
           <Button key={`detail-${row.name}`} plain dimColor label={open ? '▾ Hide details' : '▸ Details'}
             onPress={() => { void toggleDetail($, row.name) }} />
           <Button key={`transcript-${row.name}`} plain dimColor label="Transcript" onPress={() => { void openTranscript($, row.name) }} />
-          <Button key={`message-${row.name}`} plain dimColor label={control[row.name]?.composing ? 'Cancel message' : 'Message'}
+          <Button key={`message-${row.name}`} plain dimColor label={control[row.name]?.composing ? control[row.name]?.editing ? 'Cancel editing' : 'Cancel message' : 'Message'}
             onPress={() => { void toggleCompose($, row.name) }} />
           {row.status === 'busy' && row.turn && <Button key={`interrupt-${row.name}`} plain dimColor={!control[row.name]?.armed}
             label={control[row.name]?.armed ? 'Confirm interrupt' : 'Interrupt'} onPress={() => { void interrupt($, row) }} />}
         </Box>
         {controlsOf(row)}
         {open && <Box flexDirection="column" gap={1} marginBottom={1}>
-          {!d && <Text {...cap} dimColor>Loading reply and activity…</Text>}
+          {!d && <Text {...cap} dimColor>Loading conversation…</Text>}
           {d && <Box flexDirection="column" gap={1}>
-            <Text {...cap} {...semi} dimColor>{replyHeading(row)}</Text>
-            {d.reply != null && (Markdown
-              ? <Markdown key={`reply-${row.name}`} text={fullReply ? d.reply : clip(replyLines)} />
-              : <Text wrap="wrap">{fullReply ? d.reply : replyLines.slice(0, 12).join('\n')}</Text>)}
-            {replyLines.length > 12 && <Button key={`reply-more-${row.name}`} plain dimColor
-              label={fullReply ? 'Show less' : `Show full reply (${replyLines.length} lines)`} onPress={() => { void toggleMore($, row.name, 'reply') }} />}
-            {d.note && <Text {...cap} dimColor>{d.note}</Text>}
-            {d.subagents && d.subagents.length > 0 && subagentList(row)}
-            {d.focus && focused[row.name] === d.focus.id
-              ? <Box gap={1} flexWrap="wrap">
-                <Button key={`unfocus-${row.name}`} plain dimColor label={`‹ ${row.name}`} onPress={() => { void focusSub($, row.name, null) }} />
-                <Text {...cap} {...semi} dimColor>Activity · #{d.focus.id} {d.focus.type}{d.focus.status === 'running' ? ' · live' : ''}</Text>
+            <Box flexDirection="column" minWidth={0}>
+              <Box gap={2} flexWrap="wrap">
+                {sectionToggle(row, 'conversation', 'Conversation')}
+                {sectionOpen(row, 'conversation') && <Box gap={1}>
+                  <Button key={`conv-all-${row.name}`} plain dimColor={filters[row.name] === 'messages'} label="All"
+                    onPress={() => { void setFilter($, row.name, 'all') }} />
+                  <Text {...cap} dimColor>|</Text>
+                  <Button key={`conv-messages-${row.name}`} plain dimColor={filters[row.name] !== 'messages'} label="Messages"
+                    onPress={() => { void setFilter($, row.name, 'messages') }} />
+                </Box>}
               </Box>
-              : <Text {...cap} {...semi} dimColor>Activity · newest first</Text>}
-            {activity(row)}
+              {sectionOpen(row, 'conversation') && conversation(row)}
+            </Box>
+            {tools(row)}
+            {d.subagents && d.subagents.length > 0 && <Box flexDirection="column" minWidth={0}>
+              {sectionToggle(row, 'subagents', `Sub-agents (${d.subagents.length})`)}
+              {sectionOpen(row, 'subagents') && subagentList(row)}
+            </Box>}
           </Box>}
         </Box>}
       </Box>

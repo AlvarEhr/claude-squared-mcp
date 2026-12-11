@@ -1,6 +1,6 @@
 {
   "name": "pairs-pane",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "View of claude-squared pair work and auto-watch waits, with a send box and soft interrupt.",
   "author": { "name": "Alvar" },
   "types": "./types/index.d.ts",

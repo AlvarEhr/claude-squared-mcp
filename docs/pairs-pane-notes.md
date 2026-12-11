@@ -55,8 +55,8 @@ a bounded task set and bounded JSON reads. Limits live beside the reader:
 | Watch discovery | Newest 24 records; overflow is reported |
 | Initial task reads | At most 48 uncached task files, reserving 32 remaining file slots for activity; references share the global limits |
 | Cross-refresh task cache | 256 KiB of metadata; no prompt/result bodies |
-| Log detail | 8 KiB only for an expanded, selected row; initial display 15 lines |
-| Reply detail | Latest selected task's full response within its 64 KiB file cap; initial display 12 lines |
+| Log detail (0.4.0) | Expanded, selected rows only: main.log read backward in 256 KiB chunks, stopping at 6 turn starts, 1 MiB or the file start (real busy logs: 1–3 chunks, ~20–90 ms). One read feeds the conversation, tool activity and the sub-agent list (before: 8 KiB + a separate 256 KiB). Counted as `io.log_bytes`, outside the 4 MiB JSON budget, with its own 3 MiB total per refresh (`LOG_TOTAL`: three rows at the full 1 MiB, 6–12 typical rows; about 30 ms of parsing per 256 KiB). A row whose read the total cuts short keeps its latest reply (in a turn of its own) and gets "Collapse another expanded row to load these details." The output counts toward the 1 MiB detail cap. Output: ≤80 conversation items (text ≤2,000 chars), ≤60 tool lines (≤4,000 chars) |
+| Reply detail | Latest selected task's full response within its 64 KiB file cap, sent once (the conversation's latest-reply item carries no text); initial display 12 lines |
 | Combined detail output | 1 MiB per snapshot |
 | Current turn (v0.24) | Every busy/queued row: one task-file read for the turn's message (or the last send for a self-woken turn), up to 3 for queued previews; within the shared budgets; messages over 64 KiB show none |
 | Transcript | Explicit open/page only, read backwards from the end in 64 KiB chunks on record boundaries; a page stops at 10 messages, 64 KiB of text, 2 MiB scanned or the file start; an oversized record gets up to 4 MiB more to find its start, then a head preview; message text 8,000 chars; no restore/decompression |
@@ -111,8 +111,8 @@ the header had an aware timestamp. Task reply times now normalize to aware UTC;
 the shared UI formatter also recognizes naive UTC and uses the real local zone
 per timestamp. Mod tests exercise Europe's 2026-10-25 DST transition explicitly.
 
-Expanded log detail skips bookkeeping markers and reads the physical last
-8 KiB, never sorting HH:MM:SS labels. A warm-cache regression appends lower clock
+Expanded log detail skips bookkeeping markers and keeps physical file order,
+never sorting HH:MM:SS labels (0.4.0 reads a longer tail; see Conversation). A warm-cache regression appends lower clock
 times from a newer day and checks their physical order. The reader already used
 physical tails before this report; the UI now discards cached detail when a
 requested refresh returns none, or the row's outcome/status/completion changes.
@@ -232,12 +232,14 @@ null/empty text as "(message not readable)".
 The server logs `[send <task id>] <preview>` once a send is delivered:
 - warm runtime: after the stdin write, inside the turn's range;
 - Codex: after the child spawned, as the range's first line;
-- one-shot override: after the `--print` process ran, stamped with its spawn
-  time, so it shows only when that turn ends.
+- one-shot override: after the `--print` process ran, so it shows only when
+  that turn ends. From 0.26 it is stamped with that write time and its body
+  starts `(one-shot, started HH:MM:SS)`; before 0.26 it was stamped with the
+  start time.
 
 A failed delivery writes no line. `[steer <uuid>]` lines are flattened to one
 line and capped at 2,000 chars (a send at 300), well inside the pane's
-8 KiB log tail. Both pass through `runtime._log_preview`, which rewrites a
+log window. Both pass through `runtime._log_preview`, which rewrites a
 trailing `===` so it can't end a turn slice. The pane parses both lines and
 the `=== SELF-WOKEN TURN (` marker, which `tail()` now keeps. A line longer
 than the tail window would be the cut first line and leave the list blank,
@@ -252,7 +254,8 @@ their first 512 bytes (`pair_name`). Measured 2026-12-04 on a 31-pair fixture:
 
 Controls write only through `$.mcp.call("pair", …)` on the session's own
 server. There is no clear, forget, rewind, force/hard stop, drain_queue,
-override or cwd.
+override or cwd. Queued-send Edit/Cancel (0.4.0) use `pair_queue`; see the
+section at the end.
 - **Send** sends `pair_send_async {name, message: prefix + text, steer: true}`
   with the prefix `[From the user via the Pairs pane, not your manager] `.
   Empty text is refused client-side; a second submit while one is in flight is
@@ -275,6 +278,16 @@ override or cwd.
   live 2026-12-05). A success
   closes the box (the only reliable way to clear an Input); a failure keeps
   the text.
+- **Queue after this turn** (0.4.0), shown only while the card's last
+  snapshot is busy and never in queued-send Edit mode, sends the same
+  prefixed text with `steer: false`. That queues on every server version (the
+  server's `steer` default becomes "auto"). It shares Send's path:
+  `sendMessage(…, steer)`, the empty-text refusal, the one-call-per-pair
+  guard and the epoch rule. Buttons get no text of their own, so the Input's
+  `onInput` keeps what is typed per pair. The line reads "Queued after the
+  current turn as task <8>". The note says the user chose to queue it, with
+  the pair_poll and auto-watch hints. A click after the pair went idle just
+  queues, which delivers at once.
 - **Interrupt** is `pair_stop {name}` only. The first click arms it for 3 s and
   remembers the turn key (task_id + started_at) and its steer count. The
   second click re-runs `current` and aborts if the pair isn't busy or the key
@@ -298,3 +311,197 @@ Verified live 2026-12-05 (Desktop, pane 0.3.0): a pane
 auto-watch hook, and the hook reported the pane-sent task's reply to the
 manager. The 0.3.0 design had expected `mcp.call` to bypass `tool.call` hooks,
 which is why its note said "No watch armed".
+
+## Conversation (0.4.0)
+
+The maintainer's redesign, 2026-12-11. Before it, Details showed the latest reply, the
+sub-agent list and "Activity": the last 8 main.log lines of every kind. On a
+busy pair about three quarters of those were `[sub-agent …]` lines (a 3 MB
+slice of one real log: 13,700 sub-agent lines against 426 `[text]`).
+
+`read_pairs.log_window` reads the expanded row's main.log once (limits in the
+table above) and three consumers share the text:
+- `own_logs` → `detail.logs`, the Tool activity section: the pair's own lines
+  only. It drops every line labelled `[sub-agent]` / `[sub-agent #N]`, the
+  conversation kinds, every `===` line, and two noise lines: the
+  "Async agent launched" return and `[background launch: agent]`. Launch lines
+  stay (clicking one focuses the sub-agent). A new entry starts only at a
+  stamp, `[T-n] `, a known kind label or a DATE marker, so `[1/3]` or a
+  markdown link inside a result stays in its entry. Entries the server cuts
+  before writing get that cut as a budget: tool result 120, text 400,
+  thinking 300, user 400, summary 200 chars. Within the budget, a line
+  without a stamp, or stamped up to 12 h earlier than its entry, is quoted
+  text, not an entry (seen live: grep output of another log; a quoted
+  `[send <id>]` would make a fake divider). The real next line is never
+  earlier except at a midnight wrap. Exception for logs from servers before
+  0.26 (lines before any DATE marker in the window): a one-shot override
+  send's `[send]` line is written when its process finishes but stamped with
+  its spawn time. So a `[send <id>]` line starts an entry after any entry
+  when its id is one of the pair's known tasks, and after a tool result
+  whatever its id. From 0.26 these lines are stamped with their write time
+  and read `[send <task>] (one-shot, started HH:MM:SS) <preview>`. The reader
+  uses the start time as the divider's and send's time (the day before when
+  it started before midnight) and strips the prefix from the preview. After
+  a DATE marker there is no exemption.
+- `conversation` → `detail.conversation`, oldest first; the mod groups it by
+  turn, newest turn first, each group under its divider. Kinds: `turn`
+  (divider at `[send <id>]` or `=== SELF-WOKEN TURN (`), `send`, `steer`,
+  `text`, `reply`, `to_session`, `from_session`, `event`. A turn's last
+  `[text]` with no later tool call becomes an older `reply` (the 400-char log
+  preview). The latest finished task's reply goes at the end of its own turn,
+  matched by task-id prefix. With no divider in the window (a failed
+  delivery writes no `[send]` line, or the turn scrolled out) it gets a turn
+  of its own: a divider (send, or self-woken with `continues`) at the task's
+  start time, placed before the first divider later than its finish, else
+  last. It drops the turn's `text` items it contains. Trimming to 80 items
+  always keeps the latest reply and its divider. A divider's task is null
+  unless it looks like a task id (`[send untracked]` shows just "turn"). `SendMessage` counts as `to_session` unless `to` is a sub-agent id
+  (`a` + 16 hex); a `uds:` address shows as "session".
+- `subagents(…, text=)`, which used to make its own 256 KiB read.
+
+Events: `TURN STOPPED` → stopped; other non-success `TURN …` → failed;
+`SELF-WOKEN TURN STOPPED:` / `FAILED:`; `BACKGROUND LOST`. Dated forms
+(`=== BACKGROUND LOST YYYY-MM-DD (kinds): why ===`,
+`=== SELF-WOKEN TURN FAILED: YYYY-MM-DD — reason ===`) show without the date.
+The turn's task record, from the cached summaries (no extra reads), relabels
+the turn's end event. A soft interrupt ends `TURN ERROR_DURING_EXECUTION`
+(read as failed) while its record says stopped, so it shows once, as
+stopped. Orphaned or crashed relabel the same way. A failed record, or no
+record, leaves "failed". With no end line in the log, the record adds the
+event. main.log has no crash line. Server 0.26 adds three lines:
+`[error] send <task> failed: <reason>` after a failed one-shot send's `[send]`
+line (a failed event in that turn; if the `[send]` line is outside the window
+it opens that send's divider), and `[queue-edit <task>] <preview>` /
+`[queue-cancel <task>]` (quiet "queued send … edited/cancelled" events in the
+current turn). It also writes `[stopped] send <id> stopped by pair_stop…`,
+a stopped event in that send's turn by the same path. All of these are kept
+out of Tool activity.
+
+Compactions: `pair_compact` records a task whose message starts with
+`/compact` (no kind field; the server checks the same prefix). A Claude
+compaction runs in its own process and writes no `[send]` or main.log line;
+a Codex one writes only `=== COMPACTED a -> b tokens (manual, codex
+app-server) ===`. The summary marks such tasks `compaction`. The latest one
+then gets a neutral `── compaction · 14:02 ──` divider and a "compaction"
+item instead of a missing reply, and its note is cleared. So does a `[send]`
+whose preview starts with `/compact` (a `/compact` through pair_invoke).
+`=== COMPACTED … ===` lines become a quiet "compacted a → b tokens (trigger)"
+event.
+
+DATE placement (checked against the 0.26 server's tests): a DATE line opens
+every runtime start and Codex exec, and comes before the first write after
+local midnight; a new file gets none. A line right after a DATE line whose
+time is more than 12 h later than the DATE line's is dated the day before.
+That covers a one-shot `[send]` line stamped with a spawn time before
+midnight, which servers before the write-time change wrote when the process
+finished; it is harmless with write stamps.
+
+Incoming messages from other sessions are not in main.log. Probed on CLI
+2.1.332: a busy pair gets them injected into its next API request, and an
+idle pair writes a JSONL user row and starts a turn with nothing on stdout
+but init. Logging them would mean reading the session JSONL at each turn end,
+which the v0.25 review cut as risk. They stay in the Transcript; the reader
+parses a `[user] <cross-session-message …>` line leniently should one appear.
+
+Dates: `=== DATE YYYY-MM-DD ===` (stamped or not) sets the date for the
+following lines. A dated stamp (`[YYYY-MM-DD HH:MM:SS]`) also sets it. A date
+in the marker text counts only on RUNTIME START, BACKGROUND LOST and
+SELF-WOKEN TURN FAILED lines, and not inside a path. After a marker, a drop
+of more than 12 h in the clock adds a day. Lines before the first marker, and
+logs with none, count back from the marker or from the file's mtime: going
+backward, a time more than 12 h later than the following line's is the day
+before. The mod shows a date only for items not from today.
+
+Task summaries keep `continues_task` and `woken_by` when a record has them; a
+self-woken divider then reads `continues send <first 8>`. A cached
+self-woken summary from an older reader, without the field, is re-read once.
+
+Mod state (atoms, per pair): `conv` (All | Messages), `sections` (open
+overrides; absent = the default: conversation open, tool activity closed,
+sub-agents open only while one runs), `items` (item keys flipped from their
+default, newest 100). The latest reply is keyed by `reply_at`, so a new reply
+opens expanded again. Other items are keyed by kind, date, time, task or tag
+and a text prefix, since turn numbers shift as the window slides.
+
+Known limits: before 0.26, a one-shot override send logs its `[send]` line
+when its turn ends, so its divider follows that turn's content. Older replies are the log's
+400-char preview (`truncated` at exactly 400). A quoted stamped line later
+than its entry, or past the entry's budget, still opens an entry.
+Messages-mode drops dividers
+left with no items. Desktop and terminal rendering were checked through the
+plugin test kit only, not on a live surface.
+
+## Queued-send Edit and Cancel (0.4.0)
+
+The server contract (claude-squared 0.26): `pair_queue(name, task_id=None,
+message=None, cancel=False)`. Name only lists queued, undelivered sends;
+`task_id` + `message` replaces the text; `task_id` + `cancel=True` drops the
+send (the task ends `stopped`). Both are refused once delivery has started.
+
+- **Full text for Edit.** A card's queued previews are one line and cut at
+  300 chars, so Edit asks the reader for `{queued: {pair, task_id}}` →
+  `{queued: {message, note}}` (`queued_message`). It uses the reader's usual
+  rules: a safe pair name, a task id matching `[A-Za-z0-9_-]+`, a size check
+  before opening, the 64 KiB task cap, and the task must be this pair's and
+  still queued (`status` running with `queued` true). Otherwise `note` says
+  why and nothing is prefilled. A queued task file never holds the
+  `<claude-squared-note>`: `pair_send_async` stores the raw message and the
+  note is added at delivery. The reader strips a trailing note anyway.
+- **Save** sends `PANE_PREFIX + text` even for a manager's send: the words are
+  now the user's. The box hides a stored prefix.
+- **Cancel** arms like Interrupt: one armed send per pair, and the arm lapses
+  after 3 s.
+- **Outcomes** come from `queueOutcome`. Success is the call's `ok`: an edit or
+  cancel can only end in a success string or a raised `PairError`, so a
+  reworded success still closes the box and writes the note. The wording is
+  matched to the 0.26 server's text only for the outcome line.
+  A refusal is a `PairError`, which FastMCP returns as an error result
+  `Error calling tool 'pair_queue': <message>`; the prefix is stripped.
+  Success is `Edited queued send <id> for '<pair>' (edit n): …` or
+  `Cancelled queued send <id> for '<pair>': …`, and only the matching action
+  counts as done. Refusals map to "Not changed: <id> …": already delivered,
+  already cancelled, already finished (<status>), can't be edited (a
+  compaction, a self-woken turn, or queued by an older server), its server
+  (pid N) has exited, no queued send, belongs to pair X, or the queue lock is
+  busy. An unknown tool gives the 0.26 line. Anything else shows its first
+  line, with no note.
+- **Which sends get buttons.** Each queued send carries `editable`. It is
+  true only when the task record has `queue_editable` (set by a 0.26+ server
+  on sends it can edit; absent on compactions, self-woken turns and older
+  servers' sends) and wait.py's view keeps the task queued, which needs its
+  owner alive (unknown counts as alive). There are no extra reads: the record
+  is already loaded for the preview. Edit and Cancel are drawn unless
+  `editable` is false. The `{queued}` request returns `editable` too, and a
+  false one opens no box but says why. `original_message` and `message_edits`
+  stay out of the summary cache. The server keeps `original_message` and the
+  current message in full and `message_edits` as previews only, so an edited
+  send is at most about twice its text. A send whose record passes the 64 KiB
+  task cap shows as details skipped instead of queued, and Edit says its text
+  is over the limit (as for any prompt over 64 KiB).
+- **Notes.** Edited and cancelled each add a manager note (`queueNote`). The
+  edit note quotes at most 500 chars and says the task id is kept. Refusals,
+  errors and unsupported add none.
+- **Older servers.** `editable` describes the server that queued the send,
+  not the `pair` server this pane calls, so the tool check stays. While a
+  card lists queued sends, `$.tool.list()` is read
+  at most every 30 s. It returns the session's whole tool pool, deferred
+  tools included. If it names `mcp__pair__*` tools but not `pair_queue`, the
+  buttons are hidden. If it names `pair_queue`, they just work. If it names no
+  pair tools (e.g. the server is registered under another name), the first
+  Edit or Cancel click asks `pair_queue {name}` (a listing, no change). An
+  unknown-tool refusal shows "Editing queued sends needs claude-squared
+  0.26" and hides the buttons; any other answer lets the click go on and
+  settles it. A refusal is retried after 10 minutes, and a later tool list
+  naming `pair_queue` brings the buttons back at once.
+- **Another session's pair.** The card can't tell who queued each send
+  (`QueuedSend` has no owner, and the pane doesn't know its server's PID), so
+  it uses the row-level `foreign` signal Send and Interrupt use. The buttons
+  stay (the user may edit any queued message, as in the app). The open edit
+  box and the armed Cancel warn that the send is likely the other session's,
+  and that its manager gets no note. This session's note then says it was
+  likely that session's send, and drops the `pair_poll` hint.
+- **Edit vs Send.** Edit refuses while a send to that pair is in flight. A
+  successful Send closes an open edit. "Cancel message" during the Edit read
+  stops the box from opening.
+- **Guards.** A synchronous per-pair+task guard covers read, save and cancel.
+  The session-end `epoch` rule applies to outcomes and notes.

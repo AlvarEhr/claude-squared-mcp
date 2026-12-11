@@ -13,7 +13,25 @@ export type PairTurn = {
   steer_count?: number; last_steer?: { at: string | null; preview: string } | null;
 }
 // preview: "" when the task's message could not be read.
-export type QueuedSend = { task_id: string | null; preview: string; at: string | null }
+// editable (reader with claude-squared 0.26): queued by a pair_queue server that is
+// still alive; absent from an older reader.
+export type QueuedSend = { task_id: string | null; preview: string; at: string | null; editable?: boolean }
+// One conversation item from main.log (reader 0.4.0), oldest first; the pane reverses it.
+// `turn` counts dividers within the reader's window (0 before the first one).
+export type ConvItem = {
+  kind: 'turn' | 'send' | 'steer' | 'text' | 'reply' | 'to_session' | 'from_session' | 'event';
+  turn: number; at: string | null; date: string | null;
+  // null on the latest reply: the pane draws detail.reply.
+  text: string | null;
+  // task: a turn's send, or (events 'queued send edited' / 'cancelled') the queued send's 8-char id.
+  start?: 'send' | 'self_woken' | 'compaction'; task?: string | null; continues?: string | null;
+  // compaction: on the latest reply when the latest task was a compaction, drawn as one.
+  latest?: boolean; truncated?: boolean; compaction?: boolean;
+  to?: string; tag?: string; label?: string;
+}
+export type ConvFilter = 'all' | 'messages'
+// A card's Details sections the person opened or closed; absent = the default.
+export type SectionsView = { conversation?: boolean; tools?: boolean; subagents?: boolean }
 export type PairRow = {
   name: string; backend: string; model: string;
   // 'queued': waiting only on undelivered sends, not working.
@@ -23,7 +41,8 @@ export type PairRow = {
   queued?: QueuedSend[]; queued_count?: number;
   detail?: { reply: string | null; reply_at: string | null; outcome?: string | null;
     reply_interim?: boolean; logs: string[]; note: string | null;
-    subagents?: SubAgent[]; focus?: { id: number; type: string; description: string; status: string } } | null;
+    subagents?: SubAgent[]; focus?: { id: number; type: string; description: string; status: string };
+    conversation?: ConvItem[] } | null;
   partial?: boolean;
   compact?: boolean; details_skipped?: boolean;
   finished_at?: string | null; finished_ago_s?: number | null; outcome?: string | null;
@@ -47,12 +66,20 @@ export type ControlView = {
   composing?: boolean; draft?: string; sending?: boolean;
   armed?: { steered: boolean } | null; stopping?: boolean;
   hint?: string | null; reply?: { text: string; error: boolean } | null;
+  // 0.4.0 queued sends: the send box edits this task instead of sending
+  // (shown without the pane prefix; saved with it, whoever wrote the original);
+  // `foreign`: another session manages the pair, so the note says it was likely its send;
+  // the task whose full text is being read, whose Cancel is armed, whose
+  // save or cancel is in flight.
+  editing?: { task: string; foreign?: boolean } | null;
+  loadingEdit?: string | null; queueArmed?: string | null; queueBusy?: string | null;
 }
 
 declare module 'claude-code' {
   interface PluginState {
     'pairs-pane': { view: PairsView; all: boolean; expanded: string[]; idle: boolean;
       replies: string[]; logs: string[]; transcript: Shaped<TranscriptView | null>;
-      entry: EntryView | null; focus: Record<string, number>; controls: Record<string, ControlView> }
+      entry: EntryView | null; focus: Record<string, number>; controls: Record<string, ControlView>;
+      conv: Record<string, ConvFilter>; sections: Record<string, SectionsView>; items: Record<string, string[]> }
   }
 }
