@@ -426,10 +426,16 @@ class RefusalTests(QueueCase):
         holder.join(5)
 
     def test_compaction_and_its_runner_are_not_editable(self):
+        # The runner waits, as a real one waits for the pair lock: one that
+        # returned at once could finish the task before the refusal under load.
+        release = threading.Event()
         with S._with_pair_lock(self.name):
-            task = A.start_task(self.name, "/compact", lambda tid: None, queued=True)
-            self.assertIsNone(A.load_task(task.task_id).queue_editable)
-            self.refused("not an editable send", task.task_id, message="x")
+            task = A.start_task(self.name, "/compact", lambda tid: release.wait(5) and None, queued=True)
+            try:
+                self.assertIsNone(A.load_task(task.task_id).queue_editable)
+                self.refused("not an editable send", task.task_id, message="x")
+            finally:
+                release.set()
         A.wait_for_task(task.task_id, 5)
 
 
@@ -570,7 +576,8 @@ class ClaudeDeliveryTests(unittest.TestCase):
     def test_one_shot_send_delivers_and_logs_the_edit(self):
         prompt, tid = self.one_shot("original", "edited one-shot", note_peer=False)
         self.assertEqual(prompt, "edited one-shot")
-        self.assertRegex(lines_of(self.log)[-1], rf"^{TIME} \[send {tid}\] edited one-shot$")
+        self.assertRegex(lines_of(self.log)[-1],
+                         rf"^{TIME} \[send {tid}\] \(one-shot, started \d\d:\d\d:\d\d\) edited one-shot$")
 
     def test_note_follows_an_edit_from_plain_to_slash(self):
         prompt, _ = self.one_shot("do X", "/review")

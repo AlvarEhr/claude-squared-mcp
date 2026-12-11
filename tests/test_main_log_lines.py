@@ -324,7 +324,7 @@ class FailedOneShotSendTests(unittest.TestCase):
     def assert_failed_after_send(self, reason_part):
         lines = self.lines()
         self.assertEqual(sum("[send " in l for l in lines), 1, lines)
-        self.assertRegex(lines[-2], r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] first line / / second line$")
+        self.assertRegex(lines[-2], r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] \(one-shot, started \d\d:\d\d:\d\d\) first line / / second line$")
         self.assertRegex(lines[-1], r"^\[\d\d:\d\d:\d\d\] \[error\] send send-task-1 failed: \S")
         self.assertIn(reason_part, lines[-1])
         self.assertIsNone(re.match(PANE_MARK_RE, lines[-1]), "the pane must not read it as a send")

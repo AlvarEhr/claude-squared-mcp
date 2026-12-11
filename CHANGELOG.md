@@ -94,6 +94,10 @@ All notable changes to this project are documented here. Format follows
 - A per-send-override (one-shot) Claude send that ran but failed logged only
   its `[send]` line. It is now followed by `[error] send <task> failed:
   <reason>`.
+- A one-shot send's `[send]` line, written once its process has run, was
+  stamped with the spawn time, so it could land after later lines. It is now
+  stamped when written and names the spawn time:
+  `[HH:MM:SS] [send <task>] (one-shot, started HH:MM:SS) <preview>`.
 
 ## [0.25.1] — 2026-12-11
 

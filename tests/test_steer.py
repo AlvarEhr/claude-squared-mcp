@@ -1,10 +1,12 @@
 """Offline steering races: no model calls, all package state in a fresh home."""
 from contextlib import ExitStack
+from datetime import datetime
 import io
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import runpy
 import subprocess
 import sys
@@ -1071,6 +1073,21 @@ class SteerTests(unittest.TestCase):
         self.assertIn("Follow-up written to the running Claude turn", reply)
 
     SEND_LINE = r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] first line / / second line$"
+    ONE_SHOT_LINE = (r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] \(one-shot, started \d\d:\d\d:\d\d\) "
+                     r"first line / / second line$")
+
+    def test_one_shot_line_is_stamped_when_written_and_names_its_start(self):
+        # 2026-12-11: a one-shot send's line is written once its process has
+        # run; stamped with the spawn time, it landed after later lines.
+        started = datetime(2020, 1, 1, 1, 2, 3)
+        before = datetime.now().replace(microsecond=0)
+        line = RT.send_log_line("t", "hi", started)
+        after = datetime.now()
+        match = re.fullmatch(r"\[(\d\d:\d\d:\d\d)\] \[send t\] \(one-shot, started 01:02:03\) hi", line)
+        self.assertIsNotNone(match, line)
+        stamp = datetime.combine(before.date(), datetime.strptime(match.group(1), "%H:%M:%S").time())
+        self.assertTrue(before <= stamp <= after, (line, before, after))
+        self.assertRegex(RT.send_log_line("t", "hi"), r"^\[\d\d:\d\d:\d\d\] \[send t\] hi$")
 
     def test_warm_send_logs_one_send_line_leading_its_turn(self):
         # v0.24: the Pairs pane lists sends from main.log; the line is pinned.
@@ -1185,7 +1202,7 @@ class SteerTests(unittest.TestCase):
         reply = json.dumps({"result": "ok", "session_id": self.spec.session_id}).encode()
         self.one_shot_send({"return_value": SimpleNamespace(returncode=0, stdout=reply, stderr=b"")})
         self.assertEqual(len(self.send_lines()), 1)
-        self.assertRegex(self.send_lines()[0], self.SEND_LINE)
+        self.assertRegex(self.send_lines()[0], self.ONE_SHOT_LINE)
         # A timeout kills a child that did run: the prompt was delivered.
         with self.assertRaises(RT.CommandTimeout):
             self.one_shot_send({"side_effect": RT.subprocess.TimeoutExpired("fixture-claude", 5)})

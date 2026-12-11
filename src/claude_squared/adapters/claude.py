@@ -1041,14 +1041,16 @@ class ClaudeAdapter(PairAdapter):
         jsonl_start = _file_size(self.transcript_path(spec))
         # v0.24: the send's main.log line, like the warm runtime's, written
         # only once the --print process ran (a refused or failed spawn
-        # delivered nothing), stamped with its spawn time. A one-shot turn has
+        # delivered nothing). It is stamped with its write time and names the
+        # spawn time in its body ("(one-shot, started HH:MM:SS)", 2026-12-11:
+        # a spawn-time stamp put an earlier time after later lines). A one-shot turn has
         # no log range of its own (its process writes no main.log), so the
         # line only feeds the Pairs pane's activity list.
         logged: list[datetime] = []
 
         def _log_send(at: datetime) -> None:
             logged.append(at)
-            append_send_log_line(spec.name, task_id, delivered, at)
+            append_send_log_line(spec.name, task_id, delivered, started=at)
         try:
             result_json = self._run_print(args, timeout_seconds=timeout_seconds,
                                           pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,

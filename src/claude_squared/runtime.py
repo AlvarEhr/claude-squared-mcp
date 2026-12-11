@@ -482,18 +482,23 @@ def _log_preview(message: str | None, limit: int | None = None) -> str:
     return preview
 
 
-def send_log_line(task_id: str | None, message: str, at: datetime | None = None) -> str:
+def send_log_line(task_id: str | None, message: str, started: datetime | None = None) -> str:
     """v0.24: the one main.log line a delivered send writes,
     ``[HH:MM:SS] [send <task_id>] <preview>`` — the Pairs pane's activity list
     shows what was sent from it. Shared by every delivery path (warm Claude
     runtime, one-shot Claude override, Codex exec) so the format is pinned in
-    one place. ``at`` stamps a line written after the fact (a one-shot send
-    logs once its process has run) with the moment it was sent.
+    one place. The stamp is always the write time. A one-shot send logs once
+    its process has run (subprocess.run has no post-spawn hook), so it passes
+    ``started`` and the line reads
+    ``[HH:MM:SS] [send <task_id>] (one-shot, started HH:MM:SS) <preview>``.
+    Until 2026-12-11 it was stamped with the spawn time instead, which put an
+    earlier stamp after later lines and confused readers.
     """
     # A send with no task id (a direct adapter call outside the task runner)
     # still logs, under the same placeholder the self-woken marker uses.
-    return (f"[{(at or datetime.now()).strftime('%H:%M:%S')}] [send {task_id or 'untracked'}] "
-            f"{_log_preview(message, SEND_PREVIEW_CHARS)}")
+    origin = f"(one-shot, started {started.strftime('%H:%M:%S')}) " if started is not None else ""
+    return (f"[{datetime.now().strftime('%H:%M:%S')}] [send {task_id or 'untracked'}] "
+            f"{origin}{_log_preview(message, SEND_PREVIEW_CHARS)}")
 
 
 def queue_edit_log_line(task_id: str, message: str) -> str:
@@ -3968,14 +3973,14 @@ def install_exit_handler() -> None:
 
 
 def append_send_log_line(pair_name: str, task_id: str | None, message: str,
-                         at: datetime | None = None) -> None:
+                         started: datetime | None = None) -> None:
     """v0.24: log a send delivered OUTSIDE the warm runtime (a Claude per-call
     override's one-shot process). If this process holds a runtime for the
     pair, write through it: it counts main.log's lines once at start and
     slices every later turn's range from that counter, so a bare append would
     shift the ranges of its next turns by one. Never creates a registry (no
     registry, no runtime to keep in step). Best-effort, never raises."""
-    _append_pair_log_line(pair_name, lambda: send_log_line(task_id, message, at))
+    _append_pair_log_line(pair_name, lambda: send_log_line(task_id, message, started))
 
 
 def append_main_log_line(pair_name: str, line: str) -> None:
