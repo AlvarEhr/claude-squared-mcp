@@ -89,10 +89,20 @@ def finish_pending_log(events: Path, receipt: dict) -> None:
 
 
 def append_log(events: Path, receipt: dict, lines: list[str], offset: int) -> None:
+    from claude_squared.runtime import day_change_line
+
     path = Path(receipt["log_path"])
+    st = path.stat() if path.exists() else None
+    # 2026-12-11: the first append after local midnight opens with a DATE
+    # line, as its own element (lines are flattened to one physical line
+    # each). It is decided here and travels in the pending text, so a crash
+    # replays the same bytes instead of deciding again.
+    marker = day_change_line(st.st_mtime if st else None, lines[0]) if lines else None
+    if marker is not None:
+        lines = [marker, *lines]
     text = "".join(line.replace("\r", "").replace("\n", " / ") + "\n" for line in lines)
     receipt["pending_log"] = {
-        "offset": path.stat().st_size if path.exists() else 0,
+        "offset": st.st_size if st else 0,
         "text": text, "events_offset": offset,
     }
     save_receipt(events, receipt)

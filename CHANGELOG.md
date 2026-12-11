@@ -18,6 +18,23 @@ All notable changes to this project are documented here. Format follows
   send. A turn woken by anything else has neither field. Each turn's record
   lists the background task ids it launched (`result.background_launch_ids`).
   `pair_poll` on a self-woken task shows `continues send <id> (woken by …)`.
+- **Dates in `main.log`.** Lines keep their `[HH:MM:SS]` stamp, so no parser
+  changes. A `=== DATE YYYY-MM-DD ===` line is written at each process start
+  (a Claude runtime start, and every Codex exec). The same line goes before the
+  first line written on a new local day, whichever process writes it. The
+  `RUNTIME START`, `BACKGROUND LOST` and self-woken end lines carry the date
+  too. The Pairs pane hides DATE lines; `pair_log` and `pair_poll`'s turn log
+  show them.
+
+### Fixed
+
+- A runtime that exits with 0xC000013A now says so in words ("console close,
+  logoff or shutdown event") in its `CRASHED:` task error, `BACKGROUND LOST`
+  line and self-woken failure. A self-woken failure also names the exit code
+  now.
+- A per-send-override (one-shot) Claude send that ran but failed logged only
+  its `[send]` line. It is now followed by `[error] send <task> failed:
+  <reason>`.
 
 ## [0.25.1] — 2026-12-11
 

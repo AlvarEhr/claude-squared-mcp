@@ -69,6 +69,24 @@ BACKGROUND_EVICT_CEILING_SECONDS = 24 * 3600
 # self-contained. Any change must be made in all three places in sync.
 CRASHED_ERROR_PREFIX = "CRASHED: "
 
+# Windows STATUS_CONTROL_C_EXIT: a console process's exit code when its
+# console is closed, the user logs off or the machine shuts down (or on
+# Ctrl+C, which a pair's own hidden console never receives). 2026-12-11: a
+# crash report read this code as a pair failure when it was the machine
+# restarting, so it is named wherever an exit code is reported.
+STATUS_CONTROL_C_EXIT = 0xC000013A
+
+
+def describe_exit_code(code: int | None, unknown: str = "?") -> str:
+    """``exit code N`` for a runtime's exit, naming 0xC000013A (unsigned, as
+    Popen reports it on Windows, or the signed DWORD -1073741510) as a
+    console close, logoff or shutdown event. ``unknown`` stands in for None."""
+    if code is None:
+        return f"exit code {unknown}"
+    if code in (STATUS_CONTROL_C_EXIT, STATUS_CONTROL_C_EXIT - (1 << 32)):
+        return "exit code 0xC000013A (console close, logoff or shutdown event)"
+    return f"exit code {code}"
+
 # Which session-JSONL rows a foreign turn writes. A pair's own CLI appends
 # bookkeeping rows between turns while background sub-agents run: ``tools-used``
 # (CLI 2.1.322) and, from 2.1.332, ``data-flow-records`` after each sub-agent API
@@ -461,6 +479,68 @@ def send_log_line(task_id: str | None, message: str, at: datetime | None = None)
     # still logs, under the same placeholder the self-woken marker uses.
     return (f"[{(at or datetime.now()).strftime('%H:%M:%S')}] [send {task_id or 'untracked'}] "
             f"{_log_preview(message, SEND_PREVIEW_CHARS)}")
+
+
+SEND_FAILED_REASON_CHARS = 200
+
+
+def send_failed_log_line(task_id: str | None, error: BaseException | str) -> str:
+    """``[HH:MM:SS] [error] send <task_id> failed: <reason>`` — follows a
+    delivered send's ``[send]`` line when its one-shot process then failed
+    (2026-12-11; it used to log the send alone, as if it had worked). The
+    reason is the error's first line. ``[error]`` first, not ``[send …]``:
+    the Pairs pane reads a line opening ``[send <id>]`` as another send's
+    preview, and ``[error]`` as an error entry."""
+    first = next((l for l in str(error).splitlines() if l.strip()), "") or type(error).__name__
+    return (f"[{datetime.now().strftime('%H:%M:%S')}] [error] send {task_id or 'untracked'} "
+            f"failed: {_log_preview(first, SEND_FAILED_REASON_CHARS)}")
+
+
+# ---------- main.log dates ----------
+
+_DATE_LINE_RE = re.compile(r"^\[\d\d:\d\d:\d\d\] === DATE \d{4}-\d\d-\d\d ===$")
+
+
+def date_log_line(now: datetime | None = None) -> str:
+    """``[HH:MM:SS] === DATE YYYY-MM-DD ===`` (2026-12-11). main.log stamps
+    only a time, and a crash at "14:16" was once reported three weeks off.
+    One opens every runtime start (each Codex exec too) and precedes the
+    first line written after local midnight (day_change_line). Readers skip
+    it: the Pairs pane hides "===" lines other than the self-woken banner,
+    and pair_poll slices turns on ``=== TURN `` markers only."""
+    now = now or datetime.now()
+    return f"[{now:%H:%M:%S}] === DATE {now:%Y-%m-%d} ==="
+
+
+def day_change_line(mtime: float | None, first_line: str = "") -> str | None:
+    """The DATE line an append must write first, or None. Stateless so every
+    writer in every process agrees without coordination: a main.log that
+    exists (``mtime`` not None) and was last written on an earlier local day
+    gets one; a new file gets none, nor an append (``first_line``) that
+    already opens with one. Two processes racing the first append after
+    midnight may each write one — harmless."""
+    if mtime is None or _DATE_LINE_RE.match(first_line.split("\n", 1)[0]):
+        return None
+    now = datetime.now()
+    if datetime.fromtimestamp(mtime).date() >= now.date():
+        return None
+    return date_log_line(now)
+
+
+def append_main_log(path: Path, text: str) -> int:
+    """Append ``text`` (one entry, possibly several physical lines) and a
+    newline to a main.log, after a DATE line if the day changed since its
+    last write. Returns the physical lines written, so a caller's line
+    counter stays exact. The check is an fstat of the handle this append
+    opens anyway — cheaper than the open, so no per-path cache (one would
+    also go stale if the file were replaced). A file this open creates has
+    a fresh mtime: no DATE line. Raises OSError."""
+    with open(path, "a", encoding="utf-8") as f:
+        marker = day_change_line(os.fstat(f.fileno()).st_mtime, text)
+        if marker is not None:
+            text = f"{marker}\n{text}"
+        f.write(text + "\n")
+    return text.count("\n") + 1
 
 
 def _label_log_line(line: str, label: str) -> str:
@@ -1270,8 +1350,12 @@ class PairRuntime:
         self._stderr_thread.start()
         # Seed an init banner manually so users tailing know a fresh runtime started
         billing = ", billing=api" if self.spec.billing == "api" else ""
+        # 2026-12-11: every runtime start is dated (a DATE line, and the date
+        # in the banner), whatever day the file was last written.
+        now = datetime.now()
         self._append_main_log_line(
-            f"[{datetime.now().strftime('%H:%M:%S')}] === RUNTIME START "
+            f"{date_log_line(now)}\n"
+            f"[{now:%H:%M:%S}] === RUNTIME START {now:%Y-%m-%d} "
             f"(pair={self.spec.name}, model={self.spec.model}, cwd={self.spec.cwd}{billing}) ==="
         )
 
@@ -1332,10 +1416,11 @@ class PairRuntime:
             code = None
         if self.proc is not None and self.proc is not proc:
             return  # already respawned (send() after a crash): not ours to clear
-        why = (f"the pair's claude process exited (exit code {code if code is not None else '?'}) "
-               f"— its background work died with it")
+        exit_code = describe_exit_code(code)
+        why = f"the pair's claude process exited ({exit_code}) — its background work died with it"
         self._abort_implicit_turn(
-            f"{CRASHED_ERROR_PREFIX}pair runtime exited mid self-woken turn", status="failed")
+            f"{CRASHED_ERROR_PREFIX}pair runtime exited mid self-woken turn ({exit_code})",
+            status="failed")
         self._record_lost_background(why)
 
     def _record_lost_background(self, why: str) -> list[dict[str, Any]]:
@@ -1359,8 +1444,9 @@ class PairRuntime:
                 "note": f"{len(lost)} background task(s) lost ({kinds}): {why}",
             })
             try:
-                ts = datetime.now().strftime("%H:%M:%S")
-                self._append_main_log_line(f"[{ts}] === BACKGROUND LOST ({kinds}): {why} ===")
+                now = datetime.now()  # dated: a loss is read days later
+                self._append_main_log_line(
+                    f"[{now:%H:%M:%S}] === BACKGROUND LOST {now:%Y-%m-%d} ({kinds}): {why} ===")
             except Exception:
                 pass
         return lost
@@ -1626,11 +1712,11 @@ class PairRuntime:
         """
         with self._main_log_lock:
             try:
-                with open(self.main_log_path, "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
                 # Count PHYSICAL lines: a multi-line text/thinking preview is
                 # several lines on disk, and pair_poll slices by line number.
-                self._main_log_lines += line.count("\n") + 1
+                # The count includes a DATE line the append adds after
+                # midnight, so it lands inside the open turn's range.
+                self._main_log_lines += append_main_log(self.main_log_path, line)
                 now = datetime.utcnow()
                 self._last_log_activity_at = now
                 self.last_activity = now
@@ -2353,9 +2439,11 @@ class PairRuntime:
         })
         self._implicit_done.set()
         try:
-            ts = datetime.now().strftime("%H:%M:%S")
+            # Dated after the colon: the Pairs pane matches the opening
+            # banner's literal "=== SELF-WOKEN TURN (".
+            now = datetime.now()
             self._append_main_log_line(
-                f"[{ts}] === SELF-WOKEN TURN {status.upper()}: {reason} ==="
+                f"[{now:%H:%M:%S}] === SELF-WOKEN TURN {status.upper()}: {now:%Y-%m-%d} — {reason} ==="
             )
         except Exception:
             pass
@@ -3188,18 +3276,17 @@ class PairRuntime:
                                 if proc_snapshot is not None else None
                             )
                             stderr_snapshot = self._collect_stderr()
-                            code_str = (
-                                str(returncode) if returncode is not None
-                                else "unknown — runtime cleaned up concurrently"
-                            )
+                            code_str = describe_exit_code(
+                                returncode, unknown="unknown — runtime cleaned up concurrently")
                             # CRASHED: prefix is the parallel of ORPHANED: —
                             # lets wait.py dispatch "claude.exe died mid-turn"
                             # to exit code 6, distinct from generic work errors
-                            # (exit 1). v0.9.8 Bug 4 + Bug 5 fix.
+                            # (exit 1). v0.9.8 Bug 4 + Bug 5 fix. No exit_code=
+                            # (2026-12-11): the headline names the code, and
+                            # CLIError's "(exit N)" suffix would repeat it.
                             raise _runtime_cli_error(self.spec,
-                                f"{CRASHED_ERROR_PREFIX}pair runtime exited mid-turn (exit {code_str})",
+                                f"{CRASHED_ERROR_PREFIX}pair runtime exited mid-turn ({code_str})",
                                 stderr=stderr_snapshot,
-                                exit_code=returncode,
                             )
                         # A refused result must never wait forever on a
                         # frame the CLI went quiet on (the queue is empty,
@@ -3686,8 +3773,19 @@ def append_send_log_line(pair_name: str, task_id: str | None, message: str,
     slices every later turn's range from that counter, so a bare append would
     shift the ranges of its next turns by one. Never creates a registry (no
     registry, no runtime to keep in step). Best-effort, never raises."""
+    _append_pair_log_line(pair_name, lambda: send_log_line(task_id, message, at))
+
+
+def append_send_failed_log_line(pair_name: str, task_id: str | None,
+                                error: BaseException | str) -> None:
+    """Log that a send whose ``[send]`` line was written then failed
+    (send_failed_log_line); same path and guarantees as append_send_log_line."""
+    _append_pair_log_line(pair_name, lambda: send_failed_log_line(task_id, error))
+
+
+def _append_pair_log_line(pair_name: str, make_line: Callable[[], str]) -> None:
     try:
-        line = send_log_line(task_id, message, at)
+        line = make_line()
         reg = _REGISTRY
         rt = reg.get_or_none(pair_name) if reg is not None else None
         if rt is not None:
@@ -3695,8 +3793,7 @@ def append_send_log_line(pair_name: str, task_id: str | None, message: str,
             return
         log_dir = logs_dir() / pair_name
         log_dir.mkdir(parents=True, exist_ok=True)
-        with open(log_dir / "main.log", "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        append_main_log(log_dir / "main.log", line)
     except Exception:
         pass
 

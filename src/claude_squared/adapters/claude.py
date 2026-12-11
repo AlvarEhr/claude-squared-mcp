@@ -1030,7 +1030,8 @@ class ClaudeAdapter(PairAdapter):
         args += self._extra_args(spec)
         env = self._spawn_env(spec)  # a missing key refuses before the task starts
         from claude_squared.async_tasks import mark_task_executing
-        from claude_squared.runtime import append_send_log_line, refuse_if_shutting_down
+        from claude_squared.runtime import (append_send_failed_log_line, append_send_log_line,
+                                            refuse_if_shutting_down)
         refuse_if_shutting_down()
         mark_task_executing(task_id)
         baseline = session_cost_baseline(self.transcript_path(spec))  # what --resume restores
@@ -1040,10 +1041,25 @@ class ClaudeAdapter(PairAdapter):
         # delivered nothing), stamped with its spawn time. A one-shot turn has
         # no log range of its own (its process writes no main.log), so the
         # line only feeds the Pairs pane's activity list.
-        result_json = self._run_print(args, timeout_seconds=timeout_seconds,
-                                      pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,
-                                      on_started=lambda at: append_send_log_line(spec.name, task_id, message, at),
-                                      **({"connector_spec": spec} if connectors.effective(spec.mcp_whitelist) else {}))
+        logged: list[datetime] = []
+
+        def _log_send(at: datetime) -> None:
+            logged.append(at)
+            append_send_log_line(spec.name, task_id, message, at)
+        try:
+            result_json = self._run_print(args, timeout_seconds=timeout_seconds,
+                                          pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,
+                                          on_started=_log_send,
+                                          **({"connector_spec": spec} if connectors.effective(spec.mcp_whitelist) else {}))
+        except Exception as exc:
+            # 2026-12-11: the process ran but failed (CLI error, timeout,
+            # unreadable output). The delivered send keeps its line, as a
+            # warm send that later fails keeps its own, and one more says it
+            # failed — the log no longer reads as if it had worked. A spawn
+            # that never ran logged nothing and adds nothing.
+            if logged:
+                append_send_failed_log_line(spec.name, task_id, exc)
+            raise
         if isinstance(result_json, dict) and result_json.get("total_cost_usd") is not None:
             # v0.23.3: a resumed one-shot process reports the session's running total.
             result_json["_turn_cost_usd"] = cost_share(result_json.get("total_cost_usd"), baseline)

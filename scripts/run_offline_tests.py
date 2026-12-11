@@ -157,6 +157,10 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_self_woken_link.py", "-v",
     ]))
+    commands.append(("main_log_lines", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_main_log_lines.py", "-v",
+    ]))
     commands.append(("quiet_cancellation", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_quiet_cancellation.py", "-v",
