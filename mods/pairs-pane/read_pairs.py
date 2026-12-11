@@ -618,11 +618,11 @@ DATED_MARK = re.compile(r"^=== (?:RUNTIME START|BACKGROUND LOST|SELF-WOKEN TURN 
                         r"(\d{4}-\d\d-\d\d)(?=[\s:]|$)")
 LEAD_DATE = re.compile(r"^\d{4}-\d\d-\d\d\s*(?:—|-{1,2})?\s*")
 SEND_ID = re.compile(r"^(?:\[[^\]]*\] )?\[send ([^\]\s]*)\]")
-# Provisional (2026-12-11): a 0.26 server will stamp a one-shot [send] line
-# with its write time and put the spawn time in the body; the form isn't
-# final, so accept a few, at the body's start or end only.
-SPAWN_HEAD = re.compile(r"^[(\[]?(?:spawned|sent)(?: at)? (\d\d:\d\d:\d\d)[)\]]?(?:\s*[:—–-])?\s*")
-SPAWN_TAIL = re.compile(r"\s*[(\[]?(?:spawned|sent)(?: at)? (\d\d:\d\d:\d\d)[)\]]?$")
+# 0.26: a one-shot [send] line is stamped with its write time (when the
+# process has run) and carries its start time first in the body:
+# "[HH:MM:SS] [send <task>] (one-shot, started HH:MM:SS) <preview>".
+# Warm and Codex sends have no such prefix.
+ONE_SHOT = re.compile(r"^\(one-shot, started (\d\d:\d\d:\d\d)\)\s*")
 COMPACT_SEND = re.compile(r"^/compact\b")
 CONV_COMPACTED = re.compile(r"^=== COMPACTED (\S+) -> (\S+) tokens(?: \(([^)]*)\))? ===")
 SUB_LINE = re.compile(r"^\[sub-agent(?: #\d+)?\]")
@@ -892,13 +892,13 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
             last_text, tool_after = None, False
             if send:
                 body, spawned = send.group(2), None
-                found = SPAWN_HEAD.match(body) or SPAWN_TAIL.search(body)
+                found = ONE_SHOT.match(body)
                 if found:
                     spawned = found.group(1)
-                    body = body[:found.start()] + body[found.end():]
+                    body = body[found.end():]
                 at_row = row
                 if spawned:
-                    # Spawned before midnight, written after it: the day before.
+                    # Started before midnight, written after it: the day before.
                     secs = int(spawned[:2]) * 3600 + int(spawned[3:5]) * 60 + int(spawned[6:])
                     late = row["date"] and row["secs"] is not None and secs > row["secs"] + HALF_DAY
                     at_row = dict(row, at=spawned, date=row["date"] - timedelta(days=1) if late else row["date"])

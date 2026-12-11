@@ -232,8 +232,10 @@ null/empty text as "(message not readable)".
 The server logs `[send <task id>] <preview>` once a send is delivered:
 - warm runtime: after the stdin write, inside the turn's range;
 - Codex: after the child spawned, as the range's first line;
-- one-shot override: after the `--print` process ran, stamped with its spawn
-  time, so it shows only when that turn ends.
+- one-shot override: after the `--print` process ran, so it shows only when
+  that turn ends. From 0.26 it is stamped with that write time and its body
+  starts `(one-shot, started HH:MM:SS)`; before 0.26 it was stamped with the
+  start time.
 
 A failed delivery writes no line. `[steer <uuid>]` lines are flattened to one
 line and capped at 2,000 chars (a send at 300), well inside the pane's
@@ -337,8 +339,10 @@ table above) and three consumers share the text:
   its spawn time. So a `[send <id>]` line starts an entry after any entry
   when its id is one of the pair's known tasks, and after a tool result
   whatever its id. From 0.26 these lines are stamped with their write time
-  (the spawn time moves into the body, and the reader uses it as the item's
-  time when present), so after a DATE marker there is no exemption.
+  and read `[send <task>] (one-shot, started HH:MM:SS) <preview>`. The reader
+  uses the start time as the divider's and send's time (the day before when
+  it started before midnight) and strips the prefix from the preview. After
+  a DATE marker there is no exemption.
 - `conversation` → `detail.conversation`, oldest first; the mod groups it by
   turn, newest turn first, each group under its divider. Kinds: `turn`
   (divider at `[send <id>]` or `=== SELF-WOKEN TURN (`), `send`, `steer`,

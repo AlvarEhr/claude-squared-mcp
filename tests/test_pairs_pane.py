@@ -1773,16 +1773,18 @@ class ConversationTests(unittest.TestCase):
         tasks, conv = self.dividers(["[09:59:59] === DATE 2026-12-09 ==="] + lines, ["11111111", "22222222"])
         self.assertEqual(tasks, ["11111111"])
         self.assertFalse(any(item["kind"] == "steer" for item in conv))
-        # Provisional: a spawn time in the body is the divider's time (the
-        # day before when spawned before midnight), and leaves the text.
+        # 0.26 one-shot form: the stamp is the write time, the body starts
+        # "(one-shot, started HH:MM:SS)". The start time is the divider's and
+        # the send's time (the day before when started before midnight), and
+        # the prefix leaves the text. Only that exact form counts.
         conv = self.build(["[00:05:00] === DATE 2026-12-12 ===",
-                           "[00:05:00] [send 55555555-e] (spawned 23:59:50) Build it",
-                           "[00:06:00] [send 66666666-f] Test it (sent 00:05:30)",
-                           "[00:07:00] [send 77777777-a] spawned at 00:06:30: Ship it"])
+                           "[00:05:00] [send 55555555-e] (one-shot, started 23:59:50) Build it",
+                           "[00:06:00] [send 66666666-f] (one-shot, started 00:05:30) Test it",
+                           "[00:07:00] [send 77777777-a] (spawned 00:06:30) Ship it"])
         self.assertEqual([(item["kind"], item["at"], item["date"], item["text"]) for item in conv], [
             ("turn", "23:59:50", "2026-12-11", None), ("send", "23:59:50", "2026-12-11", "Build it"),
             ("turn", "00:05:30", "2026-12-12", None), ("send", "00:05:30", "2026-12-12", "Test it"),
-            ("turn", "00:06:30", "2026-12-12", None), ("send", "00:06:30", "2026-12-12", "Ship it")])
+            ("turn", "00:07:00", "2026-12-12", None), ("send", "00:07:00", "2026-12-12", "(spawned 00:06:30) Ship it")])
         # A one-shot send stopped by pair_stop (the server's [stopped] line).
         conv = self.build(["[10:00:00] [send 11111111-a] Go",
                            "[10:00:09] [stopped] send 11111111-a stopped by pair_stop (its one-shot process had "
