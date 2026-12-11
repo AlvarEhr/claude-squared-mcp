@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { PANE_PREFIX, TASK_RE, parseLog, sendLine, sendNote, shortReason } from '../hooks/register'
+import { PANE_PREFIX, TASK_RE, dividerLine, itemWhen, parseLog, sendLine, sendNote, shortReason } from '../hooks/register'
 import { localTime } from '../hooks/time'
 
 const PANE = {
@@ -195,6 +195,7 @@ test('clicking an activity entry loads that call in full and clicking again clos
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'detail-scout' })
   await clock.advance(1)
+  await ui.press({ key: 'tools-toggle-scout' })
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
   await ui.press({ key: 'entry-scout-1' })
   expect(requests.at(-1)?.tool).toEqual({ pair: 'scout', tag: 'T-7' })
@@ -235,6 +236,7 @@ test('sub-agents list in the details and swap the activity list to their own cal
   await clock.advance(1)
   expect((await ui.find({ type: 'Text', text: /#7 coder/ }))?.text).toContain('Fix C4')
   // The launch line in the pair's own activity opens that sub-agent too.
+  await ui.press({ key: 'tools-toggle-scout' })
   await ui.press({ key: 'entry-scout-0' })
   await clock.advance(1)
   expect(requests.at(-1)?.focus).toEqual({ scout: 8 })
@@ -244,7 +246,7 @@ test('sub-agents list in the details and swap the activity list to their own cal
   await ui.press({ key: 'unfocus-scout' })
   await clock.advance(1)
   expect(requests.at(-1)?.focus).toEqual({})
-  expect((await ui.find({ type: 'Text', text: /Activity · newest first/ }))?.text).toBeDefined()
+  expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▾ Tool activity (1)')
   await ui.unmount()
 })
 
@@ -320,6 +322,9 @@ test('scope and expansion reach the reader; collapsed rows show no log detail', 
   await clock.advance(1)
   expect(requests.at(-1)?.expanded).toEqual(['scout'])
   expect(requests.at(-1)?.cache).toEqual({ tasks: { example: { summary: { status: 'running' } } } })
+  // Tool activity starts collapsed in an expanded card too.
+  expect(await ui.find({ type: 'Text', text: /Running the tests/ })).toBeUndefined()
+  await ui.press({ key: 'tools-toggle-scout' })
   expect((await ui.find({ type: 'Text', text: /Running the tests/ }))?.text).toBe('Running the tests')
   await ui.press({ key: 'all' })
   await clock.advance(1)
@@ -518,6 +523,7 @@ test('expanded reply and log controls are local; transcript pages load only on r
   expect((await ui.find({ type: 'Text', text: /^Latest reply · / }))?.text).toBe(`Latest reply · ${localTime('2026-10-26T20:30:00Z')} · a newer turn is running`)
   expect((await ui.find({ type: 'Text', text: /Check the change/ }))?.text).toBe('↳ Check the change')
   expect((await ui.find({ key: 'reply-scout' }))?.props.text).not.toContain('reply line 19')
+  await ui.press({ key: 'tools-toggle-scout' })
   expect(await ui.find({ type: 'Text', text: /log line 0 / })).toBeUndefined()
   // Newest first: the latest entry leads the list.
   expect((await ui.findAll({ type: 'Text', text: /log line \d+ / }))[0]?.text).toContain('log line 21 ')
@@ -647,6 +653,7 @@ test('expanded detail never retains an old log tail when its refresh is unavaila
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'detail-scout' })
+  await ui.press({ key: 'tools-toggle-scout' })
   expect((await ui.find({ type: 'Text', text: /older day/ }))?.text).toBe('older day')
   await clock.advance(1)
   expect(await ui.find({ type: 'Text', text: /older day/ })).toBeUndefined()
@@ -841,7 +848,7 @@ test('a collapsed card keeps its detail only while the turn is the same', async 
   await clock.advance(5000)
   await ui.press({ key: 'detail-scout' })
   expect(await ui.find({ key: 'reply-scout' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /Loading reply/ }))?.text).toContain('Loading')
+  expect((await ui.find({ type: 'Text', text: /Loading conversation/ }))?.text).toBe('Loading conversation…')
   await clock.advance(1)
   expect((await ui.find({ key: 'reply-scout' }))?.props.text).toBe('Reply of turn-2')
   await ui.unmount()
@@ -1177,5 +1184,277 @@ test('a session that ends while a send is in flight gets no note; its successor 
   await clock.advance(1000)
   expect(session.appended()).toHaveLength(0)
   expect(await ui.find({ type: 'Text', text: /Queued as task/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+// Main.log's conversation as the 0.4.0 reader sends it: oldest first, turns counted in its window.
+function day(now = new Date()) {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+const TODAY = day()
+const EARLIER = TODAY.endsWith('-01-05') ? `${TODAY.slice(0, 4)}-01-06` : `${TODAY.slice(0, 4)}-01-05`
+const EARLIER_LABEL = EARLIER.endsWith('-06') ? 'Jan 6' : 'Jan 5'
+const LONG = `Reading the parser module first. ${'It handles nested quotes and escapes. '.repeat(10)}The end of the thought.`
+const CONVERSATION = [
+  { kind: 'turn', turn: 1, at: '09:00:00', date: EARLIER, text: null, start: 'send', task: '8288a030' },
+  { kind: 'send', turn: 1, at: '09:00:00', date: EARLIER, text: 'Review the parser' },
+  { kind: 'text', turn: 1, at: '09:01:00', date: EARLIER, text: 'Looking at it now' },
+  { kind: 'reply', turn: 1, at: '09:05:00', date: EARLIER, text: 'Older answer', latest: false },
+  { kind: 'event', turn: 1, at: '09:06:00', date: EARLIER, text: null, label: 'stopped' },
+  { kind: 'turn', turn: 2, at: '10:00:00', date: EARLIER, text: null, start: 'self_woken', task: 'abcd1234', continues: null },
+  { kind: 'text', turn: 2, at: '10:00:05', date: EARLIER, text: 'Quiet background check' },
+  { kind: 'turn', turn: 3, at: '14:02:00', date: TODAY, text: null, start: 'self_woken', task: 'ef015678', continues: '8288a030' },
+  { kind: 'text', turn: 3, at: '14:02:10', date: TODAY, text: LONG },
+  { kind: 'steer', turn: 3, at: '14:03:00', date: TODAY, text: `${PANE_PREFIX}also the docs` },
+  { kind: 'to_session', turn: 3, at: '14:04:00', date: TODAY, text: 'status: parser reviewed', to: 'session', tag: 'T-9' },
+  { kind: 'event', turn: 3, at: '14:04:30', date: TODAY, text: 'agent: lost on restart', label: 'background lost' },
+  { kind: 'reply', turn: 3, at: '14:05:00', date: TODAY, text: null, latest: true },
+]
+// Drawn turns newest first, each under its divider: 0 divider, 1 latest reply, 2 event, 3 to_session,
+// 4 steer, 5 long text, 6 divider, 7 quiet text, 8 divider, 9 event, 10 older reply, 11 text, 12 send.
+function talker(name: string, extra: Record<string, unknown> = {}) {
+  return { ...row(name, 'manager-session'), status: 'idle', turn: null,
+    detail: { reply: 'Finished reply', reply_at: null, logs: ['[14:01:00] [T-3] [tool_use] Read({"file_path": "parser.py"})'],
+      note: null, conversation: CONVERSATION, ...extra } }
+}
+
+test('the conversation lists turns newest first under their dividers, older turns dimmed, on desktop and terminal', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout')] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ key: 'conv-toggle-scout' })).toBeUndefined()
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    expect((await ui.find({ key: 'conv-toggle-scout' }))?.props.label).toBe('▾ Conversation')
+    // Thirteen entries: the oldest send waits behind Show more.
+    expect(await ui.find({ type: 'Text', text: /^Review the parser$/ })).toBeUndefined()
+    await ui.press({ key: 'conv-more-scout' })
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    // Each turn under its divider, newest turn first, its items newest first.
+    const order = ['── self-woken · 14:02 · continues send 8288a030 ──', 'Latest reply', 'background lost · 14:04',
+      'pair → session · 14:04', 'you (pane) · steer · 14:03', 'pair · 14:02',
+      `── self-woken · ${EARLIER_LABEL} 10:00 ──`, `pair · ${EARLIER_LABEL} 10:00`,
+      `── turn · ${EARLIER_LABEL} 09:00 · send 8288a030 ──`, `stopped · ${EARLIER_LABEL} 09:06`, `reply · ${EARLIER_LABEL} 09:05`,
+      `pair · ${EARLIER_LABEL} 09:01`, `manager · ${EARLIER_LABEL} 09:00`]
+    for (const label of order) expect(texts).toContain(label)
+    expect(order.map(label => texts.indexOf(label))).toEqual(order.map(label => texts.indexOf(label)).slice().sort((a, b) => a - b))
+    // The pane's prefix is the author, not the words.
+    expect(texts).toContain('also the docs')
+    expect(texts.some(item => item.includes(PANE_PREFIX))).toBe(false)
+    // The newest turn reads plainly; older turns are dimmed.
+    expect((await ui.find({ type: 'Text', text: /^also the docs$/ }))?.props.dimColor).toBe(false)
+    expect((await ui.find({ type: 'Text', text: /^Older answer$/ }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ type: 'Text', text: /^Review the parser$/ }))?.props.dimColor).toBe(true)
+    // Events take a warning or error colour, dimmed when their turn is over.
+    const lost = await ui.find({ type: 'Text', text: /^background lost/ })
+    expect(lost?.props.color).toBe('warning')
+    expect(lost?.props.dimColor).toBe(false)
+    expect((await ui.find({ type: 'Text', text: /^stopped · / }))?.props.dimColor).toBe(true)
+    // The latest reply is open, as the old block drew it.
+    if (surface === 'desktop') expect((await ui.find({ key: 'reply-scout' }))?.props.text).toBe('Finished reply')
+    else expect((await ui.find({ type: 'Text', text: /^Finished reply$/ }))?.text).toBe('Finished reply')
+    await ui.press({ key: 'conv-more-scout' })
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('a self-woken divider without a continued send, an event in error colour, and the date only off today', async () => {
+  const today = '2026-12-11'
+  expect(dividerLine({ kind: 'turn', turn: 1, at: '14:02:03', date: today, text: null, start: 'send', task: '8288a030' }, today))
+    .toBe('── turn · 14:02 · send 8288a030 ──')
+  expect(dividerLine({ kind: 'turn', turn: 1, at: '14:02:03', date: '2026-12-09', text: null, start: 'self_woken', task: 'ab', continues: null }, today))
+    .toBe('── self-woken · Dec 9 14:02 ──')
+  expect(dividerLine({ kind: 'turn', turn: 1, at: null, date: null, text: null, start: 'self_woken', continues: '8288a030' }, today))
+    .toBe('── self-woken · continues send 8288a030 ──')
+  expect(itemWhen({ at: '23:59:00', date: '2025-12-31' }, today)).toBe('Dec 31 2025 23:59')
+  expect(itemWhen({ at: '08:00:00', date: null }, today)).toBe('08:00')
+})
+
+test('the latest reply folds and unfolds; a long item opens on click; a message to a session opens its call', async ($, on) => {
+  const clock = base(on)
+  const requests = reader(on, request => request.tool ? { tool: { input: '{"to": "uds:x", "message": "status"}', language: 'json' } }
+    : { rows: [talker('scout', { reply: Array.from({ length: 20 }, (_, i) => `reply line ${i}`).join('\n') })] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'detail-scout' })
+  await clock.advance(1)
+  expect((await ui.find({ key: 'reply-scout' }))?.props.text).not.toContain('reply line 19')
+  expect(await ui.find({ key: 'reply-more-scout' })).toBeDefined()
+  await ui.press({ key: 'conv-item-scout-1' })
+  expect(await ui.find({ key: 'reply-scout' })).toBeUndefined()
+  expect(await ui.find({ key: 'reply-more-scout' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^reply line 0/ }))?.text).toBe('reply line 0\nreply line 1\nreply line 2 …')
+  expect((await ui.find({ type: 'Text', text: /^Latest reply$/ }))?.text).toBe('Latest reply')
+  await ui.press({ key: 'conv-body-scout-1' })
+  expect((await ui.find({ key: 'reply-scout' }))?.props.text).toContain('reply line 11')
+  // A long item shows its first few lines until clicked.
+  const short = (await ui.find({ type: 'Text', text: /^Reading the parser/ }))?.text
+  expect(short?.endsWith('…')).toBe(true)
+  expect(short!.length).toBeLessThan(LONG.length)
+  await ui.press({ key: 'conv-item-scout-5' })
+  expect((await ui.find({ type: 'Text', text: /^Reading the parser/ }))?.text).toBe(LONG)
+  await ui.press({ key: 'conv-item-scout-5' })
+  expect((await ui.find({ type: 'Text', text: /^Reading the parser/ }))?.text).toBe(short)
+  // A short item has nothing to open: no button.
+  expect(await ui.find({ key: 'conv-item-scout-4' })).toBeUndefined()
+  await ui.press({ key: 'conv-item-scout-3' })
+  expect(requests.at(-1)?.tool).toEqual({ pair: 'scout', tag: 'T-9' })
+  expect((await ui.find({ type: 'Code' }))?.props.source).toBe('{"to": "uds:x", "message": "status"}')
+  await ui.press({ key: 'conv-item-scout-3' })
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
+  await ui.press({ key: 'conv-item-scout-1' })
+  expect(await ui.find({ key: 'reply-scout' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Messages hides the narration and events, drops a divider left empty, and is kept per pair', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout'), talker('helper')] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await ui.press({ key: 'detail-helper' })
+    await clock.advance(1)
+    if (surface === 'desktop') {
+      expect((await ui.find({ key: 'conv-all-scout' }))?.props.dimColor).toBe(false)
+      expect((await ui.find({ key: 'conv-messages-scout' }))?.props.dimColor).toBe(true)
+      await ui.press({ key: 'conv-messages-scout' })
+    }
+    // The switch outlives a remount and the card's closing; the terminal sees the desktop's choice.
+    await ui.press({ key: 'detail-scout' })
+    await ui.press({ key: 'detail-scout' })
+    expect((await ui.find({ key: 'conv-all-scout' }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ key: 'conv-messages-scout' }))?.props.dimColor).toBe(false)
+    const scout = await ui.find({ key: 'row-scout' })
+    const helper = await ui.find({ key: 'row-helper' })
+    const shown = JSON.stringify(scout)
+    for (const gone of ['Looking at it now', 'Reading the parser', 'stopped · ', 'background lost', 'Quiet background check', '── self-woken · Jan'])
+      expect(shown).not.toContain(gone)
+    for (const kept of ['Latest reply', 'Older answer', 'also the docs', 'status: parser reviewed', 'Review the parser',
+      '── self-woken · 14:02 · continues send 8288a030 ──', '── turn · '])
+      expect(shown).toContain(kept)
+    // The other pair keeps All.
+    expect(JSON.stringify(helper)).toContain('Looking at it now')
+    expect((await ui.find({ key: 'conv-all-helper' }))?.props.dimColor).toBe(false)
+    if (surface === 'terminal') {
+      await ui.press({ key: 'conv-all-scout' })
+      expect(JSON.stringify(await ui.find({ key: 'row-scout' }))).toContain('Looking at it now')
+    }
+    await ui.press({ key: 'detail-scout' })
+    await ui.press({ key: 'detail-helper' })
+    await ui.unmount()
+  }
+})
+
+test('Tool activity starts folded with its count; Sub-agents opens while one runs, and picking one opens its calls', async ($, on) => {
+  const clock = base(on)
+  let running = false
+  const requests = reader(on, request => {
+    const focused = request.focus?.scout === 8
+    return { rows: [talker('scout', {
+      logs: focused ? ['[20:41:27] [toolu_01X] [tool_use] Bash({"command": "ls"})']
+        : ['[20:20:00] [T-1] [tool_use] Read({"file_path": "a.py"})', '[20:20:01] [T-1] [tool_result] exit 0 ok',
+          '[20:20:02] [T-2] [tool_result ERR] exit 1 boom'],
+      subagents: [{ id: 8, type: 'docs-writer', description: 'Condense the plan', status: running ? 'running' : 'done', at: '20:22' }],
+      ...(focused ? { focus: { id: 8, type: 'docs-writer', description: 'Condense the plan', status: 'running' } } : {}) })] }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    running = false
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    // The quiet success is not counted: it repeats its call.
+    expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▸ Tool activity (2)')
+    expect(await ui.find({ type: 'Text', text: /file_path/ })).toBeUndefined()
+    expect((await ui.find({ key: 'subs-toggle-scout' }))?.props.label).toBe('▸ Sub-agents (1)')
+    expect(await ui.find({ type: 'Text', text: /#8 docs-writer/ })).toBeUndefined()
+    await ui.press({ key: 'tools-toggle-scout' })
+    expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▾ Tool activity (2)')
+    expect((await ui.find({ type: 'Text', text: /file_path/ }))?.text).toContain('a.py')
+    await ui.press({ key: 'tools-toggle-scout' })
+    running = true
+    await clock.advance(5000)
+    expect((await ui.find({ key: 'subs-toggle-scout' }))?.props.label).toBe('▾ Sub-agents (1)')
+    await ui.press({ key: 'sub-scout-8' })
+    await clock.advance(1)
+    expect(requests.at(-1)?.focus).toEqual({ scout: 8 })
+    expect((await ui.find({ type: 'Text', text: /Activity · #8/ }))?.text).toBe('▾ Activity · #8 docs-writer · live')
+    expect((await ui.find({ type: 'Text', text: /"command": "ls"/ }))?.text).toBeDefined()
+    expect(await ui.find({ key: 'unfocus-scout' })).toBeDefined()
+    await ui.press({ key: 'sub-scout-8' })
+    await clock.advance(1)
+    expect(requests.at(-1)?.focus).toEqual({})
+    // Back on the pair's own calls, the section stays open.
+    expect((await ui.find({ key: 'tools-toggle-scout' }))?.props.label).toBe('▾ Tool activity (2)')
+    await ui.press({ key: 'tools-toggle-scout' })
+    if (surface === 'terminal') {
+      // The person's choice beats the running default.
+      await ui.press({ key: 'subs-toggle-scout' })
+      expect(await ui.find({ type: 'Text', text: /#8 docs-writer/ })).toBeUndefined()
+      expect((await ui.find({ key: 'subs-toggle-scout' }))?.props.label).toBe('▸ Sub-agents (1)')
+    }
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('without conversation items (an older reader, an unreadable log) the latest reply stands alone', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout', { conversation: undefined, note: 'Reply over the read limit' }),
+    talker('helper', { conversation: [] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    for (const name of ['scout', 'helper']) {
+      await ui.press({ key: `detail-${name}` })
+      await clock.advance(1)
+      const card = JSON.stringify(await ui.find({ key: `row-${name}` }))
+      expect(card).toContain('Latest reply')
+      expect(card).toContain('Finished reply')
+      expect(card).not.toContain('──')
+      expect(card).not.toContain('No messages yet')
+      expect(await ui.find({ key: `conv-more-${name}` })).toBeUndefined()
+      await ui.press({ key: `detail-${name}` })
+    }
+    await ui.press({ key: 'detail-scout' })
+    expect((await ui.find({ type: 'Text', text: /^Reply over the read limit$/ }))?.props.dimColor).toBe(true)
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('a long conversation shows its newest twelve entries until asked for more', async ($, on) => {
+  const clock = base(on)
+  const many = Array.from({ length: 20 }, (_, i) => ({ kind: 'text', turn: 1, at: `12:${String(i).padStart(2, '0')}:00`, date: null, text: `note ${i}` }))
+  reader(on, () => ({ rows: [talker('scout', { conversation: [{ kind: 'turn', turn: 1, at: '12:00:00', date: null, text: null, start: 'send', task: 'aa' }, ...many,
+    { kind: 'reply', turn: 1, at: null, date: null, text: null, latest: true }] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'detail-scout' })
+  await clock.advance(1)
+  // The divider heads its turn; the cut counts it.
+  const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+  expect(texts.indexOf('── turn · 12:00 · send aa ──')).toBeLessThan(texts.indexOf('Latest reply'))
+  expect(texts.indexOf('Latest reply')).toBeLessThan(texts.indexOf('note 19'))
+  expect((await ui.findAll({ type: 'Text', text: /^note \d+$/ })).map(item => item.text)[0]).toBe('note 19')
+  expect(await ui.findAll({ type: 'Text', text: /^note \d+$/ })).toHaveLength(10)
+  expect((await ui.find({ key: 'conv-more-scout' }))?.props.label).toBe('Show 10 more')
+  await ui.press({ key: 'conv-more-scout' })
+  expect(await ui.findAll({ type: 'Text', text: /^note \d+$/ })).toHaveLength(20)
+  expect((await ui.find({ type: 'Text', text: /^── turn/ }))?.text).toBe('── turn · 12:00 · send aa ──')
+  await ui.press({ key: 'conv-toggle-scout' })
+  expect(await ui.find({ type: 'Text', text: /^note \d+$/ })).toBeUndefined()
+  expect(await ui.find({ key: 'conv-messages-scout' })).toBeUndefined()
   await ui.unmount()
 })

@@ -7,7 +7,7 @@ No process is stopped, and no registry/task/activity/watch file is changed.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import heapq
 import html
 import json
@@ -49,6 +49,7 @@ class Reads:
         self.budget_limited = False
         self.task_discovery_limited = False
         self.heads = 0
+        self.log_bytes = 0  # main.log windows (log_window), outside BYTE_BUDGET
 
     def json(self, path, limit=JSON_LIMIT):
         path = Path(path)
@@ -200,7 +201,8 @@ def task_summaries(pairs, names, references, reader, reads, now, cache, show_all
     for filename, (stat, path) in candidates.items():
         old = previous.get(filename)
         if (isinstance(old, dict) and old.get("mtime") == str(stat.st_mtime_ns) and old.get("size") == stat.st_size
-                and isinstance(old.get("summary"), dict)):
+                and isinstance(old.get("summary"), dict)
+                and (not old["summary"].get("self_woken") or "continues_task" in old["summary"])):
             summary = old["summary"]
         elif only is not None and filename not in referenced and foreign_task(path, only, previous, reads):
             continue  # another pair's task: never parsed for a one-pair check
@@ -239,6 +241,15 @@ def summarize_task(data, filename, reader):
     context = result.get("context") if isinstance(result, dict) else None
     if isinstance(context, dict):
         summary["result_context"] = {key: context.get(key) for key in ("tokens_used", "tokens_max")}
+    # 0.4.0 pane: a self-woken task names the send it continues; the key is
+    # always set on self-woken summaries so a cached one from an older reader
+    # (without it) is re-read once (task_summaries).
+    continues = data.get("continues_task")
+    if summary.get("self_woken") or isinstance(continues, str):
+        summary["continues_task"] = continues[:64] if isinstance(continues, str) else None
+    woken = data.get("woken_by")
+    if isinstance(woken, list):
+        summary["woken_by"] = [item[:64] for item in woken if isinstance(item, str)][:8]
     return summary
 
 
@@ -355,9 +366,11 @@ def _project_dir(root, spec):
     return root / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", cwd) if isinstance(cwd, str) else None
 
 
-def subagents(root, name):
+def subagents(root, name, text=None):
     """A Claude pair's sub-agents, running first then newest: launches and
-    returns from the main log's recent tail, finished ones from their logs."""
+    returns from the main log's recent tail, finished ones from their logs.
+    ``text`` is that tail when the caller already read it (log_window);
+    otherwise the last SUB_SCAN bytes are read here."""
     logs = root / "pairs" / "logs" / name
     found = {}
     try:
@@ -369,13 +382,14 @@ def subagents(root, name):
         if match:
             ident = int(match.group(1))
             found[ident] = {"id": ident, "type": match.group(2), "description": "", "status": "done", "at": None}
-    try:
-        with (logs / "main.log").open("rb") as stream:
-            size = stream.seek(0, 2)
-            stream.seek(max(0, size - SUB_SCAN))
-            text = stream.read(SUB_SCAN).decode("utf-8", "replace")
-    except OSError:
-        text = ""
+    if text is None:
+        try:
+            with (logs / "main.log").open("rb") as stream:
+                size = stream.seek(0, 2)
+                stream.seek(max(0, size - SUB_SCAN))
+                text = stream.read(SUB_SCAN).decode("utf-8", "replace")
+        except OSError:
+            text = ""
     waiting = []  # launches whose task_started line has not been seen yet
     for line in text.splitlines():
         launch = SUB_LAUNCH.match(line)
@@ -493,8 +507,8 @@ def _jsonl_lines(path, size=64 * 1024):
     return lines[-120:]
 
 
-def subagent_activity(root, name, spec, ident):
-    rows, found = subagents(root, name)
+def subagent_activity(root, name, spec, ident, text=None):
+    rows, found = subagents(root, name, text)
     if ident not in found:
         return None
     path, extracted = sub_transcript(root, name, spec, ident, found)
@@ -523,9 +537,14 @@ def task_outcome(data):
     return status
 
 
-def task_detail(pairs, tasks, reads, parse, window_turns=()):
+def latest_task(tasks, parse):
+    """The pair's latest finished task summary (its reply is the latest reply)."""
     completed = [t for t in tasks if t.get("status") != "running" and parse(t.get("finished_at"))]
-    latest = max(completed, key=lambda t: parse(t["finished_at"])) if completed else None
+    return max(completed, key=lambda t: parse(t["finished_at"])) if completed else None
+
+
+def task_detail(pairs, tasks, reads, parse, window_turns=()):
+    latest = latest_task(tasks, parse)
     filename = latest.get("filename") if latest else None
     data = None
     if isinstance(filename, str) and re.fullmatch(r"[A-Za-z0-9_-]+\.json", filename):
@@ -546,6 +565,341 @@ def task_detail(pairs, tasks, reads, parse, window_turns=()):
             "reply_interim": interim,
             "logs": [], "note": None if reply is not None or outcome in ("orphaned", "failed", "stopped", "crashed")
             else "Latest reply unavailable within the read limits."}
+
+
+# 0.4.0 pane: one bounded main.log read per expanded row feeds the
+# conversation, the pair's own tool activity and the sub-agent list.
+LOG_CHUNK = 256 * 1024
+LOG_READ = 1024 * 1024
+LOG_TURNS = 6
+CONV_ITEMS = 80
+CONV_TEXT = 2000
+LOG_LINES = 60
+LOG_LINE_CHARS = 4000
+TEXT_PREVIEW = 400  # the server's [text] cap: an older reply at this length was cut
+HALF_DAY = 12 * 3600
+TURN_START = re.compile(rb"\n(?:\[[^\]\n]{0,40}\] )?(?:\[send |=== SELF-WOKEN TURN \()")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+STAMP = re.compile(r"^\[(?:(\d{4}-\d\d-\d\d)[ T])?(\d\d):(\d\d):(\d\d)(?:\.\d+)?\] ?")
+# A log entry's first line; anything else continues the entry before it
+# (a multi-line tool result or text). Real lines are stamped; "[T-n] " and
+# the kind labels also open one so stamp-less fixtures parse.
+ENTRY_START = re.compile(r"^(?:\[(?:\d{4}-\d\d-\d\d[ T])?\d\d:\d\d:\d\d(?:\.\d+)?\]|\[T-\d+\] |\[sub-agent\b"
+                         r"|\[(?:text|thinking|summary|user|status|error|system:[^\]]*)\]|\[(?:send|steer) )")
+# A Claude tool result's preview is its first 120 characters, newlines kept
+# (runtime.py); a stamped line inside that span with an earlier time is a
+# quoted log line (a pair reading main.log), not an entry.
+RESULT_HEAD = re.compile(r"^(?:\[[^\]]*\] )?(?:\[sub-agent(?: #\d+)?\] )?\[T-\d+\] \[tool_result(?: ERR)?\] ?")
+TOOL_PREVIEW = 120
+DATE_MARK = re.compile(r"^(?:\[[^\]]*\] ?)?=== DATE (\d{4}-\d\d-\d\d) ===")
+DATED_MARK = re.compile(r"^=== (?:RUNTIME START|BACKGROUND LOST|SELF-WOKEN TURN FAILED)\b")
+# A date in a RUNTIME START / BACKGROUND LOST / SELF-WOKEN TURN FAILED marker
+# (format lands on another branch): standalone, not inside a path or name.
+MARK_DATE = re.compile(r"(?:^|[\s(,=\[])(\d{4}-\d\d-\d\d)(?=[\s),;:\]T]|$)")
+SUB_LINE = re.compile(r"^\[sub-agent(?: #\d+)?\]")
+CONV_SEND = re.compile(r"^\[send ([^\]\s]*)\] ?(.*)$")
+CONV_STEER = re.compile(r"^\[steer [^\]\s]*\] ?(.*)$")
+CONV_TEXT_LINE = re.compile(r"^\[text\] ?(.*)$")
+CONV_USER = re.compile(r"^\[user\] ?(.*)$")
+CONV_WOKE = re.compile(r"^=== SELF-WOKEN TURN \(task ([^)\s]*)\)")
+CONV_WOKE_END = re.compile(r"^=== SELF-WOKEN TURN (STOPPED|FAILED)\b[^:]*:? ?(.*?)(?: ===)?$")
+CONV_TURN_END = re.compile(r"^=== TURN ([A-Z_]+)\b:? ?(.*?)(?: ===)?$")
+CONV_LOST = re.compile(r"^=== BACKGROUND LOST\b[^:]*:? ?(.*?)(?: ===)?$")
+OWN_TOOL = re.compile(r"^\[T-\d+\] ")
+OWN_CALL = re.compile(r"^\[T-\d+\] \[(?:tool_use\]|-> sub-agent )")
+SEND_MESSAGE = re.compile(r"^\[(T-\d+)\] \[tool_use\] SendMessage\((.*)$")
+SUB_AGENT_ID = re.compile(r"^a[0-9a-f]{16}$")
+CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer) )")
+LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async agent launched|\[background launch: agent\])")
+RECORD_EVENTS = {"crashed": ("crashed",), "orphaned": ("orphaned",),
+                 "failed": ("failed", "self-woken turn failed"), "stopped": ("stopped", "self-woken turn stopped")}
+
+
+def log_window(path, reads=None):
+    """main.log's tail, read backward in LOG_CHUNK steps up to LOG_READ bytes,
+    stopping once it holds LOG_TURNS turn starts (or reaches the file start);
+    a cut first line is dropped. None when the log can't be read."""
+    data, chunks = b"", 0
+    try:
+        with path.open("rb") as stream:
+            size = position = stream.seek(0, 2)
+            mtime = os.fstat(stream.fileno()).st_mtime
+            while position > 0 and size - position < LOG_READ:
+                at = max(0, position - LOG_CHUNK, size - LOG_READ)
+                stream.seek(at)
+                data = stream.read(position - at) + data
+                position, chunks = at, chunks + 1
+                if len(TURN_START.findall((b"" if position else b"\n") + data)) >= LOG_TURNS:
+                    break
+    except OSError:
+        return None
+    if reads is not None:
+        reads.log_bytes += len(data)
+    text = data.decode("utf-8", "replace")
+    if position > 0:
+        cut = text.find("\n")
+        text = text[cut + 1:] if cut >= 0 else ""
+    return {"text": text, "mtime": mtime, "start": position, "size": size, "read": len(data), "chunks": chunks}
+
+
+def _clean(line):
+    line = ANSI.sub("", line)
+    return "".join(c if c.isprintable() else " " for c in line)
+
+
+def _secs(stamp):
+    return int(stamp.group(2)) * 3600 + int(stamp.group(3)) * 60 + int(stamp.group(4)) if stamp else None
+
+
+def _entries(text):
+    """Log entries in physical order, each [head line, continuation lines…]
+    (folded with " / " for display, as tail() does)."""
+    entries, budget, head = [], 0, None
+    for line in text.splitlines():
+        line = _clean(line)
+        start = bool(ENTRY_START.match(line) or DATE_MARK.match(line))
+        secs = _secs(STAMP.match(line)) if start else None
+        if start and budget > 0 and secs is not None and head is not None and 0 < head - secs <= HALF_DAY:
+            start = False
+        if start:
+            entries.append([line.rstrip()])
+            result = RESULT_HEAD.match(line)
+            budget, head = (TOOL_PREVIEW - len(line) + result.end() if result else 0), secs
+        elif entries:  # one before the first entry belongs to a cut entry
+            entries[-1].append(line)
+            budget -= len(line) + 1
+    return entries
+
+
+def _folded(parts):
+    return parts[0] + "".join(" / " + part.strip() for part in parts[1:] if part.strip())
+
+
+def own_logs(entries):
+    """The pair's own tool/system lines, newest LOG_LINES: no sub-agent lines,
+    no conversation kinds, no background-launch bookkeeping."""
+    lines = []
+    for parts in entries:
+        stamp = STAMP.match(parts[0])
+        rest = parts[0][stamp.end():] if stamp else parts[0]
+        if SUB_LINE.match(rest) or CONV_KINDS.match(rest) or DATE_MARK.match(parts[0]):
+            continue
+        if LOG_NOISE.match(rest):
+            continue
+        lines.append(_cut(_folded(parts), LOG_LINE_CHARS))
+    return lines[-LOG_LINES:]
+
+
+def _valid_date(text):
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _assign_dates(rows, mtime):
+    """Each row's local date: set by a DATE marker (or a dated stamp/marker),
+    carried forward with a day added on a > 12 h backward clock jump; rows
+    before the first one are inferred backward from it, or from the log's
+    mtime when there is none (a > 12 h forward jump = the day before)."""
+    first = next((index for index, row in enumerate(rows) if row["set"]), None)
+    if first is not None:
+        current, previous = None, None
+        for row in rows[first:]:
+            if row["set"]:
+                current = row["set"]
+            elif row["secs"] is not None and previous is not None and row["secs"] < previous - HALF_DAY:
+                current += timedelta(days=1)
+            row["date"] = current
+            if row["secs"] is not None:
+                previous = row["secs"]
+        date = rows[first]["set"]
+        following = next((row["secs"] for row in rows[first:] if row["secs"] is not None and row["date"] == date), None)
+        end = first
+    else:
+        local = datetime.fromtimestamp(mtime)
+        date, following, end = local.date(), local.hour * 3600 + local.minute * 60 + local.second, len(rows)
+    for row in reversed(rows[:end]):
+        if row["secs"] is not None:
+            if following is not None and row["secs"] > following + HALF_DAY:
+                date -= timedelta(days=1)
+            following = row["secs"]
+        row["date"] = date
+
+
+def _norm(text):
+    return " ".join(text.split())
+
+
+def _send_message(payload):
+    """(to, text) from a SendMessage tool_use preview (JSON cut at 120 chars,
+    then ")"); to is None when it can't be recovered."""
+    raw = payload[:-1] if payload.endswith(")") else payload
+    try:
+        args = json.loads(raw)
+    except ValueError:
+        args = None
+    if isinstance(args, dict):
+        to = args.get("to") if isinstance(args.get("to"), str) else None
+        parts = [args.get(key) for key in ("summary", "message") if isinstance(args.get(key), str) and args.get(key)]
+        return to, " — ".join(parts) or raw
+    to = re.search(r'"to"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+    parts = []
+    for key in ("summary", "message"):
+        found = re.search(r'"' + key + r'"\s*:\s*"((?:[^"\\]|\\.)*)(")?', raw)
+        if found and found.group(1):
+            parts.append(_json_fragment(found.group(1)) + ("" if found.group(2) else "…"))
+    return (_json_fragment(to.group(1)) if to else None), " — ".join(parts) or raw
+
+
+def _local_stamp(value, parse):
+    at = parse(value) if value is not None else None
+    if at is None:
+        return None, None
+    at = at.astimezone()
+    return at.strftime("%H:%M:%S"), at.date()
+
+
+def conversation(window, tasks, latest, reply, busy, parse, entries=None):
+    """The 0.4.0 Details conversation (oldest first, ≤ CONV_ITEMS) from one
+    log window (``entries``: its _entries, when already split) plus the
+    latest finished task (``latest``, its ``reply``). An unreadable log
+    still yields the latest reply item."""
+    if entries is None:
+        entries = _entries(window["text"]) if window else []
+    rows = []
+    for parts in entries:
+        stamp = STAMP.match(parts[0])
+        rest = parts[0][stamp.end():] if stamp else parts[0]
+        marker = DATE_MARK.match(parts[0])
+        dated = _valid_date(marker.group(1)) if marker else _valid_date(stamp.group(1)) if stamp else None
+        if dated is None and DATED_MARK.match(rest):
+            found = MARK_DATE.findall(rest)
+            dated = _valid_date(found[-1]) if found else None
+        rows.append({"parts": parts, "rest": rest, "set": dated, "date": None,
+                     "at": "{}:{}:{}".format(*stamp.groups()[1:]) if stamp else None,
+                     "secs": _secs(stamp)})
+    if rows:
+        _assign_dates(rows, window["mtime"])
+    by_prefix = {}
+    for task in tasks:
+        if isinstance(task.get("task_id"), str) and task["task_id"]:
+            by_prefix.setdefault(task["task_id"][:8], task)
+    groups = [[]]  # groups[n]: turn n's items; groups[n][0] is its divider for n > 0
+    events = [set()]
+    last_text, tool_after = None, False
+
+    def add(kind, text, row, **extra):
+        item = {"kind": kind, "turn": len(groups) - 1, "at": row["at"],
+                "date": row["date"].isoformat() if row["date"] else None,
+                "text": _cut(text, CONV_TEXT) if isinstance(text, str) else None}
+        item.update(extra)
+        groups[-1].append(item)
+        return item
+
+    def event(label, text, row):
+        add("event", text or None, row, label=label)
+        events[-1].add(label)
+
+    for row in rows:
+        rest, parts = row["rest"], row["parts"]
+        if SUB_LINE.match(rest) or DATE_MARK.match(parts[0]):
+            continue
+        send, woke = CONV_SEND.match(rest), CONV_WOKE.match(rest)
+        if send or woke:
+            groups.append([])
+            events.append(set())
+            last_text, tool_after = None, False
+            if send:
+                add("turn", None, row, start="send", task=send.group(1)[:8] or None)
+                add("send", _one_line(send.group(2), CONV_TEXT), row)
+            else:
+                task = woke.group(1)[:8] or None
+                continues = (by_prefix.get(task) or {}).get("continues_task") if task else None
+                add("turn", None, row, start="self_woken", task=task,
+                    continues=continues[:8] if isinstance(continues, str) and continues else None)
+            continue
+        steer = CONV_STEER.match(rest)
+        if steer:
+            add("steer", _one_line(steer.group(1), CONV_TEXT), row)
+            continue
+        text = CONV_TEXT_LINE.match(rest)
+        if text:
+            raw = "\n".join([text.group(1)] + parts[1:])
+            last_text = add("text", _one_line(raw, CONV_TEXT), row)
+            last_text["_norm"], last_text["_cut"] = _norm(raw), len(raw.rstrip()) >= TEXT_PREVIEW
+            tool_after = False
+            continue
+        user = CONV_USER.match(rest)
+        if user:
+            body = "\n".join([user.group(1)] + parts[1:])
+            tag = PEER_TAG.search(body)
+            if tag:
+                name = _peer_name(tag)
+                end = body.find(PEER_END, tag.end())
+                # Lenient and optional: incoming peer messages are not in
+                # main.log today. label = the sender's name (the UI's "from …").
+                add("from_session", _one_line(body[tag.end():end if end >= 0 else None], CONV_TEXT), row,
+                    label=name or "session")
+            continue
+        if OWN_TOOL.match(rest):
+            if OWN_CALL.match(rest):
+                tool_after = tool_after or last_text is not None
+            message = SEND_MESSAGE.match(rest)
+            if message:
+                to, said = _send_message(_folded([message.group(2)] + parts[1:]))
+                if to is not None and not SUB_AGENT_ID.match(to):
+                    add("to_session", _one_line(said, CONV_TEXT), row,
+                        to="session" if to.startswith("uds:") else _cut(to, 80), tag=message.group(1))
+            continue
+        ended = CONV_WOKE_END.match(rest)
+        if ended:
+            event("self-woken turn " + ended.group(1).lower(), _one_line(ended.group(2), CONV_TEXT), row)
+            last_text = None
+            continue
+        ended = CONV_TURN_END.match(rest)
+        if ended:
+            kind = ended.group(1)
+            if kind in ("SUCCESS", "COMPLETED"):
+                if last_text is not None and not tool_after:
+                    last_text.update(kind="reply", latest=False, truncated=last_text["_cut"])
+            else:
+                detail = re.sub(r"^\(\d+ms\)\s*", "", ended.group(2)).strip()
+                event("stopped" if kind == "STOPPED" else "failed", _one_line(detail, CONV_TEXT), row)
+            last_text = None
+            continue
+        lost = CONV_LOST.match(rest)
+        if lost:
+            event("background lost", _one_line(lost.group(1), CONV_TEXT), row)
+    # main.log has no crash line: a turn's task record says how it ended.
+    for number in range(1, len(groups)):
+        task = by_prefix.get(groups[number][0].get("task")) if groups[number][0].get("task") else None
+        outcome = (task.get("outcome") or task.get("status")) if task else None
+        if outcome in RECORD_EVENTS and not events[number] & set(RECORD_EVENTS[outcome]):
+            at, date = _local_stamp(task.get("finished_at"), parse)
+            groups[number].append({"kind": "event", "turn": number, "at": at,
+                                   "date": date.isoformat() if date else None, "text": None, "label": outcome})
+    if latest is not None:
+        key = latest.get("task_id")[:8] if isinstance(latest.get("task_id"), str) and latest["task_id"] else None
+        at, date = _local_stamp(latest.get("finished_at"), parse)
+        item = {"kind": "reply", "turn": 0, "at": at, "date": date.isoformat() if date else None,
+                "text": None, "latest": True}
+        number = next((n for n in range(len(groups) - 1, 0, -1) if key and groups[n][0].get("task") == key), None)
+        if number is not None:
+            said = _norm(reply) if isinstance(reply, str) else None
+            groups[number] = [entry for entry in groups[number] if entry["kind"] != "reply" and not (
+                said is not None and entry["kind"] == "text" and entry["_norm"] in said)]
+        else:
+            number = len(groups) - 2 if busy and len(groups) > 1 else len(groups) - 1
+        groups[number].append(item)
+    items = []
+    for number, group in enumerate(groups):
+        for entry in group:
+            entry["turn"] = number
+            entry.pop("_norm", None)
+            entry.pop("_cut", None)
+            items.append(entry)
+    return items[-CONV_ITEMS:]
 
 
 TURN_MESSAGE_CHARS = 2000
@@ -989,17 +1343,24 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         if details is not None:
             if orphaned:
                 details.update(reply=None, outcome="orphaned", note=None)
-            details["logs"] = tail(pairs / "logs" / name / "main.log")
+            # 0.4.0: one bounded log read feeds the conversation, the pair's
+            # own tool activity and the sub-agent list.
+            window = log_window(pairs / "logs" / name / "main.log", reads)
+            entries = _entries(window["text"]) if window else []
+            details["logs"] = own_logs(entries)
+            details["conversation"] = conversation(window, pair_tasks, latest_task(pair_tasks, parse),
+                                                   details.get("reply"), status == "busy", parse, entries)
             if (spec.get("backend") or "claude") == "claude":
-                details["subagents"] = subagents(pairs.parent, name)[0]
+                text = window["text"] if window else ""
+                details["subagents"] = subagents(pairs.parent, name, text)[0]
                 ident = (focus or {}).get(name) if isinstance(focus, dict) else None
-                sub = subagent_activity(pairs.parent, name, spec, ident) if type(ident) is int else None
+                sub = subagent_activity(pairs.parent, name, spec, ident, text) if type(ident) is int else None
                 if sub is not None:
                     details["logs"] = sub.pop("logs")
                     details["focus"] = sub
             size = len(json.dumps(details).encode("utf-8"))
             if detail_bytes + size > 1024 * 1024:
-                details = {"reply": None, "reply_at": None, "reply_interim": False, "logs": [],
+                details = {"reply": None, "reply_at": None, "reply_interim": False, "logs": [], "conversation": [],
                            "note": "Collapse another expanded row to load these details."}
             else:
                 detail_bytes += size
@@ -1030,7 +1391,7 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
             "budget_limited": reads.budget_limited,
             "notice": "Details skipped (budget); all known registry pairs are still listed." if reads.budget_limited else
                       "Some working/recent pair details are unavailable within the read limits." if any(r["partial"] for r in rows) else None,
-            "io": {"bytes": reads.bytes, "files": reads.files, "heads": reads.heads}}
+            "io": {"bytes": reads.bytes, "files": reads.files, "heads": reads.heads, "log_bytes": reads.log_bytes}}
 
 
 def current_turn(home, name, cache=None):

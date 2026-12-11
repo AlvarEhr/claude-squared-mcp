@@ -55,8 +55,8 @@ a bounded task set and bounded JSON reads. Limits live beside the reader:
 | Watch discovery | Newest 24 records; overflow is reported |
 | Initial task reads | At most 48 uncached task files, reserving 32 remaining file slots for activity; references share the global limits |
 | Cross-refresh task cache | 256 KiB of metadata; no prompt/result bodies |
-| Log detail | 8 KiB only for an expanded, selected row; initial display 15 lines |
-| Reply detail | Latest selected task's full response within its 64 KiB file cap; initial display 12 lines |
+| Log detail (0.4.0) | Expanded, selected rows only: main.log read backward in 256 KiB chunks, stopping at 6 turn starts, 1 MiB or the file start (real busy logs: 1–3 chunks, ~20–90 ms). One read feeds the conversation, tool activity and the sub-agent list (before: 8 KiB + a separate 256 KiB). Counted as `io.log_bytes`, outside the 4 MiB JSON budget; the output counts toward the 1 MiB detail cap. Output: ≤80 conversation items (text ≤2,000 chars), ≤60 tool lines (≤4,000 chars) |
+| Reply detail | Latest selected task's full response within its 64 KiB file cap, sent once (the conversation's latest-reply item carries no text); initial display 12 lines |
 | Combined detail output | 1 MiB per snapshot |
 | Current turn (v0.24) | Every busy/queued row: one task-file read for the turn's message (or the last send for a self-woken turn), up to 3 for queued previews; within the shared budgets; messages over 64 KiB show none |
 | Transcript | Explicit open/page only, read backwards from the end in 64 KiB chunks on record boundaries; a page stops at 10 messages, 64 KiB of text, 2 MiB scanned or the file start; an oversized record gets up to 4 MiB more to find its start, then a head preview; message text 8,000 chars; no restore/decompression |
@@ -111,8 +111,8 @@ the header had an aware timestamp. Task reply times now normalize to aware UTC;
 the shared UI formatter also recognizes naive UTC and uses the real local zone
 per timestamp. Mod tests exercise Europe's 2026-10-25 DST transition explicitly.
 
-Expanded log detail skips bookkeeping markers and reads the physical last
-8 KiB, never sorting HH:MM:SS labels. A warm-cache regression appends lower clock
+Expanded log detail skips bookkeeping markers and keeps physical file order,
+never sorting HH:MM:SS labels (0.4.0 reads a longer tail; see Conversation). A warm-cache regression appends lower clock
 times from a newer day and checks their physical order. The reader already used
 physical tails before this report; the UI now discards cached detail when a
 requested refresh returns none, or the row's outcome/status/completion changes.
@@ -237,7 +237,7 @@ The server logs `[send <task id>] <preview>` once a send is delivered:
 
 A failed delivery writes no line. `[steer <uuid>]` lines are flattened to one
 line and capped at 2,000 chars (a send at 300), well inside the pane's
-8 KiB log tail. Both pass through `runtime._log_preview`, which rewrites a
+log window. Both pass through `runtime._log_preview`, which rewrites a
 trailing `===` so it can't end a turn slice. The pane parses both lines and
 the `=== SELF-WOKEN TURN (` marker, which `tail()` now keeps. A line longer
 than the tail window would be the cut first line and leave the list blank,
@@ -298,3 +298,72 @@ Verified live 2026-12-05 (Desktop, pane 0.3.0): a pane
 auto-watch hook, and the hook reported the pane-sent task's reply to the
 manager. The 0.3.0 design had expected `mcp.call` to bypass `tool.call` hooks,
 which is why its note said "No watch armed".
+
+## Conversation (0.4.0)
+
+The maintainer's redesign, 2026-12-11. Before it, Details showed the latest reply, the
+sub-agent list and "Activity": the last 8 main.log lines of every kind. On a
+busy pair about three quarters of those were `[sub-agent …]` lines (a 3 MB
+slice of one real log: 13,700 sub-agent lines against 426 `[text]`).
+
+`read_pairs.log_window` reads the expanded row's main.log once (limits in the
+table above) and three consumers share the text:
+- `own_logs` → `detail.logs`, the Tool activity section: the pair's own lines
+  only. It drops every line labelled `[sub-agent]` / `[sub-agent #N]`, the
+  conversation kinds, every `===` line, and two noise lines: the
+  "Async agent launched" return and `[background launch: agent]`. Launch lines
+  stay (clicking one focuses the sub-agent). A new entry starts only at a
+  stamp, `[T-n] `, a known kind label or a DATE marker, so `[1/3]` or a
+  markdown link inside a result stays in its entry. A stamped line with an
+  earlier time inside a tool-result preview is quoted text, not an entry
+  (seen live: grep output of another log).
+- `conversation` → `detail.conversation`, oldest first; the mod groups it by
+  turn, newest turn first, each group under its divider. Kinds: `turn`
+  (divider at `[send <id>]` or `=== SELF-WOKEN TURN (`), `send`, `steer`,
+  `text`, `reply`, `to_session`, `from_session`, `event`. A turn's last
+  `[text]` with no later tool call becomes an older `reply` (the 400-char log
+  preview). The latest finished task's reply goes at the end of its own turn,
+  matched by task-id prefix; unmatched, it goes last when the pair is idle or
+  before the last divider when busy. It drops the turn's `text` items it
+  contains. `SendMessage` counts as `to_session` unless `to` is a sub-agent id
+  (`a` + 16 hex); a `uds:` address shows as "session".
+- `subagents(…, text=)`, which used to make its own 256 KiB read.
+
+Events: `TURN STOPPED` → stopped; other non-success `TURN …` → failed;
+`SELF-WOKEN TURN STOPPED:` / `FAILED:`; `BACKGROUND LOST`. main.log has no
+crash line, so crashed / orphaned (and failed / stopped not already logged)
+come from the cached task summaries of the turn's task: no extra reads.
+
+Incoming messages from other sessions are not in main.log. Probed on CLI
+2.1.332: a busy pair gets them injected into its next API request, and an
+idle pair writes a JSONL user row and starts a turn with nothing on stdout
+but init. Logging them would mean reading the session JSONL at each turn end,
+which the v0.25 review cut as risk. They stay in the Transcript; the reader
+parses a `[user] <cross-session-message …>` line leniently should one appear.
+
+Dates: `=== DATE YYYY-MM-DD ===` (stamped or not) sets the date for the
+following lines. A dated stamp (`[YYYY-MM-DD HH:MM:SS]`) also sets it. A date
+in the marker text counts only on RUNTIME START, BACKGROUND LOST and
+SELF-WOKEN TURN FAILED lines, and not inside a path. After a marker, a drop
+of more than 12 h in the clock adds a day. Lines before the first marker, and
+logs with none, count back from the marker or from the file's mtime: going
+backward, a time more than 12 h later than the following line's is the day
+before. The mod shows a date only for items not from today.
+
+Task summaries keep `continues_task` and `woken_by` when a record has them; a
+self-woken divider then reads `continues send <first 8>`. A cached
+self-woken summary from an older reader, without the field, is re-read once.
+
+Mod state (atoms, per pair): `conv` (All | Messages), `sections` (open
+overrides; absent = the default: conversation open, tool activity closed,
+sub-agents open only while one runs), `items` (item keys flipped from their
+default, newest 100). The latest reply is keyed by `reply_at`, so a new reply
+opens expanded again. Other items are keyed by kind, date, time, task or tag
+and a text prefix, since turn numbers shift as the window slides.
+
+Known limits: a one-shot override send logs its `[send]` line when its turn
+ends, so its divider follows that turn's content. Older replies are the log's
+400-char preview (`truncated` at exactly 400). A stamped log line quoted
+inside a `[text]` entry still opens an entry. Messages-mode drops dividers
+left with no items. Desktop and terminal rendering were checked through the
+plugin test kit only, not on a live surface.

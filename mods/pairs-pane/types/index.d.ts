@@ -14,6 +14,20 @@ export type PairTurn = {
 }
 // preview: "" when the task's message could not be read.
 export type QueuedSend = { task_id: string | null; preview: string; at: string | null }
+// One conversation item from main.log (reader 0.4.0), oldest first; the pane reverses it.
+// `turn` counts dividers within the reader's window (0 before the first one).
+export type ConvItem = {
+  kind: 'turn' | 'send' | 'steer' | 'text' | 'reply' | 'to_session' | 'from_session' | 'event';
+  turn: number; at: string | null; date: string | null;
+  // null on the latest reply: the pane draws detail.reply.
+  text: string | null;
+  start?: 'send' | 'self_woken'; task?: string | null; continues?: string | null;
+  latest?: boolean; truncated?: boolean;
+  to?: string; tag?: string; label?: string;
+}
+export type ConvFilter = 'all' | 'messages'
+// A card's Details sections the person opened or closed; absent = the default.
+export type SectionsView = { conversation?: boolean; tools?: boolean; subagents?: boolean }
 export type PairRow = {
   name: string; backend: string; model: string;
   // 'queued': waiting only on undelivered sends, not working.
@@ -23,7 +37,8 @@ export type PairRow = {
   queued?: QueuedSend[]; queued_count?: number;
   detail?: { reply: string | null; reply_at: string | null; outcome?: string | null;
     reply_interim?: boolean; logs: string[]; note: string | null;
-    subagents?: SubAgent[]; focus?: { id: number; type: string; description: string; status: string } } | null;
+    subagents?: SubAgent[]; focus?: { id: number; type: string; description: string; status: string };
+    conversation?: ConvItem[] } | null;
   partial?: boolean;
   compact?: boolean; details_skipped?: boolean;
   finished_at?: string | null; finished_ago_s?: number | null; outcome?: string | null;
@@ -53,6 +68,7 @@ declare module 'claude-code' {
   interface PluginState {
     'pairs-pane': { view: PairsView; all: boolean; expanded: string[]; idle: boolean;
       replies: string[]; logs: string[]; transcript: Shaped<TranscriptView | null>;
-      entry: EntryView | null; focus: Record<string, number>; controls: Record<string, ControlView> }
+      entry: EntryView | null; focus: Record<string, number>; controls: Record<string, ControlView>;
+      conv: Record<string, ConvFilter>; sections: Record<string, SectionsView>; items: Record<string, string[]> }
   }
 }

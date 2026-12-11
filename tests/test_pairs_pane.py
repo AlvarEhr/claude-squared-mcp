@@ -237,14 +237,15 @@ class SnapshotTests(unittest.TestCase):
         def track(reader, path, *args, **kwargs):
             read_paths.append(Path(path))
             return original(reader, path, *args, **kwargs)
-        with patch.object(P.Reads, "json", track), patch.object(P, "tail", return_value="detail") as detail:
+        with patch.object(P.Reads, "json", track), patch.object(P, "log_window", return_value=None) as detail:
             collapsed = P.snapshot(self.home, session="manager", show_all=False)
             detail.assert_not_called()
             self.assertEqual([r["name"] for r in collapsed["rows"]], ["scout"])
             self.assertIsNone(collapsed["rows"][0]["detail"])
             self.assertFalse(any("hidden" in path.parts for path in read_paths))
             P.snapshot(self.home, session="manager", show_all=False, expanded=["hidden", "scout"])
-            detail.assert_called_once_with(self.pairs / "logs/scout/main.log")
+            detail.assert_called_once()  # 0.4.0: one bounded log read per expanded row
+            self.assertEqual(detail.call_args[0][0], self.pairs / "logs/scout/main.log")
 
     def test_activity_reference_keeps_an_old_running_task_eligible(self):
         self.activity()
@@ -306,14 +307,17 @@ class SnapshotTests(unittest.TestCase):
         log.write_text("[19:44:21] [T-9] Tests passed\n"
                        "[19:44:22] === TURN COMPLETED (in 36,632,455 / cached 36,319,616) ===\n"
                        + woke + "\n", encoding="utf-8")
-        # v0.24: the self-woken marker is the one "===" line kept.
-        self.assertEqual(P.snapshot(self.home, expanded=["scout"])["rows"][0]["detail"]["logs"],
-                         ["[19:44:21] [T-9] Tests passed", woke])
+        # 0.4.0: markers leave the tool activity; the self-woken one is a
+        # conversation divider instead (v0.24 kept it in the log lines).
+        detail = P.snapshot(self.home, expanded=["scout"])["rows"][0]["detail"]
+        self.assertEqual(detail["logs"], ["[19:44:21] [T-9] Tests passed"])
+        self.assertEqual([(item["kind"], item.get("start"), item.get("task")) for item in detail["conversation"]],
+                         [("turn", "self_woken", "abcd1234")])
 
     def test_row_aging_into_idle_group_stops_detail_reads(self):
         self.activity(turn=None, window_turns=[{"started_at": self.started,
             "ended_at": (self.now - timedelta(hours=3)).isoformat(), "status": "done"}])
-        with patch.object(P, "tail") as detail:
+        with patch.object(P, "log_window") as detail:
             self.assertIsNone(P.snapshot(self.home, expanded=["scout"])["rows"][0]["detail"])
             detail.assert_not_called()
 
@@ -1166,6 +1170,310 @@ class SnapshotTests(unittest.TestCase):
         rows, found = P.subagents(self.home, "helper")
         self.assertEqual({r["id"]: r["status"] for r in rows}, {1: "running", 2: "done"})
         self.assertEqual(found[2].get("agent"), "ddd444")
+
+    def test_conversation_from_a_mixed_log(self):
+        # 0.4.0: the Details conversation, built from main.log plus the task
+        # records, in physical order (the UI shows it newest first).
+        self.write("registry.json", {"pairs": {"builder": {"backend": "claude", "model": "opus"}}})
+        ids = {n: f"{n * 8}-aaaa-bbbb-cccc-00000000000{n}" for n in "12345"}
+
+        def record(n, status, ago, **extra):
+            data = {"task_id": ids[n], "pair_name": "builder", "status": status, "owner_pid": DEAD_PID_BASE,
+                    "started_at": self.ago(ago + 60, naive=True), "finished_at": self.ago(ago, naive=True),
+                    "message": f"send {n}"}
+            data.update(extra)
+            self.write(f"async/{ids[n]}.json", data)
+
+        record("1", "done", 500, result={"response": "The parser is built.\nTwo files changed."})
+        record("2", "failed", 400, error="CRASHED: runtime exited")
+        record("3", "stopped", 300, message="<self-woken turn> resumed", continues_task=ids["2"])
+        record("5", "stopped", 200)
+        reply = "Final answer text.\nSecond line\n\nMore detail."
+        record("4", "done", 100, result={"response": reply})
+        log = self.pairs / "logs/builder/main.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("\n".join([
+            "[10:00:00] === RUNTIME START (pair=builder, model=opus) ===",
+            "[10:00:01] === SESSION INIT (model=claude-opus-5-5, tools=26) ===",
+            f"[10:00:02] [send {ids['1']}] Build the parser",
+            "[10:00:03] [thinking] Let me think",
+            "[10:00:04] [text] Reading the code first.",
+            '[10:00:05] [T-1] [tool_use] Read({"file_path": "a.py"})',
+            "[10:00:05] [T-1] [tool_result] line one", "line two",
+            '[10:00:06] [sub-agent #1] [T-2] [tool_use] Bash({"command": "ls"})',
+            "[10:00:06] [sub-agent] [system:task_started] local_bash (foreground) b1: ls",
+            "[10:00:07] [sub-agent #1] [text] sub-agent words",
+            "[10:00:07] [sub-agent #1] [send 99999999-0000] not a divider",
+            '[10:00:08] [T-3] [tool_use] SendMessage({"to": "uds:\\\\\\\\.\\\\pipe\\\\LOCAL\\\\cc-msg-f10b", '
+            '"summary": "Warn about the build", "message": "The build is red on)',
+            '[10:00:09] [T-4] [tool_use] SendMessage({"to": "ab43bc9017442c2c9", "summary": "Rerun", "message": "x"})',
+            '[10:00:09] [T-8] [tool_use] SendMessage({"to": "Release Manager", "message": "Ready to ship"})',
+            "[10:00:10] [T-5] [-> sub-agent #2: coder] launching: Fix it",
+            '[10:00:10] [T-5] [<- sub-agent #2 returned] [{"type": "text", "text": "Async agent launched successfully.',
+            "[10:00:10] [T-5] [background launch: agent] runs past the end of this turn",
+            "[10:00:11] [summary] Parser built",
+            "[10:00:12] [text] The parser is built.", "Two files changed.",
+            "[10:00:13] === TURN SUCCESS (11000ms) ===",
+            f"[10:01:00] [send {ids['2']}] Run the suites",
+            "[10:01:01] [steer 0f0e0d0c-0b0a-0908-0706-050403020100] Only the fast ones",
+            "[10:01:02] [text] Running them now.",
+            '[10:01:03] [T-6] [tool_use] Bash({"command": "pytest"})',
+            "[10:02:00] === RUNTIME START (pair=builder, model=opus) ===",
+            "[10:02:01] === SELF-WOKEN TURN (task 33333333) — the pair resumed on its own after background work "
+            "completed; no pair_send behind this turn ===",
+            "[10:02:02] [text] Background done.",
+            "[10:02:03] === SELF-WOKEN TURN STOPPED: runtime stopped while a self-woken turn was in progress ===",
+            "[10:02:04] === BACKGROUND LOST (local_bash): the pair's runtime was stopped (process tree killed) ===",
+            f"[10:02:30] [send {ids['5']}] Try again",
+            "[10:02:31] === TURN STOPPED (500ms) ===",
+            f"[10:03:00] [send {ids['4']}] Summarize",
+            "[10:03:01] [text] Checking one thing.",
+            '[10:03:02] [T-7] [tool_use] Read({"file_path": "b.py"})',
+            "[10:03:03] [text] Final answer text.", "Second line",
+            "[10:03:04] === TURN SUCCESS (4000ms) ===", ""]), encoding="utf-8")
+        os.utime(log, (datetime(2026, 12, 9, 12, 0).timestamp(),) * 2)  # local noon: every line that day
+        detail = P.snapshot(self.home, expanded=["builder"])["rows"][0]["detail"]
+        conv = detail["conversation"]
+        shape = [(item["kind"], item["turn"], item.get("label") or item.get("start") or item.get("to")) for item in conv]
+        self.assertEqual(shape, [
+            ("turn", 1, "send"), ("send", 1, None), ("text", 1, None), ("to_session", 1, "session"),
+            ("to_session", 1, "Release Manager"), ("reply", 1, None),
+            ("turn", 2, "send"), ("send", 2, None), ("steer", 2, None), ("text", 2, None), ("event", 2, "crashed"),
+            ("turn", 3, "self_woken"), ("text", 3, None), ("event", 3, "self-woken turn stopped"),
+            ("event", 3, "background lost"),
+            ("turn", 4, "send"), ("send", 4, None), ("event", 4, "stopped"),
+            ("turn", 5, "send"), ("send", 5, None), ("text", 5, None), ("reply", 5, None)])
+        self.assertEqual([item["task"] for item in conv if item["kind"] == "turn"],
+                         ["11111111", "22222222", "33333333", "55555555", "44444444"])
+        self.assertEqual(conv[11]["continues"], "22222222")
+        self.assertEqual((conv[1]["text"], conv[1]["at"], conv[1]["date"]), ("Build the parser", "10:00:02", "2026-12-09"))
+        self.assertEqual(conv[3]["text"], "Warn about the build — The build is red on…")
+        self.assertEqual((conv[3]["tag"], conv[4]["text"]), ("T-3", "Ready to ship"))
+        self.assertEqual(conv[5], {"kind": "reply", "turn": 1, "at": "10:00:12", "date": "2026-12-09",
+                                   "text": "The parser is built. / Two files changed.", "latest": False, "truncated": False})
+        self.assertEqual(conv[8]["text"], "Only the fast ones")
+        self.assertEqual(conv[14]["text"], "the pair's runtime was stopped (process tree killed)")
+        self.assertEqual(conv[13]["text"], "runtime stopped while a self-woken turn was in progress")
+        # The latest reply ends its own turn: text null (detail.reply holds it),
+        # replacing that turn's final-text reply; other text stays.
+        self.assertEqual(conv[20]["text"], "Checking one thing.")
+        self.assertEqual({key: conv[21][key] for key in ("kind", "text", "latest")}, {"kind": "reply", "text": None, "latest": True})
+        self.assertEqual(detail["reply"], reply)
+        words = json.dumps(conv)
+        for hidden in ("Let me think", "Parser built", "sub-agent words", "not a divider", "Rerun", "Async agent"):
+            self.assertNotIn(hidden, words)
+        # The same window feeds the tool activity and the sub-agent list.
+        self.assertEqual(detail["logs"], [
+            '[10:00:05] [T-1] [tool_use] Read({"file_path": "a.py"})',
+            "[10:00:05] [T-1] [tool_result] line one / line two",
+            '[10:00:08] [T-3] [tool_use] SendMessage({"to": "uds:\\\\\\\\.\\\\pipe\\\\LOCAL\\\\cc-msg-f10b", '
+            '"summary": "Warn about the build", "message": "The build is red on)',
+            '[10:00:09] [T-4] [tool_use] SendMessage({"to": "ab43bc9017442c2c9", "summary": "Rerun", "message": "x"})',
+            '[10:00:09] [T-8] [tool_use] SendMessage({"to": "Release Manager", "message": "Ready to ship"})',
+            "[10:00:10] [T-5] [-> sub-agent #2: coder] launching: Fix it",
+            '[10:01:03] [T-6] [tool_use] Bash({"command": "pytest"})',
+            '[10:03:02] [T-7] [tool_use] Read({"file_path": "b.py"})'])
+        self.assertEqual([(row["id"], row["status"]) for row in detail["subagents"]], [(2, "running")])
+
+    def test_unreadable_log_still_shows_the_latest_reply(self):
+        self.write("async/task.json", {"task_id": "task", "pair_name": "scout", "status": "done",
+            "finished_at": self.started, "result": {"response": "Done"}})
+        detail = P.snapshot(self.home, expanded=["scout"])["rows"][0]["detail"]
+        self.assertEqual(detail["logs"], [])
+        self.assertEqual([(item["kind"], item["latest"], item["text"]) for item in detail["conversation"]],
+                         [("reply", True, None)])
+
+    def test_conversation_log_read_is_bounded(self):
+        # 0.4.0: backward in 256 KiB chunks, at most 1 MiB, stopping at 6 turn starts.
+        self.write("registry.json", {"pairs": {"builder": {"backend": "claude"}}})
+        self.write("async/task.json", {"task_id": "task", "pair_name": "builder", "status": "done",
+            "finished_at": self.started, "result": {"response": "Done"}})
+        log = self.pairs / "logs/builder/main.log"
+        log.parent.mkdir(parents=True)
+        filler = "".join(f"[09:00:00] [T-{i}] [tool_result] {'x' * 90}\n" for i in range(15000))  # ~1.6 MiB
+        log.write_text("[08:59:59] [T-0] HEAD-MARKER\n" + filler, encoding="utf-8")
+        window = P.log_window(log)
+        self.assertEqual((window["read"], window["chunks"]), (P.LOG_READ, 4))
+        self.assertEqual(window["start"], log.stat().st_size - P.LOG_READ)
+        self.assertNotIn("HEAD-MARKER", window["text"])
+        self.assertTrue(window["text"].startswith("[09:00:00] [T-"))  # the cut first line is dropped
+        data = P.snapshot(self.home, expanded=["builder"])
+        self.assertEqual(data["io"]["log_bytes"], P.LOG_READ)
+        self.assertEqual(len(data["rows"][0]["detail"]["logs"]), P.LOG_LINES)
+        # Six turn starts inside the newest chunk: one chunk is read.
+        sends = "".join(f"[10:00:0{i}] [send {i}{i}{i}{i}-x] go\n[10:00:0{i}] === TURN SUCCESS (1ms) ===\n"
+                        for i in range(6))
+        log.write_text(filler + sends, encoding="utf-8")
+        window = P.log_window(log)
+        self.assertEqual((window["read"], window["chunks"]), (P.LOG_CHUNK, 1))
+        # Five there and one further back: the read goes on until it holds six.
+        log.write_text("[09:59:59] [send 9999-x] early\n" + "y" * (300 * 1024) + "\n" + sends[sends.index("[10:00:01]"):]
+                       + filler[:100 * 1024], encoding="utf-8")
+        window = P.log_window(log)
+        self.assertEqual(window["chunks"], 2)
+        self.assertIn("[send 9999-x]", window["text"])
+        # A small log is read whole, from its first line.
+        log.write_text("[10:00:00] [T-1] [tool_use] Read({})\n", encoding="utf-8")
+        window = P.log_window(log)
+        self.assertEqual((window["start"], window["chunks"], window["text"].splitlines()),
+                         (0, 1, ["[10:00:00] [T-1] [tool_use] Read({})"]))
+        self.assertIsNone(P.log_window(log.with_name("missing.log")))
+
+
+def _parse(value):
+    return datetime.fromisoformat(value).replace(tzinfo=timezone.utc) if isinstance(value, str) else None
+
+
+class ConversationTests(unittest.TestCase):
+    """The 0.4.0 conversation builder on its own (no pair home)."""
+
+    def window(self, lines, mtime=None):
+        return {"text": "\n".join(lines) + "\n",
+                "mtime": mtime if mtime is not None else datetime(2026, 12, 9, 12, 0).timestamp()}
+
+    def build(self, lines, tasks=(), latest=None, reply=None, busy=False, mtime=None):
+        return P.conversation(self.window(lines, mtime), list(tasks), latest, reply, busy, _parse)
+
+    TURNS = ["[10:00:00] [send 11111111-a] First", "[10:00:01] [text] " + "w" * 400,
+             "[10:00:02] === TURN SUCCESS (2000ms) ===",
+             "[10:01:00] [send 66666666-b] Second", "[10:01:01] [text] Working on it.",
+             '[10:01:02] [T-1] [tool_use] Bash({"command": "pytest"})']
+
+    def test_latest_reply_placement(self):
+        # Its own turn while busy on a newer one: the final-text reply is replaced.
+        latest = {"task_id": "11111111-a", "finished_at": "2026-12-09T09:00:03"}
+        conv = self.build(self.TURNS, [latest], latest, "w" * 600, busy=True)
+        self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv], [
+            ("turn", 1, None), ("send", 1, None), ("reply", 1, True),
+            ("turn", 2, None), ("send", 2, None), ("text", 2, None)])
+        # No divider matches: busy → just before the last divider; idle → at the end.
+        latest = {"task_id": "99999999-c", "finished_at": "2026-12-09T09:00:03"}
+        conv = self.build(self.TURNS, [latest], latest, "Old", busy=True)
+        self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv], [
+            ("turn", 1, None), ("send", 1, None), ("reply", 1, False), ("reply", 1, True),
+            ("turn", 2, None), ("send", 2, None), ("text", 2, None)])
+        self.assertTrue(conv[2]["truncated"])  # the 400-char preview was hit
+        conv = self.build(self.TURNS, [latest], latest, "Old", busy=False)
+        self.assertEqual((conv[-1]["kind"], conv[-1]["turn"], conv[-1]["latest"]), ("reply", 2, True))
+        # The latest reply's time is its task's finish, in local time.
+        expected = _parse(latest["finished_at"]).astimezone()
+        self.assertEqual((conv[-1]["at"], conv[-1]["date"]),
+                         (expected.strftime("%H:%M:%S"), expected.date().isoformat()))
+        # Items before the window's first divider are turn 0; no latest task, no reply item.
+        conv = self.build(["[09:59:00] [text] Earlier words"] + self.TURNS[3:])
+        self.assertEqual([(item["kind"], item["turn"]) for item in conv],
+                         [("text", 0), ("turn", 1), ("send", 1), ("text", 1)])
+
+    def test_latest_reply_drops_text_it_contains(self):
+        lines = ["[10:00:00] [send 11111111-a] Go", "[10:00:01] [text] Part one", "of the answer.",
+                 '[10:00:02] [T-1] [tool_use] Read({})', "[10:00:03] [text] Something else.",
+                 '[10:00:04] [T-2] [tool_use] Read({})', "[10:00:05] === TURN SUCCESS (5ms) ==="]
+        latest = {"task_id": "11111111-a", "finished_at": "2026-12-09T09:00:05"}
+        conv = self.build(lines, [latest], latest, "Part one of the\nanswer. And more.")
+        self.assertEqual([(item["kind"], item["text"]) for item in conv],
+                         [("turn", None), ("send", "Go"), ("text", "Something else."), ("reply", None)])
+        # A crashed latest turn (no reply readable) still gets its item, after the event.
+        latest = dict(latest, status="failed", outcome="crashed")
+        conv = self.build(lines[:4], [latest], latest, None)
+        self.assertEqual([(item["kind"], item.get("label")) for item in conv][-2:], [("event", "crashed"), ("reply", None)])
+
+    def test_dates_from_markers_and_wraps(self):
+        lines = ["[23:58:00] [send 11111111-a] Before the marker",
+                 "[00:00:01] === DATE 2026-12-10 ===",
+                 "[00:00:02] [text] After it",
+                 "[23:58:00] [text] Late that day",
+                 "[00:01:00] [text] Past midnight, no marker",
+                 "=== DATE 2026-12-20 ===",
+                 "[09:00:00] [text] Bare marker",
+                 "[2026-12-21 10:00:00] === RUNTIME START (pair=builder, model=opus) ===",
+                 "[10:00:01] [text] Dated stamp",
+                 "[11:00:00] === BACKGROUND LOST (local_bash) 2026-12-22: runtime stopped ===",
+                 "[11:00:01] [text] Dated marker text"]
+        conv = self.build(lines)
+        self.assertEqual([(item["kind"], item["date"]) for item in conv], [
+            ("turn", "2026-12-09"), ("send", "2026-12-09"), ("text", "2026-12-10"), ("text", "2026-12-10"),
+            ("text", "2026-12-11"), ("text", "2026-12-20"), ("text", "2026-12-21"), ("event", "2026-12-22"),
+            ("text", "2026-12-22")])
+        self.assertEqual(conv[7]["text"], "runtime stopped")
+        # A date inside a path is not a marker date: the mtime anchors these.
+        conv = self.build(["[10:00:00] === RUNTIME START (pair=b, cwd=C:/w/2026-01-01) ===",
+                           "[10:00:01] [text] Inferred day"])
+        self.assertEqual(conv[0]["date"], "2026-12-09")
+
+    def test_dates_inferred_from_the_log_mtime(self):
+        tmp = tempfile.TemporaryDirectory(dir=SCRATCH, prefix="pane-conv-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        log = Path(tmp.name) / "main.log"
+        log.write_text("[22:00:00] [send 11111111-a] Evening\n[23:30:00] [text] Late\n[01:00:00] [text] After midnight\n",
+                       encoding="utf-8")
+        at = datetime(2026, 12, 9, 1, 30).timestamp()  # local time
+        os.utime(log, (at, at))
+        conv = P.conversation(P.log_window(log), [], None, None, False, _parse)
+        self.assertEqual([item["date"] for item in conv], ["2026-12-08", "2026-12-08", "2026-12-08", "2026-12-09"])
+        # A line stamped just before midnight, written (mtime) just after it.
+        log.write_text("[23:59:58] [text] Edge\n", encoding="utf-8")
+        at = datetime(2026, 12, 9, 0, 0, 2).timestamp()
+        os.utime(log, (at, at))
+        self.assertEqual(P.conversation(P.log_window(log), [], None, None, False, _parse)[0]["date"], "2026-12-08")
+
+    def test_self_woken_divider_names_the_send_it_continues(self):
+        line = ("[10:00:00] === SELF-WOKEN TURN (task 33333333) — the pair resumed on its own after background "
+                "work completed; no pair_send behind this turn ===")
+        task = {"task_id": "33333333-a", "self_woken": True, "continues_task": "22222222-bbbb-cccc"}
+        self.assertEqual(self.build([line], [task])[0], {
+            "kind": "turn", "turn": 1, "at": "10:00:00", "date": "2026-12-09", "text": None,
+            "start": "self_woken", "task": "33333333", "continues": "22222222"})
+        self.assertIsNone(self.build([line], [dict(task, continues_task=None)])[0]["continues"])
+        self.assertIsNone(self.build([line])[0]["continues"])
+        # The task summary keeps the new fields when the record has them, bounded.
+        reader = {"_av_task_summary": lambda data: {"task_id": data.get("task_id"), "self_woken": True}}
+        summary = P.summarize_task({"task_id": "t", "status": "done", "continues_task": "c" * 100,
+                                    "woken_by": ["x" * 100] + [f"b{i}" for i in range(10)] + [5]}, "t.json", reader)
+        self.assertEqual((len(summary["continues_task"]), len(summary["woken_by"]), len(summary["woken_by"][0])),
+                         (64, 8, 64))
+        summary = P.summarize_task({"task_id": "t", "status": "done"}, "t.json", reader)
+        self.assertIsNone(summary["continues_task"])
+        self.assertNotIn("woken_by", summary)
+        reader = {"_av_task_summary": lambda data: {"task_id": data.get("task_id"), "self_woken": False}}
+        self.assertNotIn("continues_task", P.summarize_task({"task_id": "t", "status": "done"}, "t.json", reader))
+
+    def test_logs_are_the_pairs_own_tool_and_system_lines(self):
+        lines = [f"[10:00:{i % 60:02}] [T-{i}] [tool_use] Read({{}})" for i in range(70)] + [
+            "[10:02:00] [T-80] [-> sub-agent #3: coder] launching: Fix it",
+            '[10:02:00] [T-80] [<- sub-agent #3 returned] [{"type": "text", "text": "Async agent launched successfully.',
+            "[10:02:00] [T-80] [background launch: agent] runs past the end of this turn",
+            "[10:02:01] [T-81] [background launch: bash] runs past the end of this turn",
+            "[10:02:02] [T-82] [<- sub-agent #4 returned] done: the fix is in",
+            "[10:02:03] [sub-agent #3] [T-83] [tool_use] Bash({})",
+            "[10:02:03] [sub-agent] [system:task_started] local_bash b2: ls",
+            "[10:02:04] [system:task_notification] task b1 completed: ok",
+            "[10:02:05] [text] Words", "[10:02:05] [thinking] Hmm", "[10:02:05] [summary] Sum",
+            "[10:02:06] [send 1-a] go", "[10:02:06] [steer 2-b] stop", "[10:02:06] [user] hi",
+            "[10:02:07] === TURN SUCCESS (1ms) ===", "=== DATE 2026-12-10 ===",
+            "[10:02:08] [T-84] [tool_result] grep output:",
+            "[09:00:00] [text] quoted from another log",
+            "[10:02:09] [error] stream disconnected"]
+        logs = P.own_logs(P._entries("\n".join(lines)))
+        self.assertEqual(len(logs), P.LOG_LINES)
+        self.assertEqual(logs[0], "[10:00:16] [T-16] [tool_use] Read({})")  # 76 own lines: the newest 60
+        self.assertEqual(logs[-6:], [
+            "[10:02:00] [T-80] [-> sub-agent #3: coder] launching: Fix it",
+            "[10:02:01] [T-81] [background launch: bash] runs past the end of this turn",
+            "[10:02:02] [T-82] [<- sub-agent #4 returned] done: the fix is in",
+            "[10:02:04] [system:task_notification] task b1 completed: ok",
+            "[10:02:08] [T-84] [tool_result] grep output: / [09:00:00] [text] quoted from another log",
+            "[10:02:09] [error] stream disconnected"])
+        # The quoted log line inside the tool result is no conversation text.
+        conv = self.build(lines)
+        self.assertNotIn("quoted from another log", json.dumps(conv))
+        # Lenient: an incoming peer message line (none is logged today).
+        conv = self.build(['[10:00:00] [user] <cross-session-message from="uds:x" from-name="reviewer">',
+                           "Looks good", "</cross-session-message>", "[10:00:01] [user] plain words"])
+        self.assertEqual([(item["kind"], item["label"], item["text"]) for item in conv],
+                         [("from_session", "reviewer", "Looks good")])
+        # A long line is cut, not dropped.
+        logs = P.own_logs(P._entries("[10:00:00] [T-1] [tool_result] " + "z" * 9000))
+        self.assertEqual(len(logs[0]), P.LOG_LINE_CHARS + 1)
 
 
 if __name__ == "__main__":

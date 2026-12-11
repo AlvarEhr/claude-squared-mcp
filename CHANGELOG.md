@@ -4,6 +4,31 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Pairs pane 0.4.0: Details is a conversation.** An expanded card now shows
+  three sections. **Conversation** (open, newest first) lists what was said:
+  sends and steers to the pair (the manager's or the pane's), the pair's own
+  written messages, its `SendMessage` calls to other sessions, replies, and
+  the turn events that matter (stopped, failed, crashed, orphaned, background
+  lost). A thin divider marks each turn's start (`turn · 14:02 · send
+  8288a030`, or `self-woken`), and items from older turns are dimmed, so an
+  older reply is never read as the current one. The latest reply is the
+  newest item, expanded, with the same interim / background continued / no
+  reply wording as before. An **All | Messages** switch per pair hides the
+  pair's mid-turn text. **Tool activity (N)** (collapsed) holds only the
+  pair's own tool calls and system events: no sub-agent lines, which made up
+  about three quarters of the old Activity list on a busy pair.
+  **Sub-agents** opens by itself while one runs; picking one shows its calls
+  in Tool activity. Incoming messages from other sessions aren't in the pair's
+  log, so they stay in the Transcript only.
+- The pane reads dates from main.log's `=== DATE … ===` markers when a server
+  writes them, and otherwise infers each line's day from the log's
+  modification time. A self-woken turn's divider names the send it continues
+  when the task record says so (`continues_task`).
+
 ## [0.25.1] — 2026-12-11
 
 ### Fixed

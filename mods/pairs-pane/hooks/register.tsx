@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
-import type { ControlView, EntryView, PairRow, PairTurn, PairsView, TranscriptView } from '../types'
+import type { ControlView, ConvFilter, ConvItem, EntryView, PairRow, PairTurn, PairsView, SectionsView, TranscriptView } from '../types'
 import { instant, localTime } from './time'
 
 const PANE = 'pairs'
@@ -18,6 +18,11 @@ const entry = atom({ plugin: 'pairs-pane', key: 'entry' } as const, null as Entr
 // The sub-agent whose activity a pair's card shows instead of the pair's own, by pair.
 const focus = atom({ plugin: 'pairs-pane', key: 'focus' } as const, {} as Record<string, number>)
 const controls = atom({ plugin: 'pairs-pane', key: 'controls' } as const, {} as Record<string, ControlView>)
+// By pair: the conversation's All | Messages switch, the Details sections the
+// person opened or closed, and the conversation items toggled from their default.
+const conv = atom({ plugin: 'pairs-pane', key: 'conv' } as const, {} as Record<string, ConvFilter>)
+const sections = atom({ plugin: 'pairs-pane', key: 'sections' } as const, {} as Record<string, SectionsView>)
+const items = atom({ plugin: 'pairs-pane', key: 'items' } as const, {} as Record<string, string[]>)
 
 // Pane sends carry this so the pair, and anyone reading its log, can tell them
 // from its manager's. Pinned: the server and the pair see these exact words.
@@ -179,6 +184,59 @@ function clip(lines: string[]): string {
   const head = lines.slice(0, 12)
   const fences = head.filter(line => /^\s*(```|~~~)/.test(line)).length
   return head.join('\n') + (fences % 2 ? '\n```' : '') + (lines.length > 12 ? '\n\n…' : '')
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+// Today's local date as main.log's markers write it.
+function localDay(now = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+// When a conversation item happened: HH:MM, after the day when that is not today.
+export function itemWhen(item: Pick<ConvItem, 'at' | 'date'>, today = localDay()): string {
+  const time = typeof item.at === 'string' ? item.at.slice(0, 5) : ''
+  const day = /^(\d{4})-(\d\d)-(\d\d)$/.exec(typeof item.date === 'string' ? item.date : '')
+  const label = day && item.date !== today
+    ? `${MONTHS[Number(day[2]) - 1] || day[2]} ${Number(day[3])}${day[1] !== today.slice(0, 4) ? ` ${day[1]}` : ''}` : ''
+  return [label, time].filter(Boolean).join(' ')
+}
+
+// A turn's divider: what started it, when, and the send behind it.
+export function dividerLine(item: ConvItem, today = localDay()): string {
+  const when = itemWhen(item, today)
+  const parts = item.start === 'self_woken'
+    ? ['self-woken', when, item.continues ? `continues send ${item.continues}` : '']
+    : ['turn', when, item.task ? `send ${item.task}` : '']
+  return `── ${parts.filter(Boolean).join(' · ')} ──`
+}
+
+// The Messages switch keeps who said what to whom; the pair's own narration and events go.
+const MESSAGE_KINDS = new Set(['turn', 'send', 'steer', 'reply', 'to_session', 'from_session'])
+const LATEST: ConvItem = { kind: 'reply', latest: true, turn: 0, at: null, date: null, text: null }
+
+// What the conversation draws: turns newest first, each headed by its divider,
+// its items newest first. Items before the window's first divider have none and
+// stay at the bottom. An older reader sends no items (or an unreadable log
+// none): the latest reply then stands alone, as it used to.
+export function conversationItems(list: ConvItem[] | null | undefined, filter: ConvFilter): ConvItem[] {
+  const source = Array.isArray(list) ? list.filter(item => item && typeof item.kind === 'string') : []
+  const groups: { divider: ConvItem | null; items: ConvItem[] }[] = [{ divider: null, items: [] }]
+  for (const item of source.length ? source : [LATEST]) {
+    if (item.kind === 'turn') groups.push({ divider: item, items: [] })
+    else if (filter === 'all' || MESSAGE_KINDS.has(item.kind)) groups[groups.length - 1].items.push(item)
+  }
+  // Under Messages, a divider whose turn holds no message left says nothing.
+  return groups.reverse().flatMap(group => [
+    ...(group.divider && (filter === 'all' || group.items.length) ? [group.divider] : []), ...group.items.reverse()])
+}
+
+// A conversation item's identity across refreshes (turn numbers shift as the
+// reader's window slides). The latest reply is keyed by its time, so a new
+// reply opens expanded again.
+function itemKey(item: ConvItem, replyAt: string | null | undefined): string {
+  if (item.kind === 'reply' && item.latest) return `latest|${replyAt ?? ''}`
+  return [item.kind, item.date ?? '', item.at ?? '', item.task ?? item.tag ?? '', (item.text ?? '').slice(0, 40)].join('|')
 }
 
 type LogEntry = { at: string; kind: string; text: string; color?: string; dim?: boolean; quiet?: boolean; tag?: string; sub?: number }
@@ -451,6 +509,29 @@ async function focusSub($: EngineInterface, pair: string, id: number | null) {
   requestRefresh($)
 }
 
+// Picking a sub-agent shows its calls in Tool activity, so that section opens.
+async function pickSub($: EngineInterface, pair: string, id: number, current: number | undefined) {
+  if (current === id) { await focusSub($, pair, null); return }
+  await setSection($, pair, 'tools', true)
+  await focusSub($, pair, id)
+}
+
+async function setSection($: EngineInterface, pair: string, part: keyof SectionsView, open: boolean) {
+  await update($, sections, value => ({ ...value, [pair]: { ...(value[pair] || {}), [part]: open } }))
+}
+
+async function setFilter($: EngineInterface, pair: string, filter: ConvFilter) {
+  await update($, conv, value => ({ ...value, [pair]: filter }))
+}
+
+// Flips a conversation item from its default; the newest hundred flips are kept.
+async function toggleItem($: EngineInterface, pair: string, key: string) {
+  await update($, items, value => {
+    const list = value[pair] || []
+    return { ...value, [pair]: list.includes(key) ? list.filter(item => item !== key) : [...list, key].slice(-100) }
+  })
+}
+
 async function closeTranscript($: EngineInterface) {
   await update($, transcript, () => null)
   requestRefresh($)
@@ -674,7 +755,10 @@ export const register: Register = (on, configured) => {
     await update($, entry, () => null)
     await update($, focus, () => ({}))
     await update($, controls, () => ({}))
-    await update($, view, () => ({ rows: [], error: null, notice: null, session: '', home: '' }))
+    await update($, conv, () => ({}))
+    await update($, sections, () => ({}))
+    await update($, items, () => ({}))
+    await update($, view,() => ({ rows: [], error: null, notice: null, session: '', home: '' }))
     return next(e)
   })
 
@@ -702,6 +786,9 @@ export const register: Register = (on, configured) => {
     const opened = await read($, entry)
     const focused = await read($, focus)
     const control = await read($, controls)
+    const filters = await read($, conv)
+    const opens = await read($, sections)
+    const toggled = await read($, items)
     // A pane opened before any surface attached stopped polling; the first
     // drawing after a surface places it starts the reads again.
     if (wanted && !cancel) { start($); requestRefresh($) }
@@ -761,11 +848,14 @@ export const register: Register = (on, configured) => {
       {shown.output ? block(shown.output) : null}
     </Box>
 
+    // Newest first, one line each: new entries land on top instead of
+    // pushing the list around as the log grows.
+    // Successful tool results only repeat the call above them; failures stay.
+    const entriesOf = (row: PairRow) => (row.detail!.logs || []).slice().reverse().map(parseLog)
+      .filter(item => !item.quiet && (item.text || item.kind))
+
     const activity = (row: PairRow) => {
-      // Newest first, one line each: new entries land on top instead of
-      // pushing the list around as the log grows.
-      // Successful tool results only repeat the call above them; failures stay.
-      const entries = row.detail!.logs.slice().reverse().map(parseLog).filter(item => !item.quiet && (item.text || item.kind))
+      const entries = entriesOf(row)
       const open = moreLogs.includes(row.name)
       const sub = row.detail!.focus && focused[row.name] === row.detail!.focus.id ? row.detail!.focus.id : undefined
       if (focused[row.name] != null && sub === undefined) return <Text {...cap} dimColor>Loading sub-agent…</Text>
@@ -800,12 +890,11 @@ export const register: Register = (on, configured) => {
     const subagentList = (row: PairRow) => {
       const list = row.detail!.subagents!.slice(0, moreLogs.includes(`${row.name}#subs`) ? 12 : 4)
       return <Box flexDirection="column">
-        <Text {...cap} {...semi} dimColor>Sub-agents</Text>
         {list.map(item => <Box key={`sub-${row.name}-${item.id}`} gap={1} minWidth={0}>
           <Text {...cap} color={item.status === 'running' ? 'success' : undefined} dimColor={item.status !== 'running'}>{item.status === 'running' ? '●' : '○'}</Text>
           <Box flexShrink={1} flexGrow={1} minWidth={0} overflow="hidden">
             <Button key={`sub-${row.name}-${item.id}`} plain dimColor={focused[row.name] !== item.id}
-              onPress={() => { void focusSub($, row.name, focused[row.name] === item.id ? null : item.id) }}>
+              onPress={() => { void pickSub($, row.name, item.id, focused[row.name]) }}>
               <Text {...cap} wrap="truncate-end">#{item.id} {item.type}{item.description ? ` · ${item.description}` : ''}</Text>
             </Button>
           </Box>
@@ -814,6 +903,126 @@ export const register: Register = (on, configured) => {
         {row.detail!.subagents!.length > 4 && <Button key={`subs-more-${row.name}`} plain dimColor
           label={moreLogs.includes(`${row.name}#subs`) ? 'Show fewer' : `Show ${row.detail!.subagents!.length - 4} more`}
           onPress={() => { void toggleMore($, `${row.name}#subs`, 'log') }} />}
+      </Box>
+    }
+
+    // A Details section's state: the person's choice, else its default.
+    const sectionOpen = (row: PairRow, part: keyof SectionsView) => {
+      const chosen = opens[row.name]?.[part]
+      if (typeof chosen === 'boolean') return chosen
+      if (part === 'conversation') return true
+      if (part === 'subagents') return (row.detail?.subagents || []).some(item => item.status === 'running')
+      return false
+    }
+
+    const sectionToggle = (row: PairRow, part: keyof SectionsView, label: string) => {
+      const open = sectionOpen(row, part)
+      const key = part === 'conversation' ? 'conv' : part === 'tools' ? 'tools' : 'subs'
+      return <Button key={`${key}-toggle-${row.name}`} plain dimColor label={`${open ? '▾' : '▸'} ${label}`}
+        onPress={() => { void setSection($, row.name, part, !open) }} />
+    }
+
+    // The latest reply: today's heading and Markdown, expanded unless the person folded it.
+    const latestReply = (row: PairRow, index: number, open: boolean, toggle: () => void) => {
+      const d = row.detail!
+      const replyLines = d.reply?.split('\n') || []
+      const fullReply = moreReplies.includes(row.name)
+      return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
+        <Button key={`conv-item-${row.name}-${index}`} plain onPress={toggle}>
+          <Text {...cap} {...semi} dimColor>{replyHeading(row)}</Text>
+        </Button>
+        {open && d.reply != null && (Markdown
+          ? <Markdown key={`reply-${row.name}`} text={fullReply ? d.reply : clip(replyLines)} />
+          : <Text wrap="wrap">{fullReply ? d.reply : replyLines.slice(0, 12).join('\n')}</Text>)}
+        {open && replyLines.length > 12 && <Button key={`reply-more-${row.name}`} plain dimColor
+          label={fullReply ? 'Show less' : `Show full reply (${replyLines.length} lines)`} onPress={() => { void toggleMore($, row.name, 'reply') }} />}
+        {!open && d.reply && <Button key={`conv-body-${row.name}-${index}`} plain onPress={toggle}>
+          <Text {...cap} wrap="wrap">{excerpt(d.reply)}</Text>
+        </Button>}
+        {d.note && <Text {...cap} dimColor>{d.note}</Text>}
+      </Box>
+    }
+
+    // Who said it, and when: the manager or the person through this pane, the
+    // pair, a peer session, or the runtime's own events.
+    const itemLabel = (item: ConvItem): { who: string; color?: string; body: string } => {
+      const raw = typeof item.text === 'string' ? item.text : ''
+      const pane = raw.startsWith(PANE_PREFIX)
+      const body = pane ? raw.slice(PANE_PREFIX.length) : raw
+      if (item.kind === 'send') return { who: pane ? 'you (pane)' : 'manager', body }
+      if (item.kind === 'steer') return { who: pane ? 'you (pane) · steer' : 'manager · steer', body }
+      if (item.kind === 'text') return { who: 'pair', body }
+      if (item.kind === 'reply') return { who: 'reply', body: item.truncated && !body.endsWith('…') ? `${body}…` : body }
+      if (item.kind === 'to_session') return { who: `pair → ${item.to || 'session'}`, body }
+      if (item.kind === 'from_session') return { who: `from ${item.label || item.to || 'session'}`, body }
+      if (item.kind === 'event') {
+        const label = item.label || 'event'
+        return { who: label, body, color: /failed|crashed/.test(label) ? 'error' : 'warning' }
+      }
+      return { who: item.kind, body }
+    }
+
+    // Turns newest first, each under its divider, items newest first.
+    // Older turns are dimmed; each item shows a few lines until clicked.
+    const conversation = (row: PairRow) => {
+      const d = row.detail!
+      const filter: ConvFilter = filters[row.name] === 'messages' ? 'messages' : 'all'
+      const list = conversationItems(d.conversation, filter)
+      const all = conversationItems(d.conversation, 'all')
+      const newest = Math.max(0, ...all.map(item => typeof item.turn === 'number' ? item.turn : 0))
+      const flipped = toggled[row.name] || []
+      const more = moreLogs.includes(`${row.name}#conv`)
+      const today = localDay()
+      const hasLatest = all.some(item => item.kind === 'reply' && item.latest)
+      return <Box flexDirection="column" minWidth={0}>
+        {!hasLatest && d.note && <Text {...cap} dimColor>{d.note}</Text>}
+        {(more ? list : list.slice(0, 12)).map((item, index) => {
+          const dim = (typeof item.turn === 'number' ? item.turn : 0) < newest
+          if (item.kind === 'turn') return <Text key={`conv-${row.name}-${index}`} {...cap} dimColor wrap="truncate-end">{dividerLine(item, today)}</Text>
+          const key = itemKey(item, d.reply_at)
+          const latest = item.kind === 'reply' && !!item.latest
+          const open = flipped.includes(key) !== latest
+          const toggle = () => { void toggleItem($, row.name, key) }
+          if (latest) return latestReply(row, index, open, toggle)
+          const { who, color, body } = itemLabel(item)
+          const when = itemWhen(item, today)
+          const short = excerpt(body)
+          // A message to another session opens its full call, as Tool activity does.
+          const call = item.kind === 'to_session' && item.tag ? `conv|${key}` : null
+          const shown = call && opened?.pair === row.name && opened.key === call ? opened : null
+          const press = call ? () => { void toggleEntry($, row.name, call, item.tag!) } : toggle
+          return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
+            <Text {...cap} {...semi} color={color} dimColor={!color || dim}>{who}{when ? ` · ${when}` : ''}</Text>
+            {body && (short !== body || call
+              ? <Button key={`conv-item-${row.name}-${index}`} plain onPress={press}>
+                <Text {...cap} wrap="wrap" dimColor={dim}>{open && !call ? body : short}</Text>
+              </Button>
+              : <Text {...cap} wrap="wrap" dimColor={dim}>{body}</Text>)}
+            {shown && entryDetail({ at: item.at || '', kind: item.kind, text: body }, shown)}
+          </Box>
+        })}
+        {list.length === 0 && <Text {...cap} dimColor>No messages yet.</Text>}
+        {list.length > 12 && <Button key={`conv-more-${row.name}`} plain dimColor
+          label={more ? 'Show fewer' : `Show ${list.length - 12} more`} onPress={() => { void toggleMore($, `${row.name}#conv`, 'log') }} />}
+      </Box>
+    }
+
+    // Tool activity: the pair's own calls, or a picked sub-agent's with a way back.
+    const tools = (row: PairRow) => {
+      const d = row.detail!
+      const open = sectionOpen(row, 'tools')
+      const sub = d.focus && focused[row.name] === d.focus.id ? d.focus : null
+      const loading = focused[row.name] != null && !sub
+      return <Box flexDirection="column" minWidth={0}>
+        {sub
+          ? <Box gap={1} flexWrap="wrap">
+            <Button key={`unfocus-${row.name}`} plain dimColor label={`‹ ${row.name}`} onPress={() => { void focusSub($, row.name, null) }} />
+            <Button key={`tools-toggle-${row.name}`} plain onPress={() => { void setSection($, row.name, 'tools', !open) }}>
+              <Text {...cap} {...semi} dimColor>{open ? '▾' : '▸'} Activity · #{sub.id} {sub.type}{sub.status === 'running' ? ' · live' : ''}</Text>
+            </Button>
+          </Box>
+          : sectionToggle(row, 'tools', loading ? 'Tool activity' : `Tool activity (${entriesOf(row).length})`)}
+        {open && activity(row)}
       </Box>
     }
 
@@ -881,8 +1090,6 @@ export const register: Register = (on, configured) => {
     const card = (row: PairRow) => {
       const open = details.includes(row.name)
       const d = row.detail
-      const replyLines = d?.reply?.split('\n') || []
-      const fullReply = moreReplies.includes(row.name)
       return <Box key={`row-${row.name}`} flexDirection="column" marginTop={1} paddingX={1} minWidth={0} overflow="hidden"
         borderStyle="round" borderDimColor={row.status !== 'busy'} borderColor={row.status === 'busy' ? 'claude' : undefined}>
         <Box justifyContent="space-between" gap={1}>
@@ -918,23 +1125,26 @@ export const register: Register = (on, configured) => {
         </Box>
         {controlsOf(row)}
         {open && <Box flexDirection="column" gap={1} marginBottom={1}>
-          {!d && <Text {...cap} dimColor>Loading reply and activity…</Text>}
+          {!d && <Text {...cap} dimColor>Loading conversation…</Text>}
           {d && <Box flexDirection="column" gap={1}>
-            <Text {...cap} {...semi} dimColor>{replyHeading(row)}</Text>
-            {d.reply != null && (Markdown
-              ? <Markdown key={`reply-${row.name}`} text={fullReply ? d.reply : clip(replyLines)} />
-              : <Text wrap="wrap">{fullReply ? d.reply : replyLines.slice(0, 12).join('\n')}</Text>)}
-            {replyLines.length > 12 && <Button key={`reply-more-${row.name}`} plain dimColor
-              label={fullReply ? 'Show less' : `Show full reply (${replyLines.length} lines)`} onPress={() => { void toggleMore($, row.name, 'reply') }} />}
-            {d.note && <Text {...cap} dimColor>{d.note}</Text>}
-            {d.subagents && d.subagents.length > 0 && subagentList(row)}
-            {d.focus && focused[row.name] === d.focus.id
-              ? <Box gap={1} flexWrap="wrap">
-                <Button key={`unfocus-${row.name}`} plain dimColor label={`‹ ${row.name}`} onPress={() => { void focusSub($, row.name, null) }} />
-                <Text {...cap} {...semi} dimColor>Activity · #{d.focus.id} {d.focus.type}{d.focus.status === 'running' ? ' · live' : ''}</Text>
+            <Box flexDirection="column" minWidth={0}>
+              <Box gap={2} flexWrap="wrap">
+                {sectionToggle(row, 'conversation', 'Conversation')}
+                {sectionOpen(row, 'conversation') && <Box gap={1}>
+                  <Button key={`conv-all-${row.name}`} plain dimColor={filters[row.name] === 'messages'} label="All"
+                    onPress={() => { void setFilter($, row.name, 'all') }} />
+                  <Text {...cap} dimColor>|</Text>
+                  <Button key={`conv-messages-${row.name}`} plain dimColor={filters[row.name] !== 'messages'} label="Messages"
+                    onPress={() => { void setFilter($, row.name, 'messages') }} />
+                </Box>}
               </Box>
-              : <Text {...cap} {...semi} dimColor>Activity · newest first</Text>}
-            {activity(row)}
+              {sectionOpen(row, 'conversation') && conversation(row)}
+            </Box>
+            {tools(row)}
+            {d.subagents && d.subagents.length > 0 && <Box flexDirection="column" minWidth={0}>
+              {sectionToggle(row, 'subagents', `Sub-agents (${d.subagents.length})`)}
+              {sectionOpen(row, 'subagents') && subagentList(row)}
+            </Box>}
           </Box>}
         </Box>}
       </Box>
