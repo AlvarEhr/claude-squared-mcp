@@ -275,8 +275,11 @@ class CodexRunSpawnTests(unittest.TestCase):
         self.assertRegex(turn[0], r"^\[\d\d:\d\d:\d\d\] \[send codex-task-1\] first line / / second line$")
         self.assertIn("=== CODEX TURN START", turn[1])
         self.assertEqual(sum("[send " in l for l in lines), 1, lines)
+        # The exec's DATE line (2026-12-11) sits just before its range; the
+        # marker-to-marker slice includes it, as a Claude respawn's banner.
+        self.assertRegex(lines[scope["start_line"] - 2], r"^\[\d\d:\d\d:\d\d\] === DATE \d{4}-\d\d-\d\d ===$")
         sliced, _ = S._read_current_or_last_turn_log(self.spec.name, task_finished=True)
-        self.assertEqual(sliced[0], turn[0])
+        self.assertEqual(sliced[:2], lines[scope["start_line"] - 2:scope["start_line"]])
 
 
 if __name__ == "__main__":

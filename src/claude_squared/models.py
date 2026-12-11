@@ -776,6 +776,21 @@ class SendResult(BaseModel):
     premium_note: str | None = None
     # v0.12.0 self-woken turns (Claude runtime only).
     background_launches: list[str] = Field(default_factory=list)
+    # The CLI task ids of those launches (task_started; sub-agents' own work
+    # excluded), so a later self-woken turn they wake can be linked back to
+    # this task from disk when the runtime's in-memory map doesn't have them
+    # (async_tasks.resolve_launches). None when there were none: task files
+    # are saved with exclude_none, so a turn with no launches keeps its old
+    # shape.
+    background_launch_ids: list[str] | None = None
+    # A follow-up written into this send's turn that the CLI ran as a turn
+    # of its own, after the original turn ended: ``response`` is then the
+    # follow-up's reply, and the replies before it are kept here, oldest
+    # first — {response, duration_ms, cost_usd, log_line_start,
+    # log_line_end, followups (previews of the follow-ups that ran after
+    # it), finished_at}. cost_usd/duration_ms above cover every turn. None
+    # when there were none, so other task files keep their shape.
+    earlier_responses: list[dict[str, Any]] | None = None
     self_woken_completed: list[dict[str, Any]] = Field(default_factory=list)
     self_woken_waited_s: float | None = None
     terminal_reason: str | None = None
@@ -838,6 +853,37 @@ class PairInfo(PairSpec):
     transcript_exists: bool = False
 
 
+QUEUE_EDIT_PREVIEW_CHARS = 200
+
+
+class QueueEdit(BaseModel):
+    """One pair_queue edit of a queued send: when, the start of the text it
+    set and that text's length. Not the full text: the record already keeps
+    ``original_message`` and the current ``message`` in full, and a few
+    full-text edits of a long message pushed task files past the Pairs
+    pane's 64 KiB read cap, so the queued send vanished from its card
+    (2026-12-11)."""
+
+    at: datetime
+    preview: str
+    length: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_full_text(cls, data: Any) -> Any:
+        # The first pair_queue build stored each edit's full text as
+        # ``message``; such records still load, trimmed to the preview.
+        if isinstance(data, dict) and "message" in data and "preview" not in data:
+            text = str(data.get("message") or "")
+            data = {**data, "preview": text[:QUEUE_EDIT_PREVIEW_CHARS], "length": len(text)}
+            data.pop("message", None)
+        return data
+
+    @classmethod
+    def of(cls, at: datetime, text: str) -> "QueueEdit":
+        return cls(at=at, preview=text[:QUEUE_EDIT_PREVIEW_CHARS], length=len(text))
+
+
 class AsyncTaskState(BaseModel):
     task_id: str
     pair_name: str
@@ -871,6 +917,27 @@ class AsyncTaskState(BaseModel):
     # count when this task finished (activity.mutation_seq). A live owner
     # whose activity file hasn't reached it reads "unknown", not idle.
     activity_seq: int | None = None
+    # Self-woken tasks only, set when the turn opens: the CLI task ids of the
+    # background launches whose completion woke it (None when the wake had
+    # no known cause: a peer message, a bare init), and the task those
+    # launches continue — the send at the root of the chain, or a self-woken
+    # task whose own wake had no known cause — only when every woken_by id
+    # resolves to that one root (runtime._open_implicit_turn_locked).
+    woken_by: list[str] | None = None
+    continues_task: str | None = None
+    # pair_queue. ``queue_editable``: a send whose text may be replaced or
+    # cancelled while it waits (pair_create's initial message, pair_send,
+    # pair_send_async, the handoff briefing); absent on compactions,
+    # self-woken turns and tasks queued by a server from before pair_queue,
+    # whose runner would not re-read the text. ``message`` is always the
+    # current text; ``original_message`` is set by the first edit and
+    # ``message_edits`` holds each edit in order (time, preview, length —
+    # see QueueEdit). ``cancelled_at``: when
+    # pair_queue dropped it (the task then reads stopped).
+    queue_editable: bool | None = None
+    original_message: str | None = None
+    message_edits: list[QueueEdit] | None = None
+    cancelled_at: datetime | None = None
 
 
 class ActionInfo(BaseModel):

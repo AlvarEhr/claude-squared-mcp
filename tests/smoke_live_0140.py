@@ -61,7 +61,9 @@ def tool(value):
 
 
 def send_async(name: str, message: str) -> str:
-    out = tool(S.pair_send_async)(name, message)
+    # steer=False: tb/tc/td go in while a long turn runs and must queue as
+    # their own turns, not join it (the default since 0.26.0).
+    out = tool(S.pair_send_async)(name, message, steer=False)
     match = re.search(r"Async task: ([0-9a-f-]{36})", out)
     assert match, out
     return match.group(1)

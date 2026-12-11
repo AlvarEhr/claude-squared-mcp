@@ -17,6 +17,12 @@ NOT_DELIVERED_MESSAGE = (NOT_DELIVERED_PREFIX
                          + "the MCP server shut down before this send ran; re-send it.")
 
 
+# pair_queue(cancel=True): the error of a queued send dropped before it was
+# delivered. Status "stopped", so wait.py and the auto-watch hook report it
+# like any stop.
+CANCELLED_WHILE_QUEUED = "cancelled while queued"
+
+
 class ServerShuttingDown(PairError):
     """The MCP server is exiting: nothing new may spawn (v0.18.0, fix A)."""
 

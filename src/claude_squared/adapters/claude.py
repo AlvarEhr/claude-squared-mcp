@@ -1013,6 +1013,15 @@ class ClaudeAdapter(PairAdapter):
         # wins, else fall back to the pinned spec value. Pass --effort only if
         # the resolved value is non-None (haiku has no effort knob).
         eff = effort if effort is not None else spec.effort
+        env = self._spawn_env(spec)  # a missing key refuses before the task starts
+        from claude_squared.async_tasks import delivery_message, mark_task_executing, was_stopped
+        from claude_squared.runtime import (append_send_failed_log_line, append_send_log_line,
+                                            append_send_stopped_log_line, refuse_if_shutting_down)
+        refuse_if_shutting_down()
+        mark_task_executing(task_id)
+        # Promoted before the argv is built: pair_queue may have replaced
+        # the text while the send waited, and edits are refused from here on.
+        delivered = delivery_message(task_id, message)
         args = [
             "--print", "--output-format", "json",
             "--resume", spec.session_id,
@@ -1025,25 +1034,45 @@ class ClaudeAdapter(PairAdapter):
             args += ["--effort", eff]
         args += [
             "--permission-mode", self.native_permission(permission_mode or spec.permission_mode),
-            "-p", manager_messages.with_note(message, note),
+            "-p", manager_messages.with_note(delivered, note),
         ]
         args += self._extra_args(spec)
-        env = self._spawn_env(spec)  # a missing key refuses before the task starts
-        from claude_squared.async_tasks import mark_task_executing
-        from claude_squared.runtime import append_send_log_line, refuse_if_shutting_down
-        refuse_if_shutting_down()
-        mark_task_executing(task_id)
         baseline = session_cost_baseline(self.transcript_path(spec))  # what --resume restores
         jsonl_start = _file_size(self.transcript_path(spec))
         # v0.24: the send's main.log line, like the warm runtime's, written
         # only once the --print process ran (a refused or failed spawn
-        # delivered nothing), stamped with its spawn time. A one-shot turn has
+        # delivered nothing). It is stamped with its write time and names the
+        # spawn time in its body ("(one-shot, started HH:MM:SS)", 2026-12-11:
+        # a spawn-time stamp put an earlier time after later lines). A one-shot turn has
         # no log range of its own (its process writes no main.log), so the
         # line only feeds the Pairs pane's activity list.
-        result_json = self._run_print(args, timeout_seconds=timeout_seconds,
-                                      pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,
-                                      on_started=lambda at: append_send_log_line(spec.name, task_id, message, at),
-                                      **({"connector_spec": spec} if connectors.effective(spec.mcp_whitelist) else {}))
+        logged: list[datetime] = []
+
+        def _log_send(at: datetime) -> None:
+            logged.append(at)
+            append_send_log_line(spec.name, task_id, delivered, started=at)
+        try:
+            result_json = self._run_print(args, timeout_seconds=timeout_seconds,
+                                          pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,
+                                          on_started=_log_send,
+                                          **({"connector_spec": spec} if connectors.effective(spec.mcp_whitelist) else {}))
+        except Exception as exc:
+            # 2026-12-11: the process ran but failed (CLI error, timeout,
+            # unreadable output). The delivered send keeps its line, as a
+            # warm send that later fails keeps its own, and one more says it
+            # failed — the log no longer reads as if it had worked. A spawn
+            # that never ran logged nothing and adds nothing.
+            # A stop requested meanwhile makes the task "stopped" (the async
+            # worker's rule), so the line says so rather than "failed".
+            if logged and task_id and was_stopped(task_id):
+                append_send_stopped_log_line(spec.name, task_id, exc)
+            elif logged:
+                append_send_failed_log_line(spec.name, task_id, exc)
+            raise
+        if task_id and was_stopped(task_id):
+            # The turn ran to its end; the task still reads "stopped", with
+            # this reply kept on it (send_stopped_log_line).
+            append_send_stopped_log_line(spec.name, task_id)
         if isinstance(result_json, dict) and result_json.get("total_cost_usd") is not None:
             # v0.23.3: a resumed one-shot process reports the session's running total.
             result_json["_turn_cost_usd"] = cost_share(result_json.get("total_cost_usd"), baseline)
@@ -1701,6 +1730,8 @@ class ClaudeAdapter(PairAdapter):
             safety_kind=safety_kind,
             stop_reason=stop_reason_kept,
             background_launches=list(scope.get("background_launches") or []),
+            background_launch_ids=list(scope.get("background_launch_ids") or []) or None,
+            earlier_responses=list(result_json.get("_earlier_responses") or []) or None,
             self_woken_completed=list(self_woken.get("completed") or []),
             self_woken_waited_s=waited_s,
             terminal_reason=result_json.get("terminal_reason"),

@@ -335,6 +335,18 @@ class ContextCostTests(unittest.TestCase):
             tool(S.pair_send_async)("scout", "review", extra_dirs=[])
             move.assert_not_called()
 
+    def test_path_send_inner_call_queues_and_never_steers(self):
+        # A path send runs only on an idle pair; its inner call must queue
+        # rather than let the default (steer=None) try to join a running turn.
+        send = tool(S.pair_send_async)
+        calls = []
+        def inner(name, message, **kwargs):
+            calls.append(kwargs)
+            return "Async task: inner"
+        with patch.object(S, "pair_send_async", inner):
+            self.assertEqual(send("scout", "go", extra_dirs=[]), "Async task: inner")
+        self.assertIs(calls[0]["steer"], False)
+
     def test_extra_dirs_busy_background_and_steer_refuse_without_mutation(self):
         send = tool(S.pair_send_async)
         extra = [str(self.home / "sibling")]

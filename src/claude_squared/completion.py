@@ -417,6 +417,18 @@ def _finish(path, r, state, detail=""):
     _save(path, r)
 
 
+def _turns_note(state):
+    """The " (N turns: ...)" suffix for a task whose follow-up ran as its own turn, so
+    the manager knows pair_poll holds more than one reply. A count only:
+    the notice never carries pair output."""
+    result = getattr(state, "result", None)
+    earlier = (result.get("earlier_responses") if isinstance(result, dict)
+               else getattr(result, "earlier_responses", None))
+    if not isinstance(earlier, list) or not earlier:
+        return ""
+    return " (%d turns: a follow-up ran as its own turn; pair_poll shows every reply)" % (len(earlier) + 1)
+
+
 def _notice(r, states, view, attention):
     ids = list(r["tasks"])
     for t in view.get("window_turns", []):
@@ -426,7 +438,7 @@ def _notice(r, states, view, attention):
     ids = ids[:64]
     return ("CLAUDE_PAIR_COMPLETION:" + r["id"] + "\n"
             + "Pair " + json.dumps(r["pair"]) + (" needs attention: " + attention if attention else " is idle.")
-            + "\nInitiating task states: " + ", ".join(t.task_id + "=" + t.status for t in states)
+            + "\nInitiating task states: " + ", ".join(t.task_id + "=" + t.status + _turns_note(t) for t in states)
             + "\nRead the existing replies with " + "; ".join("pair_poll(" + json.dumps(i) + ")" for i in ids)
             + ". Do not re-send the original work. This is a completion event, not a new user request."
             + " If this notification ID was already handled, do not handle it again.")

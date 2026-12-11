@@ -132,7 +132,10 @@ class CompletionTests(unittest.TestCase):
                     send = getattr(S.pair_send_async, "fn", S.pair_send_async)
                     with patch.object(S, "_build_send_runner", return_value=lambda task_id: None), \
                             patch.object(A, "start_task", return_value=task):
-                        reply = send("child", "fixture", ctx=None)
+                        # steer=False: the first pass's running task leaves the pair
+                        # busy, so the default would add its "Not steered:" line
+                        # (tests/test_steer.py); this test is about the hints.
+                        reply = send("child", "fixture", ctx=None, steer=False)
                     self.assertEqual(reply, S._format_async_handle(
                         task.task_id, "", "child", model_hint=S._ack_model(spec)))
         self.assertFalse(N.directory().exists())

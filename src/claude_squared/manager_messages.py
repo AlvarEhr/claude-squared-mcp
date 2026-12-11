@@ -198,24 +198,20 @@ def note_text(pair_name: str, peer: ManagerPeer) -> str:
             f"ends your turn as usual. Your final reply still returns as normal.{MANAGER_NOTE_CLOSE}")
 
 
-def pending_note(spec, message: str) -> tuple[str | None, list[str] | None]:
-    """``(note, key)`` when this send of ``message`` should carry the note,
-    else ``(None, None)``. The key — the pair's session, the manager's session
+def pending_note(spec) -> tuple[str | None, list[str] | None]:
+    """``(note, key)`` when the pair's next send should carry the note, else
+    ``(None, None)``. The key — the pair's session, the manager's session
     and its address — is stored on the spec once the send is delivered; the
     note repeats only when one of them changes or the pair's history lost it
-    (pair_clear, pair_rewind, compaction reset the stored key).
+    (pair_clear, pair_rewind, compaction reset the stored key). Whether the
+    delivered text can carry it is ``with_note``'s call, not this one's: a
+    queued send's text can still change (pair_queue) after this decision.
 
     No gate on the pair's permission level: SendMessage was delivered from a
     headless stream-json pair at ``--permission-mode`` manual and plan with no
     ``--allowedTools``, with no denials (probed 2026-12-06, CLI 2.1.332)."""
     try:
         if getattr(spec, "backend", "claude") != "claude" or not enabled():
-            return None, None
-        # A slash command runs as a command in the stream-json runtime: the
-        # note would become its arguments (``/model x``, ``/compact …``, a
-        # skill), and for a local command the model never sees it. Nothing
-        # is stored, so the next plain message carries the note.
-        if str(message).lstrip().startswith("/"):
             return None, None
         peer = manager_peer()
         if peer is None:
@@ -228,7 +224,18 @@ def pending_note(spec, message: str) -> tuple[str | None, list[str] | None]:
         return None, None  # never fail a send over the note
 
 
+def is_command(message: str) -> bool:
+    """A slash command runs as a command in the stream-json runtime: a note
+    would become its arguments (``/model x``, ``/compact …``, a skill), and
+    for a local command the model never sees it."""
+    return str(message).lstrip().startswith("/")
+
+
 def with_note(message: str, note: str | None) -> str:
     """The text the CLI receives: the caller's message, then the note after a
-    blank line. Logs and previews use the caller's message alone."""
-    return f"{message}\n\n{note}" if note else message
+    blank line. Logs and previews use the caller's message alone. A slash
+    command never carries it (is_command); the runner then stores no key, so
+    the next plain message is told. Decided here, on the delivered text,
+    because a pair_queue edit can turn a plain message into a command, or a
+    command into one, after the runner decided on the note."""
+    return f"{message}\n\n{note}" if note and not is_command(message) else message
