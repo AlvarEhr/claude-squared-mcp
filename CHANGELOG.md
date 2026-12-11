@@ -4,6 +4,19 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A Claude pair could lose its background work on its next send under CLI
+  2.1.339. While a pair is idle with background work out, that CLI re-appends a
+  block of session-detail rows (`last-prompt`, `mode`, `session-owner`,
+  `atis-latch`, `api-request-route` and others) to the session file. The server
+  counted `last-prompt` as another session's turn and respawned the runtime,
+  which killed the work (three pairs, 2026-12-10). A row now counts as a turn
+  only if it has a message type or a `uuid` / `parentUuid` / `message` field.
+  `last-prompt` is bookkeeping, and a bare `leafUuid` no longer counts.
+
 ## [0.25.0] — 2026-12-06
 
 ### Added
