@@ -3299,8 +3299,14 @@ def _live_queued(running: dict[str, bool]) -> list[str]:
     out = []
     for task_id, queued in running.items():
         if queued:
-            state = async_tasks.load_task(task_id)
-            if state is not None and async_tasks.owner_alive(state):
+            try:
+                state = async_tasks.load_task(task_id)
+                live = state is not None and async_tasks.owner_alive(state)
+            except Exception:
+                # Unreadable record: count it as live, so the follow-up queues
+                # behind it (the safe side) and the default send never errors.
+                live = True
+            if live:
                 out.append(task_id)
     return out
 

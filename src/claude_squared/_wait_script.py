@@ -486,7 +486,7 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
         note = _earlier_note(_read(_state_path(tid)))
         if note:
             out.append("  " + note)
-    flagged =[t for t in interims if isinstance(t.get("triage"), dict)
+    flagged = [t for t in interims if isinstance(t.get("triage"), dict)
                and t["triage"].get("needs_attention")]
     pending = [t for t in interims if isinstance(t.get("triage"), dict)
                and t["triage"].get("state") == "pending"]
