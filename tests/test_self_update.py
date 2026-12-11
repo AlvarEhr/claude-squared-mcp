@@ -114,7 +114,11 @@ class Base(unittest.TestCase):
         path = self.pkg / rel
         path.write_text(text, encoding="utf-8")
         st = path.stat()
-        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))  # coarse clocks
+        # Coarse clocks: push each change at least 5 s past the previous one, so
+        # two quick same-size writes never share a stat fingerprint.
+        bump = max(st.st_mtime_ns + 5_000_000_000, getattr(self, "_last_mtime_ns", 0) + 5_000_000_000)
+        self._last_mtime_ns = bump
+        os.utime(path, ns=(st.st_atime_ns, bump))
 
     def settle(self):
         """A changed tree is acted on only once it holds still for a check."""

@@ -60,6 +60,11 @@ All notable changes to this project are documented here. Format follows
   rebasing or bisecting in the installed checkout now deploys to every idle
   server within a few minutes.
 
+### Changed
+
+- **fastmcp pinned below 4.** fastmcp 4.x (on mcp 2.x) is untested here and moves internals the
+  server relies on; on it, self-update stays off. Install keeps fastmcp 3.x until 4 is supported.
+
 ## [0.26.0] — 2026-12-11
 
 ### Added

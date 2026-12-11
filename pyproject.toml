@@ -12,7 +12,7 @@ description = "MCP server exposing long-running Claude Code CLI sub-sessions as 
 requires-python = ">=3.10"
 authors = [{name = "Alvar"}]
 dependencies = [
-    "fastmcp>=2.0",
+    "fastmcp>=2.0,<4",  # 4.x (mcp 2.x) is untested: internals we patch moved
     "filelock>=3.13",
     "pydantic>=2.5",
     "tomli>=2.0; python_version < '3.11'",

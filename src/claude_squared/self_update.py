@@ -205,9 +205,12 @@ def _client_from(context: Any) -> None:
 def _make_middleware():
     try:
         from fastmcp.server.middleware import Middleware
-        from mcp.shared.exceptions import McpError
         from mcp.types import ErrorData
-    except ImportError:  # fastmcp < 2.9: no middleware, so no self-update
+        try:
+            from mcp.shared.exceptions import McpError
+        except ImportError:  # mcp 2.x renamed it
+            from mcp.shared.exceptions import MCPError as McpError
+    except ImportError:  # fastmcp < 2.9 (no middleware) or an unknown layout: no self-update
         return None
     from anyio import to_thread
 
