@@ -108,6 +108,9 @@ class PairDefaults(BaseModel):
     # telling it how to SendMessage this server's manager session mid-turn
     # (manager_messages). None = on; False = never. Applies to ALL pairs.
     manager_messages: bool | None = None
+    # v0.27: quiet self-update (self_update). None = on; False = every server
+    # keeps the code it loaded until restarted. Server-wide, read per check.
+    auto_update: bool | None = None
 
     @field_validator("interim_triage")
     @classmethod

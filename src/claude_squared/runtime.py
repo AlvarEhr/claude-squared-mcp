@@ -42,6 +42,7 @@ from claude_squared.errors import CLIError, CommandTimeout, ServerShuttingDown, 
 from claude_squared import activity as _activity
 from claude_squared import async_tasks as _async_tasks
 from claude_squared import claude_handoff, manager_messages, process_identity
+from claude_squared import self_update as _self_update
 from claude_squared.models import SPAWN_PINNED_FIELDS, AsyncTaskState, PairSpec
 from claude_squared.registry import claude_home, logs_dir
 from claude_squared.process_spawn import hidden_process_kwargs
@@ -1709,6 +1710,22 @@ class PairRuntime:
             raise
         finally:
             scope.steer_stop_done.set()
+
+    def close_stdin(self) -> Any:
+        """v0.27 self-update: the graceful close a manual restart gives an
+        idle runtime (stop_all(graceful=True) minus the handoff): EOF on stdin,
+        no kill, and the CLI exits by itself. Unlike that path the reader is
+        NOT told to stand down (_handed_off): nobody succeeds this process's
+        bookkeeping, so the reader keeps attributing whatever the CLI still
+        prints, and its EOF handling (_on_reader_eof) records nothing when
+        nothing is pending. Returns the process, or None."""
+        proc = self.proc
+        if proc is not None and proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+        return proc
 
     def stop(self, reason: str | None = None) -> str:
         """Tear down the runtime subprocess. Tree-kills descendants so the pair's
@@ -3604,6 +3621,10 @@ class RuntimeRegistry:
     def get_or_start(self, spec: PairSpec, adapter: "ClaudeAdapter") -> PairRuntime:
         refuse_if_shutting_down()
         claude_handoff.guard(spec.name)
+        # v0.27 belt (the pair lock waits for it): never resume a second CLI
+        # while one this process closed for an update is still running.
+        if _self_update.closed_runtime_alive(spec.name):
+            _self_update.wait_for_closed_runtime(spec.name, 0)
         # v0.18.0: an API pair's key is re-read at every send: a rotated or
         # removed key file respawns the runtime, and the respawn reads the
         # file again (a missing key then refuses the send). Not while work is
@@ -3665,6 +3686,16 @@ class RuntimeRegistry:
             return []
         self._stop(rt, reason)
         return list(getattr(rt, "last_lost_background", None) or [])
+
+    def retire_if_current(self, name: str, expected: PairRuntime) -> bool:
+        """v0.27 self-update: take ``expected`` out of the map WITHOUT stopping
+        it (the caller closes its stdin; see PairRuntime.close_stdin). A later
+        send for the pair spawns a fresh runtime."""
+        with self._lock:
+            if self._runtimes.get(name) is not expected:
+                return False
+            self._runtimes.pop(name)
+        return True
 
     def evict_if_current(self, name: str, expected: PairRuntime, reason: str | None = None) -> bool:
         """Stop only the runtime selected by the caller, never its replacement."""
@@ -3907,6 +3938,10 @@ class _EofInput(io.RawIOBase):
 
     def readinto(self, buffer):
         count = self.raw.readinto(buffer)
+        if count:
+            # v0.27: a request read but not yet dispatched still counts as
+            # activity for the self-update exit gate.
+            _self_update.note_input()
         if count == 0 and len(buffer):
             _shutdown_runtimes()
             if _FAST_CLAUDE_SHUTDOWN.is_set():

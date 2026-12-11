@@ -32,6 +32,7 @@ from claude_squared import codex_models
 from claude_squared import connectors
 from claude_squared import manager_messages
 from claude_squared import completion
+from claude_squared import self_update
 from claude_squared import claude_handoff
 from claude_squared import registry as reg_mod
 from claude_squared import transcript as transcript_mod
@@ -119,6 +120,8 @@ def _quiet_cancellation() -> None:
 
 _quiet_cancellation()
 mcp = FastMCP("claude-squared")
+# v0.27: every MCP message passes the quiet self-update gate (self_update).
+self_update.install(mcp)
 
 
 # Install the standalone wait.py to ~/.claude/pairs/wait.py on import. The
@@ -129,7 +132,8 @@ mcp = FastMCP("claude-squared")
 # own subprocess env, NOT in any pip-installed site-packages).
 from claude_squared._wait_script import install_wait_script as _install_wait_script
 try:
-    _WAIT_SCRIPT_PATH = _install_wait_script()
+    # v0.27: the self-update import-check child only proves the code imports.
+    _WAIT_SCRIPT_PATH = None if self_update.import_check_child() else _install_wait_script()
 except OSError:
     # Non-fatal: the runtime hint will fall back to the in-package form.
     # User can still poll manually via pair_poll.
@@ -138,7 +142,8 @@ except OSError:
 from claude_squared._auto_watch_script import auto_watch_configured, install_auto_watch_script
 from claude_squared._auto_watch import DEFAULT_CONTEXT_ADVISORY_AT, context_advisory
 try:
-    _AUTO_WATCH_SCRIPT_PATH = install_auto_watch_script(reg_mod.pairs_dir() / "auto_watch.py")
+    _AUTO_WATCH_SCRIPT_PATH = (None if self_update.import_check_child()
+                               else install_auto_watch_script(reg_mod.pairs_dir() / "auto_watch.py"))
 except OSError:
     _AUTO_WATCH_SCRIPT_PATH = None
 
@@ -897,6 +902,18 @@ _pair_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 _locks_guard = threading.Lock()
 
 
+def _held_pair_locks() -> list[str]:
+    """Self-update idle probe: pairs whose in-process lock is held. ``locked()``
+    reads the state without acquiring (cross-thread safe, unlike filelock's
+    thread-local ``is_locked``)."""
+    with _locks_guard:
+        held = [name for name, lock in _pair_locks.items() if lock.locked()]
+    return [f"{name}: pair lock held" for name in held]
+
+
+self_update.add_busy_probe("pair locks", _held_pair_locks)
+
+
 def _pair_lock_path(name: str) -> Path:
     locks_dir = reg_mod.pairs_dir() / "locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
@@ -936,6 +953,9 @@ class _PairLock:
             acquired = True
             reg_mod.assert_writable()
             claude_handoff.guard(self.name, pair_locked=True, wait=self.handoff_wait, should_stop=self.should_stop)
+            # v0.27: a runtime this process closed for a code update whose CLI
+            # is still running (self_update.wait_for_closed_runtime).
+            self_update.wait_for_closed_runtime(self.name, self.timeout_s, self.should_stop)
         except BaseException:
             if acquired:
                 self._thread_lock.release()
@@ -1142,6 +1162,9 @@ def pair_create(
         extra_dirs: Additional writable roots (``--add-dir`` on both backends).
             ~/$VAR/%VAR% expansion applies; comma-splitting NOT supported.
         persistent: Claude: keep the warm subprocess alive (no idle eviction).
+            A restart of the managing session, or a self-update (auto_update),
+            still closes it: it starts again at the next send, and schedules
+            held inside its CLI (``/loop`` wake-ups, session-only crons) end.
             Codex runs one process per turn, so this only affects bookkeeping.
         ultracode: Claude Ultracode mode (``--settings '{"ultracode": true}'``).
             Codex: not a setting — use ``effort="ultra"`` instead (error if set).
@@ -2578,6 +2601,8 @@ _HARDCODED_DEFAULTS = {
     "context_advisory_at": DEFAULT_CONTEXT_ADVISORY_AT,
     # v0.25: the manager note on pair_send_async (manager_messages).
     "manager_messages": True,
+    # v0.27: an outdated server exits at its next idle moment (self_update).
+    "auto_update": True,
 }
 
 
@@ -4889,16 +4914,20 @@ def pair_runtimes() -> str:
 
     Each entry shows: alive, started_at, last_activity, persistent flag, and model.
     Useful for understanding which pairs are paying the ~3s startup cost vs reusing
-    a warm subprocess.
+    a warm subprocess. When the code on disk is newer than this server's, a last
+    line says so (it switches at its next idle moment; see auto_update).
     """
     info = runtime_mod.registry().status()
+    # v0.27: this server's own state when the code on disk is newer.
+    pending = self_update.status_line()
+    tail = [f"This server: {pending}"] if pending else []
     if not info:
-        return "(no live runtimes)"
+        return "\n".join(["(no live runtimes)", *tail])
     lines = [f"{len(info)} live runtime{'s' if len(info) != 1 else ''}:"]
     for name, st in info.items():
         flag = " [persistent]" if st["persistent"] else ""
         lines.append(f"  {name}{flag}: {st['model']}, last_activity={_fmt_local(st['last_activity'])}, alive={st['alive']}")
-    return "\n".join(lines)
+    return "\n".join(lines + tail)
 
 
 # ============================================================================
@@ -4913,7 +4942,7 @@ def pair_settings_get(verbose: bool = False) -> str:
 
     1. **Writable defaults** (mutable via ``pair_settings_set``): model, effort,
        permission_mode, persistent, extra_dirs, plus the all-pairs settings
-       (triage, context advisory, manager_messages). Each shows the configured value
+       (triage, context advisory, manager_messages, auto_update). Each shows the configured value
        OR ``"(unset → hardcoded fallback X)"`` for fields you haven't set.
     2. **File paths**: locations of registry, defaults file, logs, async tasks,
        and per-pair session JSONLs root. Useful for direct inspection or backup.
@@ -4972,6 +5001,11 @@ def pair_settings_get(verbose: bool = False) -> str:
     lines.append(f"    context_advisory_at = {_show('context_advisory_at', defaults.context_advisory_at, DEFAULT_CONTEXT_ADVISORY_AT)} (fraction; 0 disables)")
     lines.append(f"    manager_messages = {_show('manager_messages', defaults.manager_messages, True)} "
                  "(Claude pairs told how to message you mid-turn)")
+    lines.append(f"    auto_update     = {_show('auto_update', defaults.auto_update, True)} "
+                 "(an outdated server exits when idle; the next call starts the new code)")
+    pending = self_update.status_line()
+    if pending:
+        lines.append(f"      this server: {pending}")
     lines.append("")
     lines.append("  File paths:")
     for k, v in paths.items():
@@ -4999,7 +5033,7 @@ def pair_settings_get(verbose: bool = False) -> str:
 
 # Settings read at use time for every pair, not copied into new pairs.
 _ALL_PAIRS_SETTINGS = frozenset({"interim_triage", "context_alert_headroom", "context_advisory_at",
-                                 "manager_messages"})
+                                 "manager_messages", "auto_update"})
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True})
@@ -5019,6 +5053,7 @@ def pair_settings_set(
     context_alert_headroom: int | None = None,
     context_advisory_at: float | None = None,
     manager_messages: bool | None = None,
+    auto_update: bool | None = None,
 ) -> str:
     """Set per-user defaults for new pairs (writable subset of pair_settings_get).
 
@@ -5070,6 +5105,14 @@ def pair_settings_set(
             manager and session, naming your session's SendMessage address so the
             pair can flag a plan-changing finding mid-turn. Never on steers, slash
             commands, pair_send or Codex pairs. False turns it off for ALL pairs.
+        auto_update: Default True. When the installed code changes on disk (a
+            merge into an editable install, a reinstall), each server under
+            Claude Code exits at its first fully idle moment (nothing for 5
+            minutes; no turn, queued send, background work or async task)
+            after checking the new code compiles and imports, closing its idle
+            pairs gracefully; Claude Code starts the new code at the next pair
+            tool call. Other hosts only report the pending update. False keeps
+            every server on the code it loaded until restarted.
         verbose: If True, return full JSON + change messages.
     """
     # Build the kwargs dict with only the fields actually passed (None means
@@ -5102,6 +5145,8 @@ def pair_settings_set(
         fields["context_advisory_at"] = context_advisory_at
     if manager_messages is not None:
         fields["manager_messages"] = bool(manager_messages)
+    if auto_update is not None:
+        fields["auto_update"] = bool(auto_update)
     if allowed_invocations is not None:
         # Don't path-normalize — these are fnmatch glob patterns over slash-command
         # names like "mcp__claude_ai_*", not filesystem paths. preserve_empty=True
@@ -5139,11 +5184,13 @@ def pair_settings_set(
     lines.append("")
     if fields.keys() - _ALL_PAIRS_SETTINGS:
         lines.append("Creation defaults affect only NEW pairs (use pair_update for existing pairs).")
-    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages"}):
+    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages", "auto_update"}):
         lines.append("Triage/context settings apply to ALL pairs when next read; context_advisory_at "
                      "does not change context_alert_at or standalone wait.py alerts.")
     if "manager_messages" in fields:
         lines.append("manager_messages applies to ALL Claude pairs from their next pair_send_async.")
+    if "auto_update" in fields:
+        lines.append("auto_update applies to every claude-squared server at its next check (~1 min).")
     return "\n".join(lines)
 
 
@@ -6904,6 +6951,8 @@ def run() -> None:
     except Exception as exc:
         task_retention.logger.warning("Could not start async task retention (%s)", type(exc).__name__)
     completion.start()
+    # v0.27: exit at the first fully idle moment once the code on disk changes.
+    self_update.start()
     restore_stdin = runtime_mod.install_stdin_eof_exit()
     try:
         mcp.run()
