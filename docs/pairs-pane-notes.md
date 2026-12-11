@@ -252,7 +252,8 @@ their first 512 bytes (`pair_name`). Measured 2026-12-04 on a 31-pair fixture:
 
 Controls write only through `$.mcp.call("pair", …)` on the session's own
 server. There is no clear, forget, rewind, force/hard stop, drain_queue,
-override or cwd.
+override or cwd. Queued-send Edit/Cancel (0.4.0) use `pair_queue`; see the
+section at the end.
 - **Send** sends `pair_send_async {name, message: prefix + text, steer: true}`
   with the prefix `[From the user via the Pairs pane, not your manager] `.
   Empty text is refused client-side; a second submit while one is in flight is
@@ -367,3 +368,42 @@ ends, so its divider follows that turn's content. Older replies are the log's
 inside a `[text]` entry still opens an entry. Messages-mode drops dividers
 left with no items. Desktop and terminal rendering were checked through the
 plugin test kit only, not on a live surface.
+
+## Queued-send Edit and Cancel (0.4.0)
+
+The server contract (claude-squared 0.26): `pair_queue(name, task_id=None,
+message=None, cancel=False)`. Name only lists queued, undelivered sends;
+`task_id` + `message` replaces the text; `task_id` + `cancel=True` drops the
+send (the task ends `stopped`). Both are refused once delivery has started.
+
+- **Full text for Edit.** A card's queued previews are one line and cut at
+  300 chars, so Edit asks the reader for `{queued: {pair, task_id}}` →
+  `{queued: {message, note}}` (`queued_message`). It uses the reader's usual
+  rules: a safe pair name, a task id matching `[A-Za-z0-9_-]+`, a size check
+  before opening, the 64 KiB task cap, and the task must be this pair's and
+  still queued (`status` running with `queued` true). Otherwise `note` says
+  why and nothing is prefilled. A queued task file never holds the
+  `<claude-squared-note>`: `pair_send_async` stores the raw message and the
+  note is added at delivery. The reader strips a trailing note anyway.
+- **Save** sends `PANE_PREFIX + text` even for a manager's send: the words are
+  now the user's. The box hides a stored prefix.
+- **Cancel** arms like Interrupt: one armed send per pair, and the arm lapses
+  after 3 s.
+- **Outcomes** come from `queueOutcome` (exported; align its patterns when
+  the server wording is final). The order is: unsupported (a failed call
+  saying unknown / no such tool), then already delivered (already
+  delivered/started/running, delivery started, no longer queued / not
+  queued), then error (failed, or a first line starting with a negative word),
+  else edited / cancelled. The patterns were written before the server tool
+  existed.
+- **Notes.** Edited and cancelled each add a manager note (`queueNote`). The
+  edit note quotes at most 500 chars and says the task id is kept. Refusals,
+  errors and unsupported add none.
+- **Older servers.** While a card lists queued sends, `$.tool.list()` is read
+  at most every 30 s. If it names other `mcp__pair__*` tools but not
+  `pair_queue`, the buttons are hidden. If it names no pair tools (deferred
+  tools may be missing from the list), the buttons stay, and an unknown-tool
+  refusal shows "Editing queued sends needs claude-squared 0.26" and hides
+  them for the session.
+- **Guards.** A synchronous per-pair+task guard covers read, save and cancel.
+  The session-end `epoch` rule applies to outcomes and notes.

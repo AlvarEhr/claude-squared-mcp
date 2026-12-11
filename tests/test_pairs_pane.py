@@ -814,6 +814,42 @@ class SnapshotTests(unittest.TestCase):
         current = json.loads(result.stdout)["current"]
         self.assertEqual((current["status"], current["turn"]["task_id"]), ("busy", "task"))
 
+    def test_queued_mode_returns_a_queued_sends_full_text_or_why_not(self):
+        # 0.5.0 Edit: the whole message (the card's preview is cut and
+        # flattened), with a trailing claude-squared note stripped.
+        prefix = "[From the user via the Pairs pane, not your manager] "
+        text = "Check the parser\n\n" + "and then the lexer, " * 40 + "in full"
+        self.task("q1", prefix + text + "\n\n<claude-squared-note>You are pair \"scout\".</claude-squared-note>",
+                  queued=True)
+        self.assertEqual(P.queued_message(self.home, "scout", "q1"), {"message": prefix + text, "note": None})
+        result = subprocess.run([sys.executable, "-S", "-B", str(ROOT / "mods/pairs-pane/read_pairs.py"),
+                                 "--home", str(self.home)], capture_output=True, encoding="utf-8",
+                                input=json.dumps({"queued": {"pair": "scout", "task_id": "q1"}}), timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"queued": {"message": prefix + text, "note": None}})
+        # Refused: ids outside the reader's filename rules, another pair's
+        # task, a send no longer queued, a file over the task cap, none at all.
+        self.write("secret.json", {"pair_name": "scout", "status": "running", "queued": True, "message": "no"})
+        self.task("other", "Not scout's", queued=True, pair_name="builder")
+        self.task("started", "Running now", queued=False)
+        self.task("done", "Finished", status="stopped", queued=True)
+        self.task("large", "x" * P.TASK_LIMIT, queued=True)
+        gone = {"message": None, "note": "no queued send by that id"}
+        for pair, task_id in [("scout", "../secret"), ("scout", "..\\secret"), ("scout", "q1.json"), ("scout", ""),
+                              ("scout", None), ("scout", 7), ("scout", "missing"), ("builder", "q1"),
+                              ("../pairs", "q1"), ("scout", "other")]:
+            with self.subTest(pair=pair, task_id=task_id):
+                self.assertEqual(P.queued_message(self.home, pair, task_id), gone)
+        self.assertEqual(P.queued_message(self.home, "scout", "started"),
+                         {"message": None, "note": "it was already delivered"})
+        self.assertEqual(P.queued_message(self.home, "scout", "done"),
+                         {"message": None, "note": "it already ended (stopped)"})
+        self.assertEqual(P.queued_message(self.home, "scout", "large"),
+                         {"message": None, "note": "its text is over the 64 KiB the pane reads"})
+        (self.pairs / "async/broken.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(P.queued_message(self.home, "scout", "broken"),
+                         {"message": None, "note": "its task file could not be read"})
+
     def test_current_matches_the_snapshot_and_reads_only_that_pair(self):
         pid = os.getpid()
         names = ["builder", "waiter", "resting"] + [f"other-{i}" for i in range(6)]

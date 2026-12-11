@@ -945,6 +945,42 @@ def task_message(pairs, task_id, reads):
     return message if isinstance(message, str) else None
 
 
+def queued_message(home, name, task_id):
+    """0.5.0 ``queued``: a queued send's full text, for the pane's Edit, or
+    why there is none. A send's task file stores its message as the caller
+    wrote it (a pane send with its prefix); the server adds any
+    claude-squared note at delivery, but a trailing one is stripped all the
+    same, so an edit never carries it back. Same rules as the snapshot's task
+    reads: a task id of [A-Za-z0-9_-] only, under the 64 KiB task cap, and
+    only a still-queued send of this pair."""
+    gone = {"message": None, "note": "no queued send by that id"}
+    if not safe_pair(name) or not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        return gone
+    pairs = Path(home).expanduser().resolve() / "pairs"
+    path = pairs / "async" / (task_id + ".json")
+    try:
+        if path.stat().st_size > TASK_LIMIT:
+            return {"message": None, "note": f"its text is over the {TASK_LIMIT // 1024} KiB the pane reads"}
+    except OSError:
+        return gone
+    reads = Reads()
+    data = reads.json(path, TASK_LIMIT)
+    if not isinstance(data, dict):
+        return {"message": None, "note": "its task file could not be read"}
+    if data.get("pair_name") != name:
+        return gone
+    status = data.get("status")
+    if status != "running":
+        return {"message": None, "note": f"it already ended ({status})" if isinstance(status, str) and
+                re.fullmatch(r"[a-z_]{1,32}", status) else "it already ended"}
+    if data.get("queued") is not True:
+        return {"message": None, "note": "it was already delivered"}
+    message = task_message(pairs, task_id, reads)
+    if not isinstance(message, str) or not message.strip():
+        return {"message": None, "note": "its text could not be read"}
+    return {"message": _strip_note(message), "note": None}
+
+
 def _text(value, limit):
     """A display string from activity data: malformed (non-string) values
     read as "" rather than a repr, and the writer's caps are re-applied."""
@@ -1896,6 +1932,9 @@ def main():
         elif isinstance(request.get("tool"), dict):
             target = request["tool"]
             result = {"tool": tool_detail(args.home, target.get("pair"), target.get("tag"), target.get("sub"))}
+        elif isinstance(request.get("queued"), dict):
+            target = request["queued"]
+            result = {"queued": queued_message(args.home, target.get("pair"), target.get("task_id"))}
         else:
             result = snapshot(args.home, session=request.get("session"), show_all=request.get("all", True),
                               expanded=request.get("expanded", []), cache=request.get("cache"),

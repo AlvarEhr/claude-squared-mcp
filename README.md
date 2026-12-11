@@ -805,7 +805,7 @@ is labelled `unknown`; orphaned tasks needing recovery stay visible as
 `needs attention`. Filtering, refreshing and closing the pane never stop or
 send work. It does not replace the completion hook.
 
-Two controls act on a pair, through this session's own `pair` server.
+Three controls act on a pair, through this session's own `pair` server.
 **Message** sends your text with `pair_send_async(steer=True)`, prefixed
 `[From the user via the Pairs pane, not your manager]`. It joins a running
 send from this session or queues as a normal send, and the pane shows which
@@ -816,7 +816,14 @@ so does one while a follow-up has not been taken in yet (the confirm warns
 then). On a Codex pair any stop kills the running exec; the thread is kept.
 It refuses if the pair has moved on to another turn, or taken a new
 follow-up, since the first click.
-After either action the pane adds a note to this session's next model request
+Each queued send listed on a card has **Edit** and **Cancel** (claude-squared
+0.26+, `pair_queue`). **Edit** opens the message box on the send's full text;
+saving replaces it, sent as from the user via the pane even when the manager
+wrote the original. **Cancel** needs a confirming second click within 3 s and
+ends the task `stopped`. Both are refused once delivery has started, and the
+card then says the send was already delivered. On an older server the buttons
+are hidden, or a first click says the server needs 0.26.
+After any of these actions the pane adds a note to this session's next model request
 (it never starts a turn), so the manager knows. For a pair another session
 drives, that session's manager gets no note, and a message sent here queues
 behind its turn. The pane never clears, forgets, rewinds,

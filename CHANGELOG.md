@@ -24,6 +24,12 @@ All notable changes to this project are documented here. Format follows
   **Sub-agents** opens by itself while one runs; picking one shows its calls
   in Tool activity. Incoming messages from other sessions aren't in the pair's
   log, so they stay in the Transcript only.
+- **Pairs pane: edit or cancel a queued send.** Each queued send on a card
+  gets **Edit** (the message box opens on its full text; saving replaces it
+  through `pair_queue`) and **Cancel** (confirm within 3 s; the task ends
+  `stopped`). The card shows edited, cancelled or "already delivered", and the
+  manager gets a note. On a server without `pair_queue` the buttons are hidden
+  or say it needs 0.26.
 - The pane reads dates from main.log's `=== DATE … ===` markers when a server
   writes them, and otherwise infers each line's day from the log's
   modification time. A self-woken turn's divider names the send it continues

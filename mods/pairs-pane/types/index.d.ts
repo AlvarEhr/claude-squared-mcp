@@ -62,6 +62,12 @@ export type ControlView = {
   composing?: boolean; draft?: string; sending?: boolean;
   armed?: { steered: boolean } | null; stopping?: boolean;
   hint?: string | null; reply?: { text: string; error: boolean } | null;
+  // 0.5.0 queued sends: the send box edits this task instead of sending
+  // (shown without the pane prefix; saved with it, whoever wrote the original);
+  // the task whose full text is being read, whose Cancel is armed, whose
+  // save or cancel is in flight.
+  editing?: { task: string } | null;
+  loadingEdit?: string | null; queueArmed?: string | null; queueBusy?: string | null;
 }
 
 declare module 'claude-code' {
