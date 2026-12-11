@@ -29,8 +29,9 @@ from typing import Callable
 
 from filelock import FileLock, Timeout as FileLockTimeout
 
-from claude_squared.models import AsyncTaskState, SendResult
-from claude_squared.errors import NOT_DELIVERED_MESSAGE, NOT_DELIVERED_PREFIX, TaskStopped
+from claude_squared.models import AsyncTaskState, QueueEdit, SendResult
+from claude_squared.errors import (CANCELLED_WHILE_QUEUED, NOT_DELIVERED_MESSAGE, NOT_DELIVERED_PREFIX,
+                                   TaskStopped)
 from claude_squared.registry import async_dir
 from claude_squared import process_identity
 
@@ -470,17 +471,24 @@ def request_task_stop(task_id: str) -> bool:
             return False
         if current.owner_pid == os.getpid():
             mark_task_stopped(task_id)  # local cancellation survives write failure
-        path = async_dir() / f"{task_id}.cancel"
-        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            tmp.write_text("stop requested", encoding="utf-8")
-            tmp.replace(path)
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _publish_cancel(task_id, "stop requested")
         return True
+
+
+def _publish_cancel(task_id: str, text: str) -> None:
+    """Write ``<task_id>.cancel``, the cross-process stop signal every
+    worker's stop checks read. Caller holds the pair's control lock. Raises
+    OSError."""
+    path = async_dir() / f"{task_id}.cancel"
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def raise_if_stopped(task_id: str | None) -> None:
@@ -489,7 +497,13 @@ def raise_if_stopped(task_id: str | None) -> None:
 
 
 def mark_task_executing(task_id: str | None) -> None:
-    """Called under the pair lock immediately before invoking the backend."""
+    """Called under the pair lock immediately before invoking the backend.
+
+    pair_queue edits and cancels a queued send under the same control lock,
+    possibly from another MCP process, so an editable send first adopts the
+    record on disk: the edit either lands before this promotion and is the
+    text delivered (``delivery_message``), or comes after it and is refused
+    as already delivered. Never a mix."""
     if task_id:
         with _states_guard:
             state = _local_states.get(task_id)
@@ -497,12 +511,118 @@ def mark_task_executing(task_id: str | None) -> None:
         if state is None:
             raise TaskStopped("task disappeared before backend execution")
         with control_lock(state.pair_name):
+            disk_running = _adopt_queue_state(state)
             raise_if_stopped(task_id)
-            if state.status != "running":
+            if state.cancelled_at is not None:
+                raise TaskStopped(CANCELLED_WHILE_QUEUED)
+            if state.status != "running" or not disk_running:
                 raise TaskStopped("task is already terminal")
             state.queued = False
             state.execution_started_at = datetime.utcnow()
             _save(state)
+
+
+def _adopt_queue_state(state: AsyncTaskState) -> bool:
+    """Copy what pair_queue may have changed on disk into the owner's
+    in-memory ``state``: the current text, its edit history and a cancel
+    (with the stopped status, error and time it recorded). Caller holds the
+    pair's control lock, which every pair_queue write takes. Returns False
+    when the record on disk is no longer running. Only editable sends: no
+    other task can be edited, and they skip the read. A record that can't be
+    read keeps the local state (best effort: an edit that could not be read
+    here could not have been written either)."""
+    if not state.queue_editable:
+        return True
+    try:
+        disk = load_task(state.task_id)
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not re-read queued task %s: %s", state.task_id, exc)
+        return True
+    if disk is None:
+        return True
+    _copy_queue_fields(state, disk)
+    return disk.status == "running"
+
+
+def _copy_queue_fields(dst: AsyncTaskState, src: AsyncTaskState) -> None:
+    """The fields pair_queue writes: text, edit history and a cancel."""
+    dst.message = src.message
+    dst.original_message = src.original_message
+    dst.message_edits = list(src.message_edits) if src.message_edits else None
+    if src.cancelled_at is not None:
+        dst.cancelled_at = src.cancelled_at
+        dst.status = src.status
+        dst.error = src.error
+        dst.finished_at = src.finished_at
+
+
+def _publish_to_owner(state: AsyncTaskState) -> None:
+    """pair_queue ran in the owner's own process: its worker's in-memory
+    object must say what the record says (the listing of local running
+    tasks, the stop error ``_go`` records). A foreign owner adopts the
+    record at promotion or at its final save instead."""
+    with _states_guard:
+        local = _local_states.get(state.task_id)
+    if local is not None and local is not state:
+        _copy_queue_fields(local, state)
+
+
+def edit_queued_task(state: AsyncTaskState, message: str, at: datetime) -> None:
+    """Replace a queued send's text. Caller holds the pair's control lock,
+    read ``state`` from disk under it and checked it is an editable send
+    still queued (pair_queue). The first edit keeps the original text."""
+    if state.original_message is None:
+        state.original_message = state.message
+    state.message_edits = [*(state.message_edits or []), QueueEdit(at=at, message=message)]
+    state.message = message
+    _save(state)
+    _publish_to_owner(state)
+
+
+def cancel_queued_task(state: AsyncTaskState, at: datetime) -> None:
+    """Drop a queued send; it ends stopped with CANCELLED_WHILE_QUEUED.
+    Caller holds the pair's control lock, as for ``edit_queued_task``. The
+    record is the authority (the owner adopts it at promotion, so a cancel
+    file that can't be written still stops it there); the cancel file and
+    local flag also let the worker leave before it promotes."""
+    state.status = "stopped"
+    state.error = CANCELLED_WHILE_QUEUED
+    state.cancelled_at = at
+    state.finished_at = at
+    _save(state)
+    if state.owner_pid == os.getpid():
+        mark_task_stopped(state.task_id)
+    _publish_to_owner(state)
+    try:
+        _publish_cancel(state.task_id, CANCELLED_WHILE_QUEUED)
+    except OSError as exc:
+        logger.warning("Cancel file for queued task %s not written: %s", state.task_id, exc)
+
+
+def delivery_message(task_id: str | None, default: str) -> str:
+    """The text a send delivers: its record's current message once a
+    pair_queue edit replaced it, else ``default`` (the caller's own text;
+    a task description such as a compaction's need not be the payload).
+    Read after ``mark_task_executing``, which adopted the record under the
+    control lock; edits are refused from then on, so no lock is needed."""
+    if not task_id:
+        return default
+    with _states_guard:
+        state = _local_states.get(task_id)
+    if state is None:
+        try:
+            state = load_task(task_id)
+        except (OSError, ValueError):
+            state = None
+    return state.message if state is not None and state.message_edits else default
+
+
+def stop_error(state: AsyncTaskState) -> str:
+    """The error a stopped task records: pair_queue's cancel keeps its own
+    words, every other stop reads as pair_stop's."""
+    if state.cancelled_at is not None and state.error:
+        return state.error
+    return "stopped by pair_stop"
 
 
 def mark_task_queued(task_id: str | None) -> None:
@@ -525,11 +645,20 @@ def mark_task_queued(task_id: str | None) -> None:
 
 
 def _finish_task(state: AsyncTaskState, event: threading.Event) -> None:
-    """Finalize without reading metadata back from disk, and always wake waiters."""
+    """Finalize without reading metadata back from disk, and always wake waiters.
+
+    The one exception: an editable send that is still queued (never
+    delivered) re-reads its record under the control lock first, so a
+    pair_queue edit or cancel from another process is not overwritten by
+    this final save (a cancel wins: it is the stopped outcome its caller was
+    told)."""
     state.child_pid = None
     state.child_started_at = None
     state.finished_at = datetime.utcnow()
+    held = _hold_control_for_queued_finish(state)
     try:
+        if held is not None:
+            _adopt_queue_state(state)
         _save(state)
     except (OSError, ValueError) as exc:
         with _states_guard:
@@ -550,6 +679,11 @@ def _finish_task(state: AsyncTaskState, event: threading.Event) -> None:
             except OSError:
                 pass
     finally:
+        if held is not None:
+            try:
+                held.release()
+            except Exception:
+                pass
         try:
             if state.events_path and (state.recovered_at or not owner_alive(state)):
                 from claude_squared.adapters.codex import record_recovered_activity
@@ -561,6 +695,24 @@ def _finish_task(state: AsyncTaskState, event: threading.Event) -> None:
                 _local_states.pop(state.task_id, None)
             event.set()
             _clear_stopped(state.task_id)
+
+
+def _hold_control_for_queued_finish(state: AsyncTaskState) -> FileLock | None:
+    """The pair's control lock, acquired, when ``_finish_task`` must merge
+    pair_queue's changes; else None. Only this process's own editable sends
+    that never left the queue: self-woken and external tasks are never
+    editable, so the runtime's reader thread never waits here (a pair_stop
+    can hold control while it awaits that thread). Best effort: a lock that
+    can't be had in a few seconds leaves the plain save."""
+    if not (state.queued and state.queue_editable and state.owner_pid == os.getpid()):
+        return None
+    try:
+        lock = control_lock(state.pair_name)
+        lock.acquire(timeout=5)
+        return lock
+    except Exception as exc:
+        logger.warning("Finalizing queued task %s without its control lock: %s", state.task_id, exc)
+        return None
 
 
 _PERSIST_RETRY_DELAYS = (1, 2, 4, 8, 16, 32, 60, 60, 60, 60)
@@ -637,7 +789,7 @@ def _drop_event(task_id: str) -> None:
 
 def start_task(pair_name: str, message: str,
                runner: "Callable[[str], SendResult] | Callable[[], SendResult]",
-               *, queued: bool = False) -> AsyncTaskState:
+               *, queued: bool = False, editable: bool = False) -> AsyncTaskState:
     """Spawn a daemon thread that runs the runner and writes the result.
 
     Sets an in-memory threading.Event on completion so ``wait_for_task`` can wake
@@ -648,6 +800,10 @@ def start_task(pair_name: str, message: str,
     runner can build a should_stop closure bound to THIS task (terminal stop
     marks the correct task stopped). Legacy zero-arg runners are still supported
     via a TypeError fallback.
+
+    ``editable``: pair_queue may replace the text or cancel the send while it
+    is queued. Only for a runner whose delivery re-reads the text
+    (``delivery_message``), i.e. a ``_build_send_runner`` send.
     """
     task_id = str(uuid.uuid4())
     state = AsyncTaskState(
@@ -659,6 +815,7 @@ def start_task(pair_name: str, message: str,
         owner_pid=os.getpid(),
         queued=queued,
         execution_started_at=None if queued else datetime.utcnow(),
+        queue_editable=True if editable and queued else None,
     )
     _save(state)
     # v0.16.0: the owner of a task must have an activity file for the pair,
@@ -684,7 +841,7 @@ def start_task(pair_name: str, message: str,
             # report "stopped" rather than "done."
             if _was_stopped(task_id):
                 state.status = "stopped"
-                state.error = "stopped by pair_stop"
+                state.error = stop_error(state)
             else:
                 state.status = "done"
         except Exception as e:
@@ -692,7 +849,7 @@ def start_task(pair_name: str, message: str,
             # tree-kill while the worker was waiting) from a real failure.
             if isinstance(e, TaskStopped) or _was_stopped(task_id):
                 state.status = "stopped"
-                state.error = "stopped by pair_stop"
+                state.error = stop_error(state)
             else:
                 state.status = "failed"
                 # v0.9.8: ``_format_task_error`` preserves supervision-class

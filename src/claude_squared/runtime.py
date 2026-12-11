@@ -481,6 +481,21 @@ def send_log_line(task_id: str | None, message: str, at: datetime | None = None)
             f"{_log_preview(message, SEND_PREVIEW_CHARS)}")
 
 
+def queue_edit_log_line(task_id: str, message: str) -> str:
+    """``[HH:MM:SS] [queue-edit <task_id>] <preview>``: pair_queue replaced a
+    queued send's text (the preview is the new text). Not ``[send …]``: the
+    Pairs pane reads that as a delivered send; the send's own ``[send]``
+    line follows at delivery, with the text it delivered."""
+    return (f"[{datetime.now().strftime('%H:%M:%S')}] [queue-edit {task_id}] "
+            f"{_log_preview(message, SEND_PREVIEW_CHARS)}")
+
+
+def queue_cancel_log_line(task_id: str) -> str:
+    """``[HH:MM:SS] [queue-cancel <task_id>]``: pair_queue dropped a queued
+    send before it was delivered; it never gets a ``[send]`` line."""
+    return f"[{datetime.now().strftime('%H:%M:%S')}] [queue-cancel {task_id}]"
+
+
 SEND_FAILED_REASON_CHARS = 200
 
 
@@ -535,12 +550,22 @@ def append_main_log(path: Path, text: str) -> int:
     opens anyway — cheaper than the open, so no per-path cache (one would
     also go stale if the file were replaced). A file this open creates has
     a fresh mtime: no DATE line. Raises OSError."""
+    return _append_main_log_sized(path, text)[0]
+
+
+def _append_main_log_sized(path: Path, text: str) -> tuple[int, int, int]:
+    """append_main_log, also returning the file's byte size before and after
+    this append (one fstat each on the open handle), so a runtime can tell
+    when another process appended (PairRuntime._resync_main_log_locked)."""
     with open(path, "a", encoding="utf-8") as f:
-        marker = day_change_line(os.fstat(f.fileno()).st_mtime, text)
+        before = os.fstat(f.fileno())
+        marker = day_change_line(before.st_mtime, text)
         if marker is not None:
             text = f"{marker}\n{text}"
         f.write(text + "\n")
-    return text.count("\n") + 1
+        f.flush()
+        after = os.fstat(f.fileno()).st_size
+    return text.count("\n") + 1, before.st_size, after
 
 
 def _label_log_line(line: str, label: str) -> str:
@@ -832,8 +857,14 @@ class PairRuntime:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.main_log_path: Path = self.log_dir / "main.log"
 
-        # Total lines written to main.log so far (for line-range tracking)
-        self._main_log_lines = self._count_existing_lines(self.main_log_path)
+        # Total lines written to main.log so far (for line-range tracking).
+        # ``_main_log_size``: the file's byte size after this runtime's last
+        # append, and ``_main_log_foreign``: an append of ours found the file
+        # grown past that size. Both say another process appended (a
+        # pair_queue line, a one-shot send's line from another server), so
+        # the next turn's open recounts (_resync_main_log_locked).
+        self._main_log_lines, self._main_log_size = self._count_lines_and_size(self.main_log_path)
+        self._main_log_foreign = False
         self._main_log_lock = threading.Lock()
         # When was the last log line written? Fed to ``pair_status`` so an
         # observing agent can tell "actively working" (recent activity) vs
@@ -1123,13 +1154,50 @@ class PairRuntime:
 
     @staticmethod
     def _count_existing_lines(p: Path) -> int:
+        return PairRuntime._count_lines_and_size(p)[0]
+
+    @staticmethod
+    def _count_lines_and_size(p: Path) -> tuple[int, int | None]:
+        """(physical lines, bytes) of a main.log from ONE read, so the pair
+        agrees even while another process appends; a last line without its
+        newline counts, as iterating the file would count it. (0, None)
+        when it can't be read: the size is then unknown and the next turn's
+        open recounts."""
         if not p.exists():
-            return 0
+            return 0, 0
+        lines = size = 0
+        last = b""
         try:
             with open(p, "rb") as f:
-                return sum(1 for _ in f)
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    lines += chunk.count(b"\n")
+                    size += len(chunk)
+                    last = chunk[-1:]
         except OSError:
-            return 0
+            return 0, None
+        return lines + (1 if size and last != b"\n" else 0), size
+
+    def _resync_main_log_locked(self) -> None:
+        """Caller holds ``_main_log_lock``, at a turn's open. Recount the
+        line counter when another process appended to main.log since this
+        runtime's last append (a pair_queue edit or cancel line written by
+        another MCP server, which has no handle on this counter): without
+        it every later turn's range is off by those lines. A line that lands
+        while a turn of ours is already open still shifts that one turn's
+        range; the next open corrects it."""
+        try:
+            size = self.main_log_path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        except OSError:
+            return
+        if size == self._main_log_size and not self._main_log_foreign:
+            return
+        self._main_log_lines, self._main_log_size = self._count_lines_and_size(self.main_log_path)
+        self._main_log_foreign = False
 
     @staticmethod
     def _compute_jsonl_path(spec: PairSpec) -> Path:
@@ -1716,7 +1784,11 @@ class PairRuntime:
                 # several lines on disk, and pair_poll slices by line number.
                 # The count includes a DATE line the append adds after
                 # midnight, so it lands inside the open turn's range.
-                self._main_log_lines += append_main_log(self.main_log_path, line)
+                written, before, after = _append_main_log_sized(self.main_log_path, line)
+                self._main_log_lines += written
+                if before != self._main_log_size:
+                    self._main_log_foreign = True  # another process appended
+                self._main_log_size = after
                 now = datetime.utcnow()
                 self._last_log_activity_at = now
                 self.last_activity = now
@@ -2266,6 +2338,7 @@ class PairRuntime:
             if self._current_scope is not None or self._implicit_scope is not None:
                 return
             with self._main_log_lock:
+                self._resync_main_log_locked()
                 start_line = self._main_log_lines + 1
             scope = TurnLogScope(self.main_log_path, start_line)
             scope.jsonl_start = self._result_jsonl_size
@@ -2946,6 +3019,7 @@ class PairRuntime:
                     except queue.Empty:
                         break
                 with self._main_log_lock:
+                    self._resync_main_log_locked()
                     scope = TurnLogScope(self.main_log_path, self._main_log_lines + 1)
                 with self._scope_lock:
                     # v0.16.0: revalidate at the commit. The reader publishes a
@@ -3186,12 +3260,17 @@ class PairRuntime:
             # reader's scope transitions. Returns how long we waited + the
             # self-woken turns that completed since the previous send (footer).
             waited_s = self._prepare_solicited_turn(timeout_seconds, should_stop, task_id)
+            # pair_queue may have replaced the text while the send waited;
+            # the promotion above adopted the record under the control lock
+            # and edits are refused from here on. The payload and the [send]
+            # line both carry what is delivered.
+            delivered = _async_tasks.delivery_message(task_id, message)
 
             payload_uuid = str(uuid.uuid4())
             payload = json.dumps({
                 "type": "user",
                 "uuid": payload_uuid,
-                "message": {"role": "user", "content": manager_messages.with_note(message, note)},
+                "message": {"role": "user", "content": manager_messages.with_note(delivered, note)},
             }) + "\n"
             # Before the write: the CLI's "queued" lifecycle event for this
             # frame can be read before the write call returns.
@@ -3222,7 +3301,7 @@ class PairRuntime:
                         # of it; the reader may already have logged the CLI's
                         # first events, which is harmless. Lock order:
                         # _input_lock -> _main_log_lock, as steer() takes it.
-                        self._append_main_log_line(send_log_line(task_id, message))
+                        self._append_main_log_line(send_log_line(task_id, delivered))
                         with self._scope_lock:
                             self._current_scope.input_sent = True
                 except (BrokenPipeError, OSError, ValueError) as e:  # ValueError: a closed file
@@ -3774,6 +3853,15 @@ def append_send_log_line(pair_name: str, task_id: str | None, message: str,
     shift the ranges of its next turns by one. Never creates a registry (no
     registry, no runtime to keep in step). Best-effort, never raises."""
     _append_pair_log_line(pair_name, lambda: send_log_line(task_id, message, at))
+
+
+def append_main_log_line(pair_name: str, line: str) -> None:
+    """Append one ready-made line to a pair's main.log (pair_queue's
+    ``[queue-edit …]`` / ``[queue-cancel …]``); same path and guarantees as
+    append_send_log_line. Through this process's runtime when it holds one,
+    so its counter stays exact; a runtime in another process recounts at its
+    next turn's open (PairRuntime._resync_main_log_locked)."""
+    _append_pair_log_line(pair_name, lambda: line)
 
 
 def append_send_failed_log_line(pair_name: str, task_id: str | None,

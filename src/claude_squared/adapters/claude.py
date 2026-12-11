@@ -1013,6 +1013,15 @@ class ClaudeAdapter(PairAdapter):
         # wins, else fall back to the pinned spec value. Pass --effort only if
         # the resolved value is non-None (haiku has no effort knob).
         eff = effort if effort is not None else spec.effort
+        env = self._spawn_env(spec)  # a missing key refuses before the task starts
+        from claude_squared.async_tasks import delivery_message, mark_task_executing
+        from claude_squared.runtime import (append_send_failed_log_line, append_send_log_line,
+                                            refuse_if_shutting_down)
+        refuse_if_shutting_down()
+        mark_task_executing(task_id)
+        # Promoted before the argv is built: pair_queue may have replaced
+        # the text while the send waited, and edits are refused from here on.
+        delivered = delivery_message(task_id, message)
         args = [
             "--print", "--output-format", "json",
             "--resume", spec.session_id,
@@ -1025,15 +1034,9 @@ class ClaudeAdapter(PairAdapter):
             args += ["--effort", eff]
         args += [
             "--permission-mode", self.native_permission(permission_mode or spec.permission_mode),
-            "-p", manager_messages.with_note(message, note),
+            "-p", manager_messages.with_note(delivered, note),
         ]
         args += self._extra_args(spec)
-        env = self._spawn_env(spec)  # a missing key refuses before the task starts
-        from claude_squared.async_tasks import mark_task_executing
-        from claude_squared.runtime import (append_send_failed_log_line, append_send_log_line,
-                                            refuse_if_shutting_down)
-        refuse_if_shutting_down()
-        mark_task_executing(task_id)
         baseline = session_cost_baseline(self.transcript_path(spec))  # what --resume restores
         jsonl_start = _file_size(self.transcript_path(spec))
         # v0.24: the send's main.log line, like the warm runtime's, written
@@ -1045,7 +1048,7 @@ class ClaudeAdapter(PairAdapter):
 
         def _log_send(at: datetime) -> None:
             logged.append(at)
-            append_send_log_line(spec.name, task_id, message, at)
+            append_send_log_line(spec.name, task_id, delivered, at)
         try:
             result_json = self._run_print(args, timeout_seconds=timeout_seconds,
                                           pair_name=spec.name, cwd=spec.cwd, env_spec=spec, env=env,

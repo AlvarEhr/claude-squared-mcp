@@ -845,6 +845,13 @@ class PairInfo(PairSpec):
     transcript_exists: bool = False
 
 
+class QueueEdit(BaseModel):
+    """One pair_queue edit of a queued send: when, and the text it set."""
+
+    at: datetime
+    message: str
+
+
 class AsyncTaskState(BaseModel):
     task_id: str
     pair_name: str
@@ -886,6 +893,18 @@ class AsyncTaskState(BaseModel):
     # resolves to that one root (runtime._open_implicit_turn_locked).
     woken_by: list[str] | None = None
     continues_task: str | None = None
+    # pair_queue. ``queue_editable``: a send whose text may be replaced or
+    # cancelled while it waits (pair_create's initial message, pair_send,
+    # pair_send_async, the handoff briefing); absent on compactions,
+    # self-woken turns and tasks queued by a server from before pair_queue,
+    # whose runner would not re-read the text. ``message`` is always the
+    # current text; ``original_message`` is set by the first edit and
+    # ``message_edits`` holds each edit in order. ``cancelled_at``: when
+    # pair_queue dropped it (the task then reads stopped).
+    queue_editable: bool | None = None
+    original_message: str | None = None
+    message_edits: list[QueueEdit] | None = None
+    cancelled_at: datetime | None = None
 
 
 class ActionInfo(BaseModel):

@@ -18,6 +18,15 @@ All notable changes to this project are documented here. Format follows
   send. A turn woken by anything else has neither field. Each turn's record
   lists the background task ids it launched (`result.background_launch_ids`).
   `pair_poll` on a self-woken task shows `continues send <id> (woken by …)`.
+- **`pair_queue`: edit or cancel queued sends.** `pair_queue(name)` lists a
+  pair's sends that are queued but not yet delivered. With `task_id` and
+  `message` it replaces one's text; with `cancel=True` it drops it (task
+  `stopped`, "cancelled while queued"). The owning server, even another MCP
+  process, re-reads the text at delivery under the lock the edit takes, so an
+  edit is delivered whole or refused. The task record keeps the original text
+  and each edit with its time. `main.log` gets `[queue-edit …]` /
+  `[queue-cancel …]` lines, and `[send]` shows the delivered text. Started
+  sends, steers, compactions and self-woken turns are refused.
 - **Dates in `main.log`.** Lines keep their `[HH:MM:SS]` stamp, so no parser
   changes. A `=== DATE YYYY-MM-DD ===` line is written at each process start
   (a Claude runtime start, and every Codex exec). The same line goes before the

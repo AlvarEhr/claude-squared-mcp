@@ -182,6 +182,7 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued
 - `pair_send_async(name, message, hard_timeout_seconds?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately
 - `pair_poll(task_id_or_name, with_turn_log?, wait_seconds?, summary?, verbose?)` — check async status; summary mode saves the full reply to a report file
+- `pair_queue(name, task_id?, message?, cancel?)` — list a pair's queued (not yet delivered) sends, replace one's text, or cancel it (see "Editing or cancelling queued sends")
 
 ### Inspection
 - `pair_list(cwd?, prefix?, verbose?)` — filter by cwd subtree and name prefix; purposes limited to 80 characters unless verbose
@@ -361,6 +362,26 @@ steers, blocking `pair_send`, slash commands or Codex pairs. Logs, rewind points
 and the Pairs pane show your message without it. Your server must run under a
 `claude` CLI that registers sessions for messaging; otherwise no note is added.
 Turn it off for all pairs with `pair_settings_set(manager_messages=False)`.
+
+### Editing or cancelling queued sends
+
+A send that waits behind a running turn is *queued*: its task exists, but its
+message has not reached the pair. `pair_queue(name)` lists a pair's queued
+sends with their task id, age, owning MCP server and a preview.
+`pair_queue(name, task_id, message="…")` replaces one's text.
+`pair_queue(name, task_id, cancel=True)` drops it: its task ends `stopped`
+with the error "cancelled while queued", and `wait.py` and the auto-watch hook
+treat it like any stop. Edits work across MCP processes. The owning server
+re-reads the message from the task record at delivery, under the same lock
+the edit takes, so an edit is either delivered whole or refused as too late.
+The record keeps `original_message` and every edit with its time
+(`message_edits`). `main.log` gets `[queue-edit <task>]` or `[queue-cancel
+<task>]`, and the `[send]` line shows the text actually delivered. The manager
+note follows the delivered text, so an edit to a slash command gets none. Once
+a send has started, `pair_queue` refuses it: add to the running turn with
+`pair_send_async` instead. It also refuses compactions, self-woken turns, and
+sends queued by a server older than this feature. Codex pairs work the same
+way.
 
 ### Host restarts
 
