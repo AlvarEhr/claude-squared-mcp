@@ -1832,9 +1832,9 @@ test('a cancel finishing after the session ended writes no outcome and no note',
 test('pair_queue replies classify as edited, cancelled, already delivered, unsupported or the error line', async () => {
   expect(queueOutcome(edited(QTASK), true, 'edit', QTASK)).toEqual({ kind: 'edited', line: 'Queued send 1a2b3c4d edited' })
   expect(queueOutcome(cancelled(QTASK), true, 'cancel', QTASK)).toEqual({ kind: 'cancelled', line: 'Queued send 1a2b3c4d cancelled' })
-  // A success reply for the other action, or none, is not taken for done.
-  expect(queueOutcome(cancelled(QTASK), true, 'edit', QTASK).kind).toBe('error')
-  expect(queueOutcome('', true, 'cancel', QTASK)).toEqual({ kind: 'error', line: 'The reply was empty.' })
+  // Success is the call's ok: a reworded or empty reply is done, with the pane's own line.
+  expect(queueOutcome('Done: the send now reads the new text.', true, 'edit', QTASK)).toEqual({ kind: 'edited', line: 'Queued send 1a2b3c4d edited' })
+  expect(queueOutcome('', true, 'cancel', QTASK)).toEqual({ kind: 'cancelled', line: 'Queued send 1a2b3c4d cancelled' })
   const delivered = `Task ${QTASK} was already delivered at 14:02:11; use pair_send_async('scout', ...) — it joins the running turn by default.`
   for (const action of ['edit', 'cancel'] as const) {
     expect(queueOutcome(refusal(delivered).content[0]!.text, false, action, QTASK))
@@ -2050,4 +2050,80 @@ test('Queue after this turn and Send read pair_send_async as claude-squared 0.26
   expect(sendLine(steeredReply(QTASK))).toBe('Steered into the running turn · task 1a2b3c4d')
   expect(sendLine(queuedReply(QTASK, 'the running turn is being stopped'), { busy: true, kind: 'send' }))
     .toBe('Queued as task 1a2b3c4d · turn being stopped')
+})
+
+test('a reworded pair_queue success still counts as done: the outcome line, the note and a refresh', async ($, on) => {
+  const clock = base(on)
+  const session = mock.session(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  const requests = reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [waiting()] })
+  on('mcp.call', () => ({ value: text('Done; the send now reads the new text.') }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  const before = requests.length
+  await ui.input({ key: `edit-scout-${QTASK}`, text: 'Check the lexer' })
+  await clock.advance(1)
+  const line = await ui.find({ type: 'Text', text: /^Queued send 1a2b3c4d edited$/ })
+  expect(line?.props.color).toBeUndefined()
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect(requests.length).toBeGreaterThan(before)
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  await ui.press({ key: `queue-cancel-scout-${MTASK}` })
+  expect((await ui.find({ type: 'Text', text: /^Queued send 5e6f7a8b cancelled$/ }))?.props.color).toBeUndefined()
+  expect(notes(session)).toEqual([
+    `The user edited queued send ${QTASK} to scout in the Pairs pane: «Check the lexer». It keeps its task id; pair_poll('${QTASK}') as before.`,
+    `The user cancelled queued send ${MTASK} to scout in the Pairs pane (the task ends stopped).`])
+  await ui.unmount()
+})
+
+test('a compaction reads as one: its divider, a neutral latest item, and a quiet token line', async ($, on) => {
+  const clock = base(on)
+  const summary = 'Summary of the work so far.\nThe parser is reviewed.\nThe lexer is next.\nTests pass.'
+  let reply: string | null = summary
+  reader(on, () => ({ rows: [talker('scout', { reply, reply_at: null, note: 'Latest reply unavailable within the read limits.',
+    conversation: [
+      { kind: 'turn', turn: 1, at: '13:00:00', date: EARLIER, text: null, start: 'send', task: '8288a030' },
+      { kind: 'reply', turn: 1, at: '13:05:00', date: EARLIER, text: 'Older answer', latest: false },
+      { kind: 'turn', turn: 2, at: '14:02:00', date: TODAY, text: null, start: 'compaction', task: 'c0ffee12' },
+      { kind: 'event', turn: 2, at: '14:02:30', date: TODAY, text: '150k → 30k tokens (auto)', label: 'compacted' },
+      { kind: 'reply', turn: 2, at: '14:03:00', date: TODAY, text: null, latest: true, compaction: true }] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'desktop') {
+      await ui.press({ key: 'detail-scout' })
+      await clock.advance(1)
+    }
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(texts).toContain('── compaction · 14:02 ──')
+    expect(texts).toContain(`── turn · ${EARLIER_LABEL} 13:00 · send 8288a030 ──`)
+    expect(texts).toContain('compaction · 14:03')
+    expect(texts.some(item => /Latest reply|No reply|unavailable/.test(item))).toBe(false)
+    const tokens = await ui.find({ type: 'Text', text: /^compacted / })
+    expect(tokens?.text).toBe('compacted 150k → 30k tokens (auto) · 14:02')
+    expect(tokens?.props.dimColor).toBe(true)
+    expect(tokens?.props.color).toBeUndefined()
+    // The summary starts collapsed and opens on a click.
+    expect(texts).toContain('Summary of the work so far.\nThe parser is reviewed.\nThe lexer is next. …')
+    expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+    await ui.press({ key: 'conv-item-scout-1' })
+    expect((await ui.find({ type: 'Text', text: /^Summary/ }))?.text).toBe(summary)
+    await ui.press({ key: 'conv-item-scout-1' })
+    await ui.press({ key: 'conv-messages-scout' })
+    expect(await ui.find({ type: 'Text', text: /^compacted / })).toBeUndefined()
+    await ui.press({ key: 'conv-all-scout' })
+    await ui.unmount()
+  }
+  // No text left: the item alone.
+  reply = null
+  await clock.advance(5000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^compaction · / }))?.text).toBe('compaction · 14:03')
+  expect(await ui.find({ type: 'Text', text: /^Summary/ })).toBeUndefined()
+  await ui.unmount()
+  expect(dividerLine({ kind: 'turn', turn: 1, at: '09:15:00', date: EARLIER, text: null, start: 'compaction', task: 'c0ffee12' }, TODAY))
+    .toBe(`── compaction · ${EARLIER_LABEL} 09:15 ──`)
 })

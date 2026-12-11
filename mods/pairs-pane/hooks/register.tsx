@@ -207,6 +207,7 @@ export function dividerLine(item: ConvItem, today = localDay()): string {
   const when = itemWhen(item, today)
   const parts = item.start === 'self_woken'
     ? ['self-woken', when, item.continues ? `continues send ${item.continues}` : '']
+    : item.start === 'compaction' ? ['compaction', when]
     : ['turn', when, item.task ? `send ${item.task}` : '']
   return `── ${parts.filter(Boolean).join(' · ')} ──`
 }
@@ -800,8 +801,8 @@ async function interrupt($: EngineInterface, row: PairRow) {
 
 // What pair_queue (claude-squared 0.26) did with an edit or a cancel, read from
 // its replies (server.py pair_queue / _refuse_queue_change, tests/test_pair_queue.py).
-// Success: "Edited queued send <id> for '<pair>' (edit n): …" and "Cancelled
-// queued send <id> for '<pair>': …". A refusal is a PairError, which reaches
+// Success is the call's ok ("Edited queued send <id> for '<pair>' (edit n): …",
+// "Cancelled queued send <id> for '<pair>': …"). A refusal is a PairError, which reaches
 // $.mcp.call as an error result ("Error calling tool 'pair_queue': <message>");
 // a server without the tool answers "Unknown tool: 'pair_queue'", as a result
 // or a rejected call. Anything else shows its first line.
@@ -827,7 +828,7 @@ const QUEUE_REFUSALS: [RegExp, (id: string, match: RegExpExecArray) => string][]
 export function queueOutcome(reply: string, ok: boolean, action: 'edit' | 'cancel', task: string): QueueOutcome {
   const id = task.slice(0, 8)
   const lines = reply.split('\n').map(line => line.trim().replace(/^(?:Error calling tool '?pair_queue'?:\s*|Error:\s*)/i, ''))
-  const first = lines.find(Boolean) || (ok ? 'The reply was empty.' : 'The call failed.')
+  const first = lines.find(Boolean) || 'The call failed.'
   if (!ok && /unknown tool|no such tool|tool\b[^\n]*\bnot (found|available|exist)|not a known tool/i.test(reply)) {
     return { kind: 'unsupported', line: QUEUE_UNSUPPORTED }
   }
@@ -839,9 +840,11 @@ export function queueOutcome(reply: string, ok: boolean, action: 'edit' | 'cance
     }
     return { kind: 'error', line: oneLine(first, 300) }
   }
-  if (action === 'edit' && /\bEdited queued send \S/.test(reply)) return { kind: 'edited', line: `Queued send ${id} edited` }
-  if (action === 'cancel' && /\bCancelled queued send \S/.test(reply)) return { kind: 'cancelled', line: `Queued send ${id} cancelled` }
-  return { kind: 'error', line: oneLine(first, 300) }
+  // An edit or a cancel ends in its success reply or a raised PairError, so an
+  // ok result is done whatever its words ("Edited queued send …" / "Cancelled
+  // queued send …" today); the pane's line is the same either way.
+  return action === 'edit' ? { kind: 'edited', line: `Queued send ${id} edited` }
+    : { kind: 'cancelled', line: `Queued send ${id} cancelled` }
 }
 
 // `foreign`: only another session watches the pair (the card's row-level
@@ -1237,6 +1240,22 @@ export const register: Register = (on, configured) => {
       </Box>
     }
 
+    // The latest task was a compaction (pair_compact): a neutral item, never a
+    // missing reply; whatever text it left shows as an excerpt until clicked.
+    const compactionItem = (row: PairRow, item: ConvItem, index: number, open: boolean, toggle: () => void) => {
+      const text = typeof row.detail!.reply === 'string' ? row.detail!.reply.trim() : ''
+      const when = itemWhen(item)
+      const short = excerpt(text)
+      return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
+        <Text {...cap} {...semi} dimColor>compaction{when ? ` · ${when}` : ''}</Text>
+        {text && (short !== text
+          ? <Button key={`conv-item-${row.name}-${index}`} plain onPress={toggle}>
+            <Text {...cap} wrap="wrap" dimColor>{open ? text : short}</Text>
+          </Button>
+          : <Text {...cap} wrap="wrap" dimColor>{text}</Text>)}
+      </Box>
+    }
+
     // Who said it, and when: the manager or the person through this pane, the
     // pair, a peer session, or the runtime's own events.
     const itemLabel = (item: ConvItem): { who: string; color?: string; body: string; quiet?: boolean } => {
@@ -1254,6 +1273,8 @@ export const register: Register = (on, configured) => {
         const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${item.label === 'queued send edited' ? 'edited' : 'cancelled'}`
         return { who: body ? `${what}: ${body}` : what, body: '', quiet: true }
       }
+      // A compaction's token counts ("150k → 30k tokens (auto)"): bookkeeping too.
+      if (item.kind === 'event' && item.label === 'compacted') return { who: body ? `compacted ${body}` : 'compacted', body: '', quiet: true }
       if (item.kind === 'event') {
         const label = item.label || 'event'
         return { who: label, body, color: /failed|crashed/.test(label) ? 'error' : 'warning' }
@@ -1282,6 +1303,8 @@ export const register: Register = (on, configured) => {
           const latest = item.kind === 'reply' && !!item.latest
           const open = flipped.includes(key) !== latest
           const toggle = () => { void toggleItem($, row.name, key) }
+          // Collapsed by default, unlike a reply.
+          if (latest && item.compaction) return compactionItem(row, item, index, flipped.includes(key), toggle)
           if (latest) return latestReply(row, index, open, toggle)
           const { who, color, body, quiet } = itemLabel(item)
           const when = itemWhen(item, today)

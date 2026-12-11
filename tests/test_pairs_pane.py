@@ -1354,6 +1354,23 @@ class SnapshotTests(unittest.TestCase):
             '[10:03:02] [T-7] [tool_use] Read({"file_path": "b.py"})'])
         self.assertEqual([(row["id"], row["status"]) for row in detail["subagents"]], [(2, "running")])
 
+    def test_a_finished_compaction_is_no_missing_reply(self):
+        self.write("async/compact.json", {"task_id": "compact", "pair_name": "scout", "status": "done",
+            "message": "/compact (steering: keep the test notes)", "finished_at": self.started,
+            "result": {"pre_tokens": 150000, "post_tokens": 20000}})
+        data = P.snapshot(self.home, expanded=["scout"])
+        detail = data["rows"][0]["detail"]
+        self.assertIsNone(detail["note"])
+        self.assertNotIn("_compaction", detail)
+        self.assertEqual([(item["kind"], item.get("start"), item.get("compaction")) for item in detail["conversation"]],
+                         [("turn", "compaction", None), ("reply", None, True)])
+        self.assertTrue(data["cache"]["tasks"]["compact.json"]["summary"]["compaction"])
+        # A summary cached by an older reader (no flag): the task file says it.
+        del data["cache"]["tasks"]["compact.json"]["summary"]["compaction"]
+        detail = P.snapshot(self.home, expanded=["scout"], cache=data["cache"])["rows"][0]["detail"]
+        self.assertIsNone(detail["note"])
+        self.assertTrue(detail["conversation"][-1]["compaction"])
+
     def test_unreadable_log_still_shows_the_latest_reply(self):
         self.write("async/task.json", {"task_id": "task", "pair_name": "scout", "status": "done",
             "finished_at": self.started, "result": {"response": "Done"}})
@@ -1415,9 +1432,13 @@ class SnapshotTests(unittest.TestCase):
             data = P.snapshot(self.home, expanded=["alpha", "beta"])
         rows = {row["name"]: row for row in data["rows"]}
         self.assertEqual([item["kind"] for item in rows["alpha"]["detail"]["conversation"]], ["turn", "send", "reply"])
+        # The capped row keeps its latest reply, in a turn of its own.
         beta = rows["beta"]["detail"]
-        self.assertEqual((beta["note"], beta["conversation"], beta["logs"]),
-                         ("Collapse another expanded row to load these details.", [], []))
+        self.assertEqual((beta["note"], beta["logs"], beta["reply"], beta["outcome"], beta["reply_interim"]),
+                         ("Collapse another expanded row to load these details.", [], "Done", "done", False))
+        self.assertEqual([(item["kind"], item.get("task"), item.get("latest")) for item in beta["conversation"]],
+                         [("turn", "22222222", None), ("reply", None, True)])
+        self.assertIsNotNone(beta["reply_at"])
         self.assertLessEqual(data["io"]["log_bytes"], 512 * 1024)
         # Nothing left: no read at all; an empty log is never capped.
         window = P.log_window(self.pairs / "logs/beta/main.log", limit=0)
@@ -1505,14 +1526,15 @@ class ConversationTests(unittest.TestCase):
                  "[09:00:00] [text] Bare marker",
                  "[2026-12-21 10:00:00] === RUNTIME START (pair=builder, model=opus) ===",
                  "[10:00:01] [text] Dated stamp",
-                 "[11:00:00] === BACKGROUND LOST (local_bash) 2026-12-22: runtime stopped ===",
-                 "[11:00:01] [text] Dated marker text"]
+                 # An older, undated marker with a date in its text sets none.
+                 "[11:00:00] === BACKGROUND LOST (local_bash): runtime stopped 2026-12-22 ===",
+                 "[11:00:01] [text] Still the stamp's day"]
         conv = self.build(lines)
         self.assertEqual([(item["kind"], item["date"]) for item in conv], [
             ("turn", "2026-12-09"), ("send", "2026-12-09"), ("text", "2026-12-10"), ("text", "2026-12-10"),
-            ("text", "2026-12-11"), ("text", "2026-12-20"), ("text", "2026-12-21"), ("event", "2026-12-22"),
-            ("text", "2026-12-22")])
-        self.assertEqual(conv[7]["text"], "runtime stopped")
+            ("text", "2026-12-11"), ("text", "2026-12-20"), ("text", "2026-12-21"), ("event", "2026-12-21"),
+            ("text", "2026-12-21")])
+        self.assertEqual(conv[7]["text"], "runtime stopped 2026-12-22")
         # The server's dated markers (date right after the kind): the first
         # date counts, and none reaches an event's text.
         conv = self.build(["[12:00:00] === DATE 2026-12-23 ===",
@@ -1724,6 +1746,66 @@ class ConversationTests(unittest.TestCase):
              f"the pair's claude process exited ({console}) — its background work died with it"),
             ("turn", "2026-12-11", None, None), ("send", "2026-12-11", None, "spawned before midnight"),
             ("text", "2026-12-12", None, "after")])
+
+    def dividers(self, lines, sends):
+        entries = P._entries("\n".join(lines), sends)
+        tasks = [{"task_id": send + "-x"} for send in sends]
+        conv = P.conversation(self.window(lines), tasks, None, None, _parse, entries)
+        return [item["task"] for item in conv if item["kind"] == "turn"], conv
+
+    def test_one_shot_send_lines_stamped_with_their_spawn_time(self):
+        lines = ["[10:00:00] [send 11111111-a] First",
+                 "[10:00:05] [text] Short note.",
+                 "[10:00:01] [send 22222222-b] One-shot send, logged when its process ended",
+                 "[10:00:06] [text] Another.",
+                 "[10:00:02] [send 33333333-c] not one of this pair's tasks",
+                 "[10:00:07] [T-1] [tool_result] ok",
+                 "[10:00:03] [steer 4444-d] after a tool result"]
+        # (b) No DATE marker (a pre-0.26 log): a [send] naming one of the
+        # pair's tasks is real after any entry; an unknown one is quoted;
+        # a send/steer after a tool result is real as before.
+        tasks, conv = self.dividers(lines, ["11111111", "22222222"])
+        self.assertEqual(tasks, ["11111111", "22222222"])
+        self.assertIn("[10:00:02] [send 33333333-c]", json.dumps(conv))  # inside the text
+        self.assertEqual(conv[-1]["kind"], "steer")
+        # (a) After a DATE marker (0.26+ writes stamps when it writes): an
+        # earlier-stamped send/steer inside an entry's span is quoted.
+        tasks, conv = self.dividers(["[09:59:59] === DATE 2026-12-09 ==="] + lines, ["11111111", "22222222"])
+        self.assertEqual(tasks, ["11111111"])
+        self.assertFalse(any(item["kind"] == "steer" for item in conv))
+        # Provisional: a spawn time in the body is the divider's time (the
+        # day before when spawned before midnight), and leaves the text.
+        conv = self.build(["[00:05:00] === DATE 2026-12-12 ===",
+                           "[00:05:00] [send 55555555-e] (spawned 23:59:50) Build it",
+                           "[00:06:00] [send 66666666-f] Test it (sent 00:05:30)",
+                           "[00:07:00] [send 77777777-a] spawned at 00:06:30: Ship it"])
+        self.assertEqual([(item["kind"], item["at"], item["date"], item["text"]) for item in conv], [
+            ("turn", "23:59:50", "2026-12-11", None), ("send", "23:59:50", "2026-12-11", "Build it"),
+            ("turn", "00:05:30", "2026-12-12", None), ("send", "00:05:30", "2026-12-12", "Test it"),
+            ("turn", "00:06:30", "2026-12-12", None), ("send", "00:06:30", "2026-12-12", "Ship it")])
+        # A one-shot send stopped by pair_stop (the server's [stopped] line).
+        conv = self.build(["[10:00:00] [send 11111111-a] Go",
+                           "[10:00:09] [stopped] send 11111111-a stopped by pair_stop (its one-shot process had "
+                           "already run to the end; the reply is kept on the task)"])
+        self.assertEqual((conv[-1]["label"], conv[-1]["text"]),
+                         ("stopped", "its one-shot process had already run to the end; the reply is kept on the task"))
+        self.assertEqual(P.own_logs(P._entries("[10:00:09] [stopped] send 1-a stopped by pair_stop: boom")), [])
+
+    def test_compactions(self):
+        # pair_compact's task message is "/compact" or "/compact (steering: …)"
+        # and it writes no [send] line; a /compact send (pair_invoke) does.
+        latest = {"task_id": "88888888-b", "compaction": True, "finished_at": _utc(10, 5, 0)}
+        conv = self.build(["[10:00:00] [send 77777777-a] /compact (steering: keep the test notes)",
+                           "[10:00:30] === COMPACTED 150000 -> 20000 tokens (manual) ===",
+                           "[10:01:00] === COMPACTED 150,000 -> 20,000 tokens (manual, codex app-server) ==="],
+                          [latest], latest, None)
+        self.assertEqual([(item["kind"], item.get("start") or item.get("label"), item["text"]) for item in conv], [
+            ("turn", "compaction", None), ("send", None, "/compact (steering: keep the test notes)"),
+            ("event", "compacted", "150000 → 20000 tokens (manual)"),
+            ("event", "compacted", "150,000 → 20,000 tokens (manual, codex app-server)"),
+            ("turn", "compaction", None), ("reply", None, None)])
+        self.assertTrue(conv[-1]["compaction"])
+        self.assertEqual(P.own_logs(P._entries("[10:00:30] === COMPACTED 1 -> 2 tokens (auto) ===")), [])
 
     def test_untracked_turns_have_no_task(self):
         conv = self.build(["[10:00:00] [send untracked] Hello",

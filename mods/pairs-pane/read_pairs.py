@@ -247,6 +247,10 @@ def summarize_task(data, filename, reader):
     continues = data.get("continues_task")
     if summary.get("self_woken") or isinstance(continues, str):
         summary["continues_task"] = continues[:64] if isinstance(continues, str) else None
+    # pair_compact's task: its message is "/compact" or "/compact (steering: …)"
+    # (server.py pair_compact); it writes no [send] line and has no reply.
+    if isinstance(data.get("message"), str) and COMPACT_SEND.match(data["message"]):
+        summary["compaction"] = True
     woken = data.get("woken_by")
     if isinstance(woken, list):
         summary["woken_by"] = [item[:64] for item in woken if isinstance(item, str)][:8]
@@ -561,9 +565,14 @@ def task_detail(pairs, tasks, reads, parse, window_turns=()):
     interim = latest is not None and any(
         item.get("interim") for item in window_turns
         if isinstance(item, dict) and item.get("task_id") == latest.get("task_id"))
+    # A compaction has no reply to show (summary flag, or its file when a
+    # summary cached by an older reader lacks the flag).
+    compaction = latest is not None and bool(latest.get("compaction") or (
+        isinstance(data.get("message"), str) and COMPACT_SEND.match(data["message"])))
     return {"reply": reply, "reply_at": at.isoformat() if at else None, "outcome": outcome,
-            "reply_interim": interim,
-            "logs": [], "note": None if reply is not None or outcome in ("orphaned", "failed", "stopped", "crashed")
+            "reply_interim": interim, "_compaction": compaction,
+            "logs": [], "note": None if reply is not None or compaction
+            or outcome in ("orphaned", "failed", "stopped", "crashed")
             else "Latest reply unavailable within the read limits."}
 
 
@@ -601,13 +610,21 @@ BUDGET_HEAD = re.compile(r"^(?:\[[^\]]*\] )?(?:\[sub-agent(?: #\d+)?\] )?"
 PREVIEW_CAPS = {"tool_result": 120, "text": 400, "thinking": 300, "user": 400, "summary": 200}
 TURN_LINE = re.compile(r"^(?:\[[^\]]*\] )?\[(?:send|steer) ")
 DATE_MARK = re.compile(r"^(?:\[[^\]]*\] ?)?=== DATE (\d{4}-\d\d-\d\d) ===")
-DATED_MARK = re.compile(r"^=== (?:RUNTIME START|BACKGROUND LOST|SELF-WOKEN TURN (?:FAILED|STOPPED))\b")
-# The server dates these markers right after the kind (2026-12-11):
+# The server dates these markers right after the kind (0.26, 2026-12-11):
 # "=== RUNTIME START 2026-12-11 (…", "=== BACKGROUND LOST 2026-12-11 (kinds):
-# why ===", "=== SELF-WOKEN TURN FAILED: 2026-12-11 — reason ===". The first
-# standalone date counts (a cwd later in the line may hold another).
+# why ===", "=== SELF-WOKEN TURN FAILED: 2026-12-11 — reason ===". Only a date
+# in that place counts; an older, undated marker may hold one in its text.
+DATED_MARK = re.compile(r"^=== (?:RUNTIME START|BACKGROUND LOST|SELF-WOKEN TURN (?:FAILED|STOPPED):) "
+                        r"(\d{4}-\d\d-\d\d)(?=[\s:]|$)")
 LEAD_DATE = re.compile(r"^\d{4}-\d\d-\d\d\s*(?:—|-{1,2})?\s*")
-MARK_DATE = re.compile(r"(?:^|[\s(,=\[])(\d{4}-\d\d-\d\d)(?=[\s),;:\]T]|$)")
+SEND_ID = re.compile(r"^(?:\[[^\]]*\] )?\[send ([^\]\s]*)\]")
+# Provisional (2026-12-11): a 0.26 server will stamp a one-shot [send] line
+# with its write time and put the spawn time in the body; the form isn't
+# final, so accept a few, at the body's start or end only.
+SPAWN_HEAD = re.compile(r"^[(\[]?(?:spawned|sent)(?: at)? (\d\d:\d\d:\d\d)[)\]]?(?:\s*[:—–-])?\s*")
+SPAWN_TAIL = re.compile(r"\s*[(\[]?(?:spawned|sent)(?: at)? (\d\d:\d\d:\d\d)[)\]]?$")
+COMPACT_SEND = re.compile(r"^/compact\b")
+CONV_COMPACTED = re.compile(r"^=== COMPACTED (\S+) -> (\S+) tokens(?: \(([^)]*)\))? ===")
 SUB_LINE = re.compile(r"^\[sub-agent(?: #\d+)?\]")
 CONV_SEND = re.compile(r"^\[send ([^\]\s]*)\] ?(.*)$")
 CONV_STEER = re.compile(r"^\[steer [^\]\s]*\] ?(.*)$")
@@ -624,11 +641,11 @@ SUB_AGENT_ID = re.compile(r"^a[0-9a-f]{16}$")
 # Server lines of 2026-12-11 (runtime.py send_failed_log_line, queue_edit_log_line,
 # queue_cancel_log_line): a one-shot send that ran and failed, and pair_queue's
 # edit / cancel of a queued send (never a [send] line: it isn't delivered).
-CONV_SEND_FAILED = re.compile(r"^\[error\] send (\S+) failed: ?(.*)$")
+CONV_SEND_FAILED = re.compile(r"^\[(error|stopped)\] send (\S+) (?:failed: ?|stopped by pair_stop:? ?)(.*)$")
 CONV_QUEUE_EDIT = re.compile(r"^\[queue-edit ([^\]\s]*)\] ?(.*)$")
 CONV_QUEUE_CANCEL = re.compile(r"^\[queue-cancel ([^\]\s]*)\]")
 CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel) "
-                        r"|\[error\] send \S+ failed:)")
+                        r"|\[error\] send \S+ failed:|\[stopped\] send \S+ stopped by pair_stop)")
 LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async agent launched|\[background launch: agent\])")
 TASK_REF = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]*)?$")  # not "untracked"
 TURN_END_LABELS = ("stopped", "failed", "self-woken turn stopped", "self-woken turn failed")
@@ -676,10 +693,29 @@ def _secs(stamp):
     return int(stamp.group(2)) * 3600 + int(stamp.group(3)) * 60 + int(stamp.group(4)) if stamp else None
 
 
-def _entries(text):
+def _spawn_stamped(line, kind, dated, sends):
+    """True when ``line``, stamped earlier than the open entry ``kind`` and
+    inside its preview span, is still a real entry: a one-shot send's [send]
+    line, which servers before 0.26 write when its process ends but stamp
+    with its spawn time. A window with a DATE marker comes from 0.26+, which
+    stamps lines when written: nothing is exempt after one (``dated``).
+    Before it, a [send] naming one of the pair's tasks (``sends``, id[:8])
+    is real after any entry, and a send/steer after a tool result as before.
+    Remove once 0.25 logs no longer matter."""
+    if dated:
+        return False
+    send = SEND_ID.match(line)
+    if send and _divider_task(send.group(1)) in sends:
+        return True
+    return kind == "tool_result" and bool(TURN_LINE.match(line))
+
+
+def _entries(text, sends=()):
     """Log entries in physical order, each [head line, continuation lines…]
-    (folded with " / " for display, as tail() does)."""
-    entries, budget, head, kind = [], 0, None, None
+    (folded with " / " for display, as tail() does). ``sends``: the first
+    8 chars of the pair's task ids (_spawn_stamped)."""
+    entries, budget, head, kind, dated = [], 0, None, None, False
+    sends = {send for send in sends if send}
     for line in text.splitlines():
         line = _clean(line)
         start = bool(ENTRY_START.match(line) or DATE_MARK.match(line))
@@ -688,10 +724,9 @@ def _entries(text):
             if stamp is None:
                 start = bool(DATE_MARK.match(line))  # real lines are stamped (a bare DATE marker aside)
             elif head is not None and 0 < head - _secs(stamp) <= HALF_DAY:
-                # Earlier than its entry: quoted, except a send/steer after a
-                # tool result (an override send carries its spawn time).
-                start = kind == "tool_result" and bool(TURN_LINE.match(line))
+                start = _spawn_stamped(line, kind, dated, sends)  # earlier than its entry: quoted?
         if start:
+            dated = dated or bool(DATE_MARK.match(line))
             entries.append([line.rstrip()])
             preview = BUDGET_HEAD.match(line)
             kind = (preview.group(1) or preview.group(2)) if preview else None
@@ -819,8 +854,7 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         marker = DATE_MARK.match(parts[0])
         dated = _valid_date(marker.group(1)) if marker else _valid_date(stamp.group(1)) if stamp else None
         if dated is None and DATED_MARK.match(rest):
-            found = MARK_DATE.findall(rest)
-            dated = _valid_date(found[0]) if found else None
+            dated = _valid_date(DATED_MARK.match(rest).group(1))
         rows.append({"parts": parts, "rest": rest, "set": dated, "date": None,
                      "at": "{}:{}:{}".format(*stamp.groups()[1:]) if stamp else None,
                      "secs": _secs(stamp)})
@@ -857,8 +891,21 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
             events.append([])
             last_text, tool_after = None, False
             if send:
-                add("turn", None, row, start="send", task=_divider_task(send.group(1)))
-                add("send", _one_line(send.group(2), CONV_TEXT), row)
+                body, spawned = send.group(2), None
+                found = SPAWN_HEAD.match(body) or SPAWN_TAIL.search(body)
+                if found:
+                    spawned = found.group(1)
+                    body = body[:found.start()] + body[found.end():]
+                at_row = row
+                if spawned:
+                    # Spawned before midnight, written after it: the day before.
+                    secs = int(spawned[:2]) * 3600 + int(spawned[3:5]) * 60 + int(spawned[6:])
+                    late = row["date"] and row["secs"] is not None and secs > row["secs"] + HALF_DAY
+                    at_row = dict(row, at=spawned, date=row["date"] - timedelta(days=1) if late else row["date"])
+                compact = bool(COMPACT_SEND.match(body.strip()))
+                add("turn", None, at_row, start="compaction" if compact else "send",
+                    task=_divider_task(send.group(1)))
+                add("send", _one_line(body, CONV_TEXT), at_row)
             else:
                 task = _divider_task(woke.group(1))
                 continues = (by_prefix.get(task) or {}).get("continues_task") if task else None
@@ -873,9 +920,9 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         if failed:
             # It follows its send's [send] line; that send's turn takes it. A
             # window that cut the [send] off gets a divider for it here.
-            task = _divider_task(failed.group(1))
-            number = next((n for n in range(len(groups) - 1, 0, -1) if groups[n][0].get("start") == "send"
-                           and groups[n][0].get("task") == task), None)
+            task = _divider_task(failed.group(2))
+            number = next((n for n in range(len(groups) - 1, 0, -1) if groups[n][0].get("start") in
+                           ("send", "compaction") and groups[n][0].get("task") == task), None)
             if number is None:
                 groups.append([])
                 events.append([])
@@ -884,7 +931,8 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
                 number = len(groups) - 1
             item = {"kind": "event", "turn": number, "at": row["at"],
                     "date": row["date"].isoformat() if row["date"] else None,
-                    "text": _one_line(failed.group(2), CONV_TEXT) or None, "label": "failed"}
+                    "text": _one_line(failed.group(3).strip("() "), CONV_TEXT) or None,
+                    "label": "failed" if failed.group(1) == "error" else "stopped"}
             groups[number].append(item)
             events[number].append(item)
             if number == len(groups) - 1:
@@ -943,6 +991,11 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
                 event("stopped" if kind == "STOPPED" else "failed", _one_line(detail, CONV_TEXT), row)
             last_text = None
             continue
+        compacted = CONV_COMPACTED.match(rest)
+        if compacted:
+            how = f" ({compacted.group(3)})" if compacted.group(3) else ""
+            add("event", f"{compacted.group(1)} → {compacted.group(2)} tokens{how}", row, label="compacted")
+            continue
         lost = CONV_LOST.match(rest)
         if lost:
             event("background lost", _one_line(lost.group(1), CONV_TEXT), row)
@@ -971,11 +1024,16 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         at, date = _local_stamp(latest.get("finished_at"), parse)
         latest_item = {"kind": "reply", "turn": 0, "at": at, "date": date.isoformat() if date else None,
                        "text": None, "latest": True}
+        compaction = bool(latest.get("compaction"))
+        if compaction:
+            latest_item["compaction"] = True
         number = next((n for n in range(len(groups) - 1, 0, -1) if key and groups[n][0].get("task") == key), None)
         if number is not None:
             said = _norm(reply) if isinstance(reply, str) else None
             groups[number] = [entry for entry in groups[number] if entry["kind"] != "reply" and not (
                 said is not None and entry["kind"] == "text" and entry["_norm"] in said)]
+            if compaction:
+                groups[number][0]["start"] = "compaction"
             groups[number].append(latest_item)
         else:
             # No divider in the window (a failed delivery writes no [send]
@@ -985,7 +1043,7 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
             woken = bool(latest.get("self_woken"))
             divider = {"kind": "turn", "turn": 0, "at": start_at or at,
                        "date": (start_date or date).isoformat() if (start_date or date) else None, "text": None,
-                       "start": "self_woken" if woken else "send", "task": key}
+                       "start": "self_woken" if woken else "compaction" if compaction else "send", "task": key}
             if woken:
                 continues = latest.get("continues_task")
                 divider["continues"] = continues[:8] if isinstance(continues, str) and continues else None
@@ -1528,13 +1586,21 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
                 details.update(reply=None, outcome="orphaned", note=None)
             # 0.4.0: one bounded log read feeds the conversation, the pair's
             # own tool activity and the sub-agent list.
+            latest = latest_task(pair_tasks, parse)
+            if details.pop("_compaction", False) and latest is not None:
+                latest = dict(latest, compaction=True)
             window = log_window(pairs / "logs" / name / "main.log", reads, LOG_TOTAL - reads.log_bytes)
-            entries = _entries(window["text"]) if window and not window["capped"] else []
+            capped = window is not None and window["capped"]
+            if capped:
+                # This refresh's LOG_TOTAL is spent: no log, but the latest
+                # reply stays (a turn of its own, as for an unreadable log).
+                window = None
+            sends = [task["task_id"][:8] for task in pair_tasks if isinstance(task.get("task_id"), str)]
+            entries = _entries(window["text"], sends) if window else []
             details["logs"] = own_logs(entries)
-            details["conversation"] = conversation(window, pair_tasks, latest_task(pair_tasks, parse),
-                                                   details.get("reply"), parse, entries)
-            if window is not None and window["capped"]:
-                details = None  # this refresh's LOG_TOTAL is spent
+            details["conversation"] = conversation(window, pair_tasks, latest, details.get("reply"), parse, entries)
+            if capped:
+                details["note"] = "Collapse another expanded row to load these details."
             elif (spec.get("backend") or "claude") == "claude":
                 text = window["text"] if window else ""
                 details["subagents"] = subagents(pairs.parent, name, text)[0]
@@ -1543,8 +1609,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
                 if sub is not None:
                     details["logs"] = sub.pop("logs")
                     details["focus"] = sub
-            size = len(json.dumps(details).encode("utf-8")) if details is not None else 0
-            if details is None or detail_bytes + size > 1024 * 1024:
+            size = len(json.dumps(details).encode("utf-8"))
+            if detail_bytes + size > 1024 * 1024:
                 details = {"reply": None, "reply_at": None, "reply_interim": False, "logs": [], "conversation": [],
                            "note": "Collapse another expanded row to load these details."}
             else:

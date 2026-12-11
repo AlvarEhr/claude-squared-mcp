@@ -24,8 +24,9 @@ export type ConvItem = {
   // null on the latest reply: the pane draws detail.reply.
   text: string | null;
   // task: a turn's send, or (events 'queued send edited' / 'cancelled') the queued send's 8-char id.
-  start?: 'send' | 'self_woken'; task?: string | null; continues?: string | null;
-  latest?: boolean; truncated?: boolean;
+  start?: 'send' | 'self_woken' | 'compaction'; task?: string | null; continues?: string | null;
+  // compaction: on the latest reply when the latest task was a compaction, drawn as one.
+  latest?: boolean; truncated?: boolean; compaction?: boolean;
   to?: string; tag?: string; label?: string;
 }
 export type ConvFilter = 'all' | 'messages'

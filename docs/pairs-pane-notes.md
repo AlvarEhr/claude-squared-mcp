@@ -55,7 +55,7 @@ a bounded task set and bounded JSON reads. Limits live beside the reader:
 | Watch discovery | Newest 24 records; overflow is reported |
 | Initial task reads | At most 48 uncached task files, reserving 32 remaining file slots for activity; references share the global limits |
 | Cross-refresh task cache | 256 KiB of metadata; no prompt/result bodies |
-| Log detail (0.4.0) | Expanded, selected rows only: main.log read backward in 256 KiB chunks, stopping at 6 turn starts, 1 MiB or the file start (real busy logs: 1–3 chunks, ~20–90 ms). One read feeds the conversation, tool activity and the sub-agent list (before: 8 KiB + a separate 256 KiB). Counted as `io.log_bytes`, outside the 4 MiB JSON budget, with its own 3 MiB total per refresh (`LOG_TOTAL`: three rows at the full 1 MiB, 6–12 typical rows; about 30 ms of parsing per 256 KiB). A row whose read the total cuts short gets "Collapse another expanded row to load these details." The output counts toward the 1 MiB detail cap. Output: ≤80 conversation items (text ≤2,000 chars), ≤60 tool lines (≤4,000 chars) |
+| Log detail (0.4.0) | Expanded, selected rows only: main.log read backward in 256 KiB chunks, stopping at 6 turn starts, 1 MiB or the file start (real busy logs: 1–3 chunks, ~20–90 ms). One read feeds the conversation, tool activity and the sub-agent list (before: 8 KiB + a separate 256 KiB). Counted as `io.log_bytes`, outside the 4 MiB JSON budget, with its own 3 MiB total per refresh (`LOG_TOTAL`: three rows at the full 1 MiB, 6–12 typical rows; about 30 ms of parsing per 256 KiB). A row whose read the total cuts short keeps its latest reply (in a turn of its own) and gets "Collapse another expanded row to load these details." The output counts toward the 1 MiB detail cap. Output: ≤80 conversation items (text ≤2,000 chars), ≤60 tool lines (≤4,000 chars) |
 | Reply detail | Latest selected task's full response within its 64 KiB file cap, sent once (the conversation's latest-reply item carries no text); initial display 12 lines |
 | Combined detail output | 1 MiB per snapshot |
 | Current turn (v0.24) | Every busy/queued row: one task-file read for the turn's message (or the last send for a self-woken turn), up to 3 for queued previews; within the shared budgets; messages over 64 KiB show none |
@@ -331,9 +331,14 @@ table above) and three consumers share the text:
   without a stamp, or stamped up to 12 h earlier than its entry, is quoted
   text, not an entry (seen live: grep output of another log; a quoted
   `[send <id>]` would make a fake divider). The real next line is never
-  earlier except at a midnight wrap. Exception: after a tool result, a
-  `[send …]` / `[steer …]` line always starts an entry, which keeps a one-shot
-  override send (stamped with its earlier spawn time).
+  earlier except at a midnight wrap. Exception for logs from servers before
+  0.26 (lines before any DATE marker in the window): a one-shot override
+  send's `[send]` line is written when its process finishes but stamped with
+  its spawn time. So a `[send <id>]` line starts an entry after any entry
+  when its id is one of the pair's known tasks, and after a tool result
+  whatever its id. From 0.26 these lines are stamped with their write time
+  (the spawn time moves into the body, and the reader uses it as the item's
+  time when present), so after a DATE marker there is no exemption.
 - `conversation` → `detail.conversation`, oldest first; the mod groups it by
   turn, newest turn first, each group under its divider. Kinds: `turn`
   (divider at `[send <id>]` or `=== SELF-WOKEN TURN (`), `send`, `steer`,
@@ -364,15 +369,28 @@ event. main.log has no crash line. Server 0.26 adds three lines:
 line (a failed event in that turn; if the `[send]` line is outside the window
 it opens that send's divider), and `[queue-edit <task>] <preview>` /
 `[queue-cancel <task>]` (quiet "queued send … edited/cancelled" events in the
-current turn). All three are kept out of Tool activity.
+current turn). It also writes `[stopped] send <id> stopped by pair_stop…`,
+a stopped event in that send's turn by the same path. All of these are kept
+out of Tool activity.
+
+Compactions: `pair_compact` records a task whose message starts with
+`/compact` (no kind field; the server checks the same prefix). A Claude
+compaction runs in its own process and writes no `[send]` or main.log line;
+a Codex one writes only `=== COMPACTED a -> b tokens (manual, codex
+app-server) ===`. The summary marks such tasks `compaction`. The latest one
+then gets a neutral `── compaction · 14:02 ──` divider and a "compaction"
+item instead of a missing reply, and its note is cleared. So does a `[send]`
+whose preview starts with `/compact` (a `/compact` through pair_invoke).
+`=== COMPACTED … ===` lines become a quiet "compacted a → b tokens (trigger)"
+event.
 
 DATE placement (checked against the 0.26 server's tests): a DATE line opens
 every runtime start and Codex exec, and comes before the first write after
-local midnight; a new file gets none. A one-shot send's `[send]` line is
-stamped with its spawn time but written when the process starts, so it can
-follow that day's DATE line with a time from before midnight. A line right
-after a DATE line whose time is more than 12 h later than the DATE line's is
-dated the day before.
+local midnight; a new file gets none. A line right after a DATE line whose
+time is more than 12 h later than the DATE line's is dated the day before.
+That covers a one-shot `[send]` line stamped with a spawn time before
+midnight, which servers before the write-time change wrote when the process
+finished; it is harmless with write stamps.
 
 Incoming messages from other sessions are not in main.log. Probed on CLI
 2.1.332: a busy pair gets them injected into its next API request, and an
@@ -401,8 +419,8 @@ default, newest 100). The latest reply is keyed by `reply_at`, so a new reply
 opens expanded again. Other items are keyed by kind, date, time, task or tag
 and a text prefix, since turn numbers shift as the window slides.
 
-Known limits: a one-shot override send logs its `[send]` line when its turn
-ends, so its divider follows that turn's content. Older replies are the log's
+Known limits: before 0.26, a one-shot override send logs its `[send]` line
+when its turn ends, so its divider follows that turn's content. Older replies are the log's
 400-char preview (`truncated` at exactly 400). A quoted stamped line later
 than its entry, or past the entry's budget, still opens an entry.
 Messages-mode drops dividers
@@ -429,7 +447,10 @@ send (the task ends `stopped`). Both are refused once delivery has started.
   now the user's. The box hides a stored prefix.
 - **Cancel** arms like Interrupt: one armed send per pair, and the arm lapses
   after 3 s.
-- **Outcomes** come from `queueOutcome`, matched to the 0.26 server's text.
+- **Outcomes** come from `queueOutcome`. Success is the call's `ok`: an edit or
+  cancel can only end in a success string or a raised `PairError`, so a
+  reworded success still closes the box and writes the note. The wording is
+  matched to the 0.26 server's text only for the outcome line.
   A refusal is a `PairError`, which FastMCP returns as an error result
   `Error calling tool 'pair_queue': <message>`; the prefix is stripped.
   Success is `Edited queued send <id> for '<pair>' (edit n): …` or
@@ -448,10 +469,11 @@ send (the task ends `stopped`). Both are refused once delivery has started.
   is already loaded for the preview. Edit and Cancel are drawn unless
   `editable` is false. The `{queued}` request returns `editable` too, and a
   false one opens no box but says why. `original_message` and `message_edits`
-  stay out of the summary cache. Both are stored in full, so repeated edits
-  of a ~16 KiB message pass the 64 KiB task cap. The send then shows as
-  details skipped instead of queued, and Edit says its text is over the
-  limit (as for any prompt over 64 KiB).
+  stay out of the summary cache. The server keeps `original_message` and the
+  current message in full and `message_edits` as previews only, so an edited
+  send is at most about twice its text. A send whose record passes the 64 KiB
+  task cap shows as details skipped instead of queued, and Edit says its text
+  is over the limit (as for any prompt over 64 KiB).
 - **Notes.** Edited and cancelled each add a manager note (`queueNote`). The
   edit note quotes at most 500 chars and says the task id is kept. Refusals,
   errors and unsupported add none.
