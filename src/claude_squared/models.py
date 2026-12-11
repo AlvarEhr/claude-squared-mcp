@@ -853,11 +853,35 @@ class PairInfo(PairSpec):
     transcript_exists: bool = False
 
 
+QUEUE_EDIT_PREVIEW_CHARS = 200
+
+
 class QueueEdit(BaseModel):
-    """One pair_queue edit of a queued send: when, and the text it set."""
+    """One pair_queue edit of a queued send: when, the start of the text it
+    set and that text's length. Not the full text: the record already keeps
+    ``original_message`` and the current ``message`` in full, and a few
+    full-text edits of a long message pushed task files past the Pairs
+    pane's 64 KiB read cap, so the queued send vanished from its card
+    (2026-12-11)."""
 
     at: datetime
-    message: str
+    preview: str
+    length: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_full_text(cls, data: Any) -> Any:
+        # The first pair_queue build stored each edit's full text as
+        # ``message``; such records still load, trimmed to the preview.
+        if isinstance(data, dict) and "message" in data and "preview" not in data:
+            text = str(data.get("message") or "")
+            data = {**data, "preview": text[:QUEUE_EDIT_PREVIEW_CHARS], "length": len(text)}
+            data.pop("message", None)
+        return data
+
+    @classmethod
+    def of(cls, at: datetime, text: str) -> "QueueEdit":
+        return cls(at=at, preview=text[:QUEUE_EDIT_PREVIEW_CHARS], length=len(text))
 
 
 class AsyncTaskState(BaseModel):
@@ -907,7 +931,8 @@ class AsyncTaskState(BaseModel):
     # self-woken turns and tasks queued by a server from before pair_queue,
     # whose runner would not re-read the text. ``message`` is always the
     # current text; ``original_message`` is set by the first edit and
-    # ``message_edits`` holds each edit in order. ``cancelled_at``: when
+    # ``message_edits`` holds each edit in order (time, preview, length —
+    # see QueueEdit). ``cancelled_at``: when
     # pair_queue dropped it (the task then reads stopped).
     queue_editable: bool | None = None
     original_message: str | None = None

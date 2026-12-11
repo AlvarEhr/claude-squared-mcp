@@ -23,8 +23,9 @@ All notable changes to this project are documented here. Format follows
   `message` it replaces one's text; with `cancel=True` it drops it (task
   `stopped`, "cancelled while queued"). The owning server, even another MCP
   process, re-reads the text at delivery under the lock the edit takes, so an
-  edit is delivered whole or refused. The task record keeps the original text
-  and each edit with its time. `main.log` gets `[queue-edit …]` /
+  edit is delivered whole or refused. The task record keeps the original and
+  current text in full, plus each edit's time, preview and length (so task
+  files stay small). `main.log` gets `[queue-edit …]` /
   `[queue-cancel …]` lines, and `[send]` shows the delivered text. Started
   sends, steers, compactions and self-woken turns are refused.
 - **Dates in `main.log`.** Lines keep their `[HH:MM:SS]` stamp, so no parser

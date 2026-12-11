@@ -33,6 +33,7 @@ os.environ["CODEX_HOME"] = str(Path(HOME.name) / "codex")
 os.environ.pop("CLAUDE_CONFIG_DIR", None)
 sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import async_tasks as A  # noqa: E402
+from claude_squared import models as M  # noqa: E402
 from claude_squared import manager_messages as MM  # noqa: E402
 from claude_squared import registry as R  # noqa: E402
 from claude_squared import runtime as RT  # noqa: E402
@@ -139,7 +140,8 @@ class EditAndCancelTests(QueueCase):
         record = self.finished(tid)
         self.assertEqual(record.message, "second\nedit")
         self.assertEqual(record.original_message, "original text")
-        self.assertEqual([e.message for e in record.message_edits], ["first edit", "second\nedit"])
+        self.assertEqual([(e.preview, e.length) for e in record.message_edits],
+                         [("first edit", 10), ("second\nedit", 11)])
         for edit in record.message_edits:
             self.assertTrue(t0 <= edit.at <= t1)
         self.assertTrue(record.queue_editable)
@@ -147,6 +149,32 @@ class EditAndCancelTests(QueueCase):
         log = lines_of(self.log)
         self.assertRegex(log[0], rf"^{TIME} \[queue-edit {tid}\] first edit$")
         self.assertRegex(log[1], rf"^{TIME} \[queue-edit {tid}\] second / edit$")
+
+    def test_edit_history_keeps_previews_so_the_record_stays_small(self):
+        # 2026-12-11: full-text edits of a ~16 KiB message pushed the task
+        # file past the Pairs pane's 64 KiB read cap. Only the original and
+        # the current text are kept in full.
+        original = "o" * 16384
+        edits = [c * 16384 for c in "abc"]
+        state = self.foreign(original)
+        for text in edits:
+            tool(S.pair_queue)(self.name, state.task_id, message=text)
+        record = A.load_task(state.task_id)
+        self.assertEqual(record.original_message, original)
+        self.assertEqual(record.message, edits[-1])
+        self.assertEqual([(e.preview, e.length) for e in record.message_edits],
+                         [(t[:M.QUEUE_EDIT_PREVIEW_CHARS], len(t)) for t in edits])
+        size = A._task_path(state.task_id).stat().st_size
+        self.assertLess(size, 40 * 1024)
+
+    def test_a_record_with_full_text_edits_still_loads(self):
+        state = self.foreign("x")
+        path = A._task_path(state.task_id)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["message_edits"] = [{"at": datetime.utcnow().isoformat(), "message": "y" * 500}]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        edit = A.load_task(state.task_id).message_edits[0]
+        self.assertEqual((edit.preview, edit.length), ("y" * M.QUEUE_EDIT_PREVIEW_CHARS, 500))
 
     def test_cancel_drops_the_send_and_it_reads_stopped(self):
         with S._with_pair_lock(self.name):

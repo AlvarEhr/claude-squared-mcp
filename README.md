@@ -406,8 +406,8 @@ with the error "cancelled while queued", and `wait.py` and the auto-watch hook
 treat it like any stop. Edits work across MCP processes. The owning server
 re-reads the message from the task record at delivery, under the same lock
 the edit takes, so an edit is either delivered whole or refused as too late.
-The record keeps `original_message` and every edit with its time
-(`message_edits`). `main.log` gets `[queue-edit <task>]` or `[queue-cancel
+The record keeps `original_message` and the current `message` in full, and
+each edit's time, first 200 characters and length (`message_edits`). `main.log` gets `[queue-edit <task>]` or `[queue-cancel
 <task>]`, and the `[send]` line shows the text actually delivered. The manager
 note follows the delivered text, so an edit to a slash command gets none. Once
 a send has started, `pair_queue` refuses it: add to the running turn with

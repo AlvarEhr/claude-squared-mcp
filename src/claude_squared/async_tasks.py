@@ -573,7 +573,7 @@ def edit_queued_task(state: AsyncTaskState, message: str, at: datetime) -> None:
     still queued (pair_queue). The first edit keeps the original text."""
     if state.original_message is None:
         state.original_message = state.message
-    state.message_edits = [*(state.message_edits or []), QueueEdit(at=at, message=message)]
+    state.message_edits = [*(state.message_edits or []), QueueEdit.of(at, message)]
     state.message = message
     _save(state)
     _publish_to_owner(state)
