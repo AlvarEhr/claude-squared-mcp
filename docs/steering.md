@@ -204,8 +204,14 @@ runtime learns them from two sources:
 Work from two sends, or an id that can't be resolved, leaves `woken_by` alone.
 A wake with no known cause, such as a peer message, gets neither field. Each
 turn's launch ids are persisted in its record (`result.background_launch_ids`).
-When the in-memory map misses, `async_tasks.resolve_launch` scans this pair's
-newest 400 task records for them.
+When the in-memory map misses, `async_tasks.resolve_launches` looks for all
+the missing ids in one scan: newest task files first, at most 4000 files, and
+at most 400 records of this pair. A file without the pair's name in it is read
+but not parsed. When a self-woken turn opens, the scan runs before the reader
+takes `_promote_lock`, so a queued send's promotion never waits on it. Only the
+reader adds wake launches, so the turn takes no id the scan didn't cover.
+A notification row counts only its first `<task-id>`, its own. Later ones may
+be quoted inside its `<result>`.
 
 Coverage: a runtime respawn can't lose a link that matters, because killing
 the runtime kills its background work, and the next `--resume` reports those
@@ -221,10 +227,35 @@ meant to reach that turn; a plain `pair_send_async` used to wait FIFO behind it,
 and only `steer=True` joined it. The default now tries the same runtime write as
 `steer=True` and queues whenever the send can't join (overrides or
 `hard_timeout_seconds`, an empty message, Codex, a self-woken or foreign turn,
-a one-shot, the first turn, the 63-steer cap, a dead runtime). It never raises
-for that. `steer=True` keeps its refusals; `steer=False` always queues. A path
-send (`cwd`/`extra_dirs`) calls itself again with `steer=False`, since it only
-runs on an idle pair.
+a one-shot, the first turn, the 63-steer cap, a dead runtime). It doesn't raise
+for those. Two more cases queue only by default; `steer=True` still joins:
+
+- the running send has a hard timeout (`TurnLogScope.hard_timeout_s`). A
+  follow-up would run under its kill ceiling, and the kill would take the
+  pair's background work with it;
+- a send for the pair is still queued (a running task record with `queued`
+  set, other than the running send's own). A follow-up joining now would
+  overtake it.
+
+Both are passed to `PairRuntime.steer` (`join_hard_timeout=False`,
+`queued_ahead`) and checked under `_scope_lock`. One scan of the pair's task
+files (`async_tasks.running_tasks_queued_for_pair`) serves both this check and
+the busy note in (a).
+
+`steer=True` keeps its refusals; `steer=False` always queues. A path send
+(`cwd`/`extra_dirs`) runs only on an idle pair. On a busy pair it is refused
+whatever `steer` says; on an idle one it calls itself again with `steer=False`.
+"Delivery uncertain" still raises in every mode (b).
+
+"This MCP server" includes the manager session's sub-agents and Workflow
+agents, which share it. Their default sends join each other's running sends,
+getting one task ID and one reply. Independent work should pass `steer=False`.
+
+A follow-up written while the pair is writing its final answer usually finds
+no tool round left. The CLI then ends the original turn and runs the follow-up
+as a turn of its own. The task stays open for that result (see "Bookkeeping
+and locks"), and its response becomes the follow-up's reply. The original reply
+is kept in `SendResult.earlier_responses`.
 
 - **(a) Note only when busy.** By default the "Not steered: <reason>. Instead it
   was queued as a normal send …" line appears only when the pair has a running
@@ -254,7 +285,28 @@ is unchanged; new order is input → scope → activity leaf.
 
 The reader removes only UUIDs named by result events. An intermediate result
 with pending steers does not close activity, snapshot the scope or enter the
-send queue. Once all messages have results, the original task returns the final
+send queue. Its reply is kept in `scope.earlier_responses`, under
+`_scope_lock` (data only, no I/O). Each entry holds the reply text, duration,
+cost share, log range, the follow-ups still pending and `finished_at`. The
+entries travel through `result_snapshot` and `send()` (`_earlier_responses`)
+to `SendResult.earlier_responses`. That field is saved only when it is
+non-empty. `pair_poll` shows these replies ahead of the final one, and summary
+mode shows their excerpts. The report file holds every reply in full. The
+auto-watch notice, `wait.py` (task mode, and pair mode's summary) and the Codex
+completion callback each add one line saying the task ran more than one turn.
+If the task then fails with input still pending, its error points at the
+earlier replies' log ranges.
+
+A held result (one this send didn't cause) is recorded as an unattributed
+self-woken turn, with its text, or is released to the send as its reply. In
+neither case is text lost, and a forced release carries any earlier replies.
+
+The `[steer <id>]` line and the activity steer count are written after the
+frame reaches the pipe. A follow-up that never reached it (`SteerNotDelivered`)
+leaves neither, and its reservation is withdrawn. An uncertain write still logs
+the line, because the caller is told to inspect `pair_log`. A reply can't close
+the turn before the line is written: the reserved UUID keeps every result that
+hasn't consumed it from ending the send. Once all messages have results, the original task returns the final
 reply, aggregated cost/duration/permission denials and the entire log range.
 No second running task or activity window exists. Interrupted/failed turns
 with unconsumed input retire the runtime before releasing the pair lock,

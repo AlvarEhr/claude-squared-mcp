@@ -353,6 +353,29 @@ class FailedOneShotSendTests(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertNotIn("[error]", lines[0])
 
+    STOPPED = r"^\[\d\d:\d\d:\d\d\] \[stopped\] send send-task-1 stopped by pair_stop"
+
+    def test_a_stopped_send_that_then_fails_logs_stopped_not_failed(self):
+        # The task reads "stopped" (the async worker's rule for a stop
+        # requested before the failure), and so does the log.
+        failed = SimpleNamespace(returncode=1, stdout=b"", stderr=b"fixture failure\n")
+        with patch("claude_squared.async_tasks.was_stopped", return_value=True), self.assertRaises(CLIError):
+            self.one_shot_send({"return_value": failed})
+        lines = self.lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertRegex(lines[-1], self.STOPPED + r": \S")
+        self.assertNotIn("[error]", "\n".join(lines))
+        self.assertIsNone(re.match(PANE_MARK_RE, lines[-1]), "the pane must not read it as a send")
+
+    def test_a_stopped_send_whose_process_finished_says_so(self):
+        reply = json.dumps({"result": "ok", "session_id": self.spec.session_id}).encode()
+        with patch("claude_squared.async_tasks.was_stopped", return_value=True):
+            self.one_shot_send({"return_value": SimpleNamespace(returncode=0, stdout=reply, stderr=b"")})
+        lines = self.lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertRegex(lines[-1], self.STOPPED + r" \(its one-shot process had already run to the end; "
+                                                   r"the reply is kept on the task\)$")
+
     def test_failure_line_goes_through_the_warm_runtime_counter(self):
         rt = RT.PairRuntime(self.spec, ClaudeAdapter())
         failed = SimpleNamespace(returncode=1, stdout=b"", stderr=b"fixture failure\n")

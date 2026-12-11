@@ -279,10 +279,9 @@ class RestartTests(LinkCase):
     def test_f_fresh_runtime_resolves_send_and_chain_from_disk(self):
         sid = self.send(started("R1"), result("placeholder"))
         w1 = self.wake(notified("R1"), launches=[started("R2")])
-        self.assertEqual(AT.resolve_launch(self.pair, "R1"), (sid, sid))
-        self.assertEqual(AT.resolve_launch(self.pair, "R2"), (w1.task_id, sid))
-        self.assertIsNone(AT.resolve_launch(self.pair, "nope"))
-        self.assertIsNone(AT.resolve_launch("other-pair", "R2"))
+        self.assertEqual(AT.resolve_launches(self.pair, ["R1", "R2", "nope"]),
+                         {"R1": (sid, sid), "R2": (w1.task_id, sid)})
+        self.assertEqual(AT.resolve_launches("other-pair", ["R2"]), {})
         # A new runtime: the tasks are tracked (no turn open at task_started,
         # so no link), then complete and wake it.
         fresh = self.new_runtime()
@@ -294,6 +293,44 @@ class RestartTests(LinkCase):
         self.feed(started("R1"), rt=fresh2)
         w3 = self.wake(notified("R1"), rt=fresh2)
         self.assertEqual(w3.continues_task, sid)
+
+    def test_f3_one_scan_for_all_missing_ids_outside_the_promote_lock(self):
+        sid = self.send(started("M1"), started("M2"), result("placeholder"))
+        fresh = self.new_runtime()
+        self.feed(started("M1"), started("M2"), rt=fresh)
+        calls = []
+
+        def scan(pair, ids, **kw):
+            calls.append((pair, sorted(ids), fresh._promote_lock.locked()))
+            return real(pair, ids, **kw)
+        real = AT.resolve_launches
+        with patch.object(AT, "resolve_launches", side_effect=scan):
+            woke = self.wake(notified("M1"), notified("M2"), rt=fresh)
+        self.assertEqual(calls, [(self.pair, ["M1", "M2"], False)])
+        self.assertEqual((woke.woken_by, woke.continues_task), (["M1", "M2"], sid))
+
+    def test_f4_the_scan_parses_only_this_pairs_records(self):
+        sid = self.send(started("P1"), result("placeholder"))
+        other = "other-" + uuid.uuid4().hex[:8]
+        AT._save(AT.AsyncTaskState(
+            task_id=str(uuid.uuid4()), pair_name=other, message="m", status="done",
+            started_at=AT.datetime.utcnow(),
+            result=SendResult(name=other, response="r", session_id="s", model_used="m", duration_ms=1,
+                              background_launch_ids=["X1"])))
+        parsed = []
+        real = AT.json.loads
+
+        def loads(text, *a, **kw):
+            parsed.append(text)
+            return real(text, *a, **kw)
+        with patch.object(AT.json, "loads", side_effect=loads):
+            found = AT.resolve_launches(self.pair, ["P1", "X1", "nope"])
+        self.assertEqual(found, {"P1": (sid, sid)})
+        self.assertTrue(parsed)
+        self.assertTrue(all(json.dumps(self.pair) in text for text in parsed), "another pair's file was parsed")
+        self.assertEqual(set(AT.resolve_launches(other, ["X1"])), {"X1"})
+        # The per-pair limit counts only this pair's records.
+        self.assertEqual(AT.resolve_launches(self.pair, ["P1"], limit=1), {"P1": (sid, sid)})
 
     def test_f2_unresolvable_launch_leaves_no_root(self):
         sid = self.send(started("S1"), result("placeholder"))
@@ -478,6 +515,21 @@ class SessionFileTests(LinkCase):
         # A turn whose first assistant row isn't written yet: what is there.
         path.write_text(json.dumps(row_notification("C")) + "\n", encoding="utf-8")
         self.assertEqual(RT.woken_turn_notifications(path, 0), ["C"])
+
+    def test_a_task_id_quoted_in_the_result_is_not_a_cause(self):
+        # Only the notification's own (first) <task-id>: a background agent's
+        # <result> can quote another notification.
+        row = row_notification("OWN")
+        row["message"]["content"] = row["message"]["content"].replace(
+            "</task-notification>", "<result>it said <task-id>QUOTED</task-id> earlier</result>\n"
+                                    "</task-notification>")
+        path = Path(HOME.name) / f"quoted-{uuid.uuid4().hex}.jsonl"
+        path.write_text(json.dumps(row) + "\n" + json.dumps(row_assistant("turn")) + "\n", encoding="utf-8")
+        self.assertEqual(RT.woken_turn_notifications(path, 0), ["OWN"])
+        # The same in a list-of-blocks content.
+        row["message"]["content"] = [{"type": "text", "text": row["message"]["content"]}]
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        self.assertEqual(RT.woken_turn_notifications(path, 0), ["OWN"])
 
 OLD_SEND = {
     "task_id": "00000000-0000-4000-8000-00000000a001", "pair_name": None, "message": "review it",

@@ -779,10 +779,18 @@ class SendResult(BaseModel):
     # The CLI task ids of those launches (task_started; sub-agents' own work
     # excluded), so a later self-woken turn they wake can be linked back to
     # this task from disk when the runtime's in-memory map doesn't have them
-    # (async_tasks.resolve_launch). None when there were none: task files
+    # (async_tasks.resolve_launches). None when there were none: task files
     # are saved with exclude_none, so a turn with no launches keeps its old
     # shape.
     background_launch_ids: list[str] | None = None
+    # A follow-up written into this send's turn that the CLI ran as a turn
+    # of its own, after the original turn ended: ``response`` is then the
+    # follow-up's reply, and the replies before it are kept here, oldest
+    # first — {response, duration_ms, cost_usd, log_line_start,
+    # log_line_end, followups (previews of the follow-ups that ran after
+    # it), finished_at}. cost_usd/duration_ms above cover every turn. None
+    # when there were none, so other task files keep their shape.
+    earlier_responses: list[dict[str, Any]] | None = None
     self_woken_completed: list[dict[str, Any]] = Field(default_factory=list)
     self_woken_waited_s: float | None = None
     terminal_reason: str | None = None

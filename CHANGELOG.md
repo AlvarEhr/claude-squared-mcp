@@ -41,16 +41,51 @@ All notable changes to this project are documented here. Format follows
   default `None` (auto). If a send from this MCP server is running on a Claude
   pair, a plain `pair_send_async` joins that turn as a follow-up, exactly as
   `steer=True` did. Otherwise it queues as before, and when the pair is busy
-  the reply says why (`Not steered: …`). Auto mode never errors: a send with
-  per-call overrides, `hard_timeout_seconds`, `cwd`/`extra_dirs` or an empty
-  message just queues. `steer=False` always queues it for after the current
-  turn. `steer=True` stays strict, with its refusals. The manager note now
-  follows the outcome: a send that ends up queued gets it, including a
-  `steer=True` fallback, and a steered one never does. Blocking `pair_send` is
-  unchanged (it waits behind a running turn).
+  the reply says why (`Not steered: …`). A send that can't join is queued, not
+  refused: one with per-call overrides, `hard_timeout_seconds` or an empty
+  message. It also queues when the running send has a `hard_timeout_seconds`, so
+  the follow-up doesn't run under that kill ceiling. And it queues when a send
+  queued earlier for the pair hasn't run yet, so the follow-up doesn't overtake
+  it. Two cases still fail. A `cwd`/`extra_dirs` send to a busy pair is refused,
+  as before; on an idle pair it is queued. A follow-up whose write may have
+  partly reached the pair raises "delivery uncertain", because queueing it
+  could deliver it twice. The first turn after a runtime starts can't be
+  joined; this includes `pair_create`'s briefing turn. "This MCP server"
+  includes the session's sub-agents and Workflow agents, so their default
+  sends join each other's running sends; pass `steer=False` for independent
+  work. `steer=False` always queues the send for after the current turn.
+  `steer=True` stays strict, with its refusals, and joins in the two cases
+  above. The manager note now follows the outcome: a send that ends up queued
+  gets it, including a `steer=True` fallback, and a steered one never does.
+  Blocking `pair_send` is unchanged (it waits behind a running turn).
 
 ### Fixed
 
+- **A follow-up no longer replaces the task's first reply.** A follow-up
+  written while the pair writes its final answer runs as a turn of its own
+  after the original turn ends. The task's response becomes the follow-up's
+  reply, and the original reply used to survive only in `pair_log`. The task
+  now keeps it in `result.earlier_responses`, with its log range and the
+  follow-up's preview. `pair_poll` shows it ahead of the final reply: "This
+  task ran 2 turns: the follow-up "…" arrived after the pair had finished, so
+  it ran as its own turn. Its first reply (main.log:a-b) was:". Summary mode
+  shows both excerpts, and its report file holds both replies in full. The
+  auto-watch notice and `wait.py` add a line saying there is an earlier reply.
+  Steering since 0.22.0 had the same gap; steering by default made it the usual
+  case.
+- A follow-up that never reached the pair (the turn ended first, so it was
+  queued) used to leave a `[steer]` line and a steer count, and then a `[send]`
+  line for the same message. Both are now written only after the write.
+- A self-woken turn's link no longer picks up a `<task-id>` quoted inside a
+  background task's result text. The task-file fallback for unknown launches
+  now scans once per turn. It reads only this pair's records (newest 400, among
+  the newest 4000 files), and runs before the lock a queued send's start waits
+  on.
+- `pair_stop` on a per-call-override (one-shot) send now logs `[stopped] send
+  <task> stopped by pair_stop…`, matching the task's status. It used to log
+  `[error] send <task> failed` if the process then failed, and nothing if it
+  finished. A one-shot process can't be interrupted, so when it ran to the end
+  the line says the reply is kept on the task.
 - A runtime that exits with 0xC000013A now says so in words ("console close,
   logoff or shutdown event") in its `CRASHED:` task error, `BACKGROUND LOST`
   line and self-woken failure. A self-woken failure also names the exit code

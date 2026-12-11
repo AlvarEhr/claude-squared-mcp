@@ -35,7 +35,7 @@ import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, TYPE_CHECKING
+from typing import Any, Callable, Iterable, TYPE_CHECKING
 
 from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_project
 from claude_squared.errors import CLIError, CommandTimeout, ServerShuttingDown, TaskStopped
@@ -232,9 +232,13 @@ def woken_turn_notifications(path: Path, start: int,
                 status = _TASK_STATUS_RE.search(content)
                 if status and status.group(1).lower() not in _activity.WAKING_STATUSES:
                     continue
-                for task_id in _TASK_ID_RE.findall(content):
-                    if task_id not in ids:
-                        ids.append(task_id)
+                # The first <task-id> is the notification's own (it leads the
+                # block). Later ones can be quoted text inside its <result>:
+                # a bogus id there would leave continues_task unset and
+                # cost a task-file scan.
+                own = _TASK_ID_RE.search(content)
+                if own and own.group(1) not in ids:
+                    ids.append(own.group(1))
     except (OSError, ValueError):
         return None
     return ids
@@ -453,6 +457,9 @@ SEND_PREVIEW_CHARS = 300
 # main.log) but stays well inside the Pairs pane's 8 KiB log tail, where one
 # longer line used to be the cut first line and blanked the activity list.
 STEER_LOG_CHARS = 2000
+# A follow-up's preview where a task's earlier reply names it
+# (SendResult.earlier_responses): enough to recognise the message.
+STEER_PREVIEW_CHARS = 120
 
 
 def _log_preview(message: str | None, limit: int | None = None) -> str:
@@ -507,6 +514,12 @@ def queue_cancel_log_line(task_id: str) -> str:
 SEND_FAILED_REASON_CHARS = 200
 
 
+def _first_line(error: BaseException | str) -> str:
+    """An error's first non-blank line as one capped log preview."""
+    first = next((l for l in str(error).splitlines() if l.strip()), "") or type(error).__name__
+    return _log_preview(first, SEND_FAILED_REASON_CHARS)
+
+
 def send_failed_log_line(task_id: str | None, error: BaseException | str) -> str:
     """``[HH:MM:SS] [error] send <task_id> failed: <reason>`` — follows a
     delivered send's ``[send]`` line when its one-shot process then failed
@@ -514,9 +527,23 @@ def send_failed_log_line(task_id: str | None, error: BaseException | str) -> str
     reason is the error's first line. ``[error]`` first, not ``[send …]``:
     the Pairs pane reads a line opening ``[send <id>]`` as another send's
     preview, and ``[error]`` as an error entry."""
-    first = next((l for l in str(error).splitlines() if l.strip()), "") or type(error).__name__
     return (f"[{datetime.now().strftime('%H:%M:%S')}] [error] send {task_id or 'untracked'} "
-            f"failed: {_log_preview(first, SEND_FAILED_REASON_CHARS)}")
+            f"failed: {_first_line(error)}")
+
+
+def send_stopped_log_line(task_id: str | None, error: BaseException | str | None = None) -> str:
+    """``[HH:MM:SS] [stopped] send <task_id> stopped by pair_stop…``: follows
+    a delivered one-shot send's ``[send]`` line when pair_stop stopped its
+    task, so the log says what the task says ("stopped"), not that it
+    failed. ``error``: how the process ended, when it failed; None when it
+    ran to the end (pair_stop cannot interrupt a one-shot process: it has
+    no stdin channel and is never killed). Same ``[kind]``-first shape as
+    ``[error]``, for the same reason (the Pairs pane reads ``[send <id>]``
+    as a send)."""
+    how = (f": {_first_line(error)}" if error is not None else
+           " (its one-shot process had already run to the end; the reply is kept on the task)")
+    return (f"[{datetime.now().strftime('%H:%M:%S')}] [stopped] send {task_id or 'untracked'} "
+            f"stopped by pair_stop{how}")
 
 
 # ---------- main.log dates ----------
@@ -765,7 +792,7 @@ class TurnLogScope:
         self.background_launches: list[str] = []
         # The CLI task ids of the pair's own background launches in this turn
         # (task_started), persisted on its task record so a later wake can be
-        # linked back to it from disk (async_tasks.resolve_launch).
+        # linked back to it from disk (async_tasks.resolve_launches).
         self.background_launch_ids: list[str] = []
         # Self-woken scopes only: the task this turn continues (its record's
         # continues_task), so launches made in it map to the chain's root.
@@ -788,7 +815,20 @@ class TurnLogScope:
         self.task_id: str | None = None
         self.interrupt_sent: bool = False
         self.input_sent = False
+        # The send's hard timeout (send()'s timeout_seconds; None: no kill
+        # ceiling). A default follow-up queues instead of joining a turn that
+        # has one: it would run under that ceiling, and the kill takes the
+        # pair's background work with it.
+        self.hard_timeout_s: int | None = None
         self.pending_steers: set[str] = set()
+        # Each steer's one-line preview, in write order: an earlier reply
+        # names the follow-ups that ran as their own turn after it.
+        self.steer_previews: dict[str, str] = {}
+        # The replies of turns this send ran before its final one: a result
+        # that left a follow-up pending (the CLI finished the original turn,
+        # then ran the follow-up as a turn of its own). Without them the
+        # task would keep only the last reply.
+        self.earlier_responses: list[dict[str, Any]] = []
         self.steer_count = 0
         self.steer_cost_usd = 0.0
         self.steer_duration_ms = 0
@@ -2338,10 +2378,18 @@ class PairRuntime:
         interrupt ack that only this thread can deliver (v0.14.0 review; the
         v0.12 rule that reader-side scope transitions take no I/O locks).
         """
+        # Resolve the wake's launches first, outside _promote_lock: a map
+        # miss reads task files, and a queued send's promotion waits on that
+        # lock. Only this thread adds launches, so the turn takes no id not
+        # resolved here (a send clearing the list meanwhile only makes the
+        # answer unused).
+        with self._scope_lock:
+            pending = list(self._wake_launches)
+        resolved = dict(self._resolve_links(pending))
         with self._promote_lock:
-            self._open_implicit_turn_locked()
+            self._open_implicit_turn_locked(resolved)
 
-    def _open_implicit_turn_locked(self) -> None:
+    def _open_implicit_turn_locked(self, resolved: dict[str, tuple[str, str] | None]) -> None:
         with self._scope_lock:
             if self._current_scope is not None or self._implicit_scope is not None:
                 return
@@ -2355,9 +2403,10 @@ class PairRuntime:
             self._wake_at = None  # the wake became this turn
             woken, self._wake_launches = self._wake_launches, []
             self._implicit_done.clear()
-        # Resolution (a task-file scan on a map miss) and registration are
-        # file I/O — outside the lock (see __init__ note).
-        woken = self._resolve_links(woken)
+        # Links were resolved before _promote_lock (_open_implicit_turn);
+        # registration is file I/O outside _scope_lock (see __init__ note).
+        woken = [(launch_id, link if link is not None else resolved.get(launch_id))
+                 for launch_id, link in woken]
         woken_by, continues = self._woken_by_root(woken)
         task: AsyncTaskState | None = None
         try:
@@ -2401,9 +2450,10 @@ class PairRuntime:
     def _resolve_links(
         self, woken: list[tuple[str, tuple[str, str] | None]],
     ) -> list[tuple[str, tuple[str, str] | None]]:
-        """Reader thread, outside _scope_lock: fill each missing link from the
-        launch maps (a launch still tracked, or one that ended), else from
-        this pair's task files (async_tasks.resolve_launch). None stays for an
+        """Reader thread, outside _scope_lock and _promote_lock: fill each
+        missing link from the launch maps (a launch still tracked, or one
+        that ended), else from this pair's task files — one scan for every
+        id the maps miss (async_tasks.resolve_launches). None stays for an
         id found nowhere."""
         missing = [launch_id for launch_id, link in woken if link is None]
         if not missing:
@@ -2411,17 +2461,14 @@ class PairRuntime:
         with self._scope_lock:
             known = {launch_id: self._launch_links.get(launch_id) or self._finished_links.get(launch_id)
                      for launch_id in missing}
-        out = []
-        for launch_id, link in woken:
-            if link is None:
-                link = known.get(launch_id)
-            if link is None:
-                try:
-                    link = _async_tasks.resolve_launch(self.spec.name, launch_id)
-                except Exception:
-                    link = None
-            out.append((launch_id, link))
-        return out
+        unknown = [launch_id for launch_id in missing if known.get(launch_id) is None]
+        if unknown:
+            try:
+                known.update(_async_tasks.resolve_launches(self.spec.name, unknown))
+            except Exception:
+                pass
+        return [(launch_id, link if link is not None else known.get(launch_id))
+                for launch_id, link in woken]
 
     @staticmethod
     def _woken_by_root(
@@ -2677,7 +2724,9 @@ class PairRuntime:
                     or ev.get("subtype") != "success"):
                 # The CLI may finish its original turn before taking a
                 # late follow-up. Keep the SAME task/activity open until
-                # a result accounts for every message we wrote.
+                # a result accounts for every message we wrote, and keep
+                # this reply: the task's response becomes the follow-up's.
+                solicited.earlier_responses.append(self._earlier_reply_locked(solicited, ev))
                 return False
             ev["_turn_cost_usd"] = solicited.steer_cost_usd
             ev["duration_ms"] = solicited.steer_duration_ms
@@ -2693,10 +2742,31 @@ class PairRuntime:
             "background_launches": list(solicited.background_launches),
             "background_launch_ids": list(solicited.background_launch_ids),
             "attribution_note": note,
+            "earlier_responses": list(solicited.earlier_responses),
         }
         if solicited.pending_steers:
             self._last_steer_stop_scope = solicited
         return True
+
+    @staticmethod
+    def _earlier_reply_locked(solicited: TurnLogScope, ev: dict) -> dict[str, Any]:
+        """Caller holds _scope_lock. One reply the send's task keeps when a
+        result leaves a follow-up pending (SendResult.earlier_responses).
+        Its log range runs from the scope's start, or the line after the
+        previous earlier reply, to this result's TURN marker (written before
+        _after_result runs). Data only: no I/O under the lock."""
+        earlier = solicited.earlier_responses
+        start = earlier[-1]["log_line_end"] + 1 if earlier else solicited.start_line
+        return {
+            "response": str(ev.get("result") or ""),
+            "duration_ms": ev.get("duration_ms") or 0,
+            "cost_usd": ev.get("_turn_cost_usd"),
+            "log_line_start": start,
+            "log_line_end": solicited.end_line,
+            "followups": [preview for message_id, preview in solicited.steer_previews.items()
+                          if message_id in solicited.pending_steers],
+            "finished_at": datetime.utcnow().isoformat(),
+        }
 
     def _close_solicited_activity(self, solicited: TurnLogScope, ev: dict) -> None:
         """Reader thread, after _accept_solicited_locked: close the send's
@@ -3106,14 +3176,43 @@ class PairRuntime:
 
     # ---- send ----
 
-    def steer(self, message: str) -> tuple[str | None, str]:
+    @staticmethod
+    def _user_frame(message_id: str, content: str) -> bytes:
+        """One stream-json user frame, as send() and steer() write it."""
+        return (json.dumps({"type": "user", "uuid": message_id,
+                            "message": {"role": "user", "content": content}}) + "\n").encode("utf-8")
+
+    def _record_steer(self, task_id: str, message_id: str, message: str) -> None:
+        """The steer's activity note and its main.log line, written once its
+        frame is on the pipe (or possibly is: an uncertain write keeps the
+        record pair_log is pointed at). Never for a follow-up that was not
+        delivered: the default send then queues it, and its [send] line
+        would follow a [steer] line for the same message (review P3.1)."""
+        self._activity.note_steer(task_id, message_id, message, gen=self._gen)
+        # v0.24: one physical line, never a turn marker (_log_preview) —
+        # a raw multi-line steer shifted pair_poll's line ranges and a
+        # last line "=== TURN … ===" ended the turn early. Kept whole, not
+        # capped like a send's: the send's full text is in its task file,
+        # but this line is the steer's only full record outside the
+        # session transcript (pair_log / pair_poll read it here).
+        self._append_main_log_line(
+            f"[{datetime.now().strftime('%H:%M:%S')}] [steer {message_id}] {_log_preview(message, STEER_LOG_CHARS)}")
+
+    def steer(self, message: str, *, join_hard_timeout: bool = True,
+              queued_ahead: Iterable[str] = ()) -> tuple[str | None, str]:
         """Write into a solicited turn, returning its existing task ID.
 
         A None ID means nothing was written; the caller may use normal FIFO.
         No pair/send/promote lock: those are held for the turn's lifetime.
         Reserve the UUID under scope before writing so a racing result cannot
         finish the task and let a queued send steal the follow-up's reply.
+
+        ``join_hard_timeout=False`` (pair_send_async's default mode): refuse
+        a turn whose send has a hard timeout. ``queued_ahead``: task ids of
+        this pair's sends still queued; any but the running one's refuses,
+        so a follow-up never overtakes a send queued before it.
         """
+        queued_ahead = set(queued_ahead)
         with self._input_lock:
             with self._scope_lock:
                 scope = self._current_scope
@@ -3126,6 +3225,12 @@ class PairRuntime:
                 if not self._steer_supported:
                     return None, ("this runtime has not confirmed steering support yet (the first turn after "
                                   "each start cannot be steered)")
+                if not join_hard_timeout and scope.hard_timeout_s is not None:
+                    return None, (f"the running send has hard_timeout_seconds={scope.hard_timeout_s}, and a "
+                                  "follow-up would run under its kill ceiling")
+                if queued_ahead - {scope.task_id}:
+                    return None, ("a send queued earlier for this pair has not run yet, and this one keeps "
+                                  "its place behind it")
                 if scope.steer_count >= 63:
                     return None, ("the running turn already holds the CLI's maximum of 64 messages "
                                   "(the original plus 63 follow-ups)")
@@ -3137,51 +3242,55 @@ class PairRuntime:
                 # A later result may list only this uuid (the original's
                 # result came first and was held open): still this turn's.
                 scope.own_uuids.add(message_id)
+                scope.steer_previews[message_id] = _log_preview(message, STEER_PREVIEW_CHARS)
                 scope.steer_count += 1
                 task_id = scope.task_id
                 reader_gen = self._reader_gen
-            payload = json.dumps({"type": "user", "uuid": message_id,
-                                  "message": {"role": "user", "content": message}}) + "\n"
-            # Publish before writing: a very fast reply may close the activity
-            # turn immediately after flush. Reserved input already protects it.
-            self._activity.note_steer(task_id, message_id, message, gen=self._gen)
-            # v0.24: one physical line, never a turn marker (_log_preview) —
-            # a raw multi-line steer shifted pair_poll's line ranges and a
-            # last line "=== TURN … ===" ended the turn early. Kept whole, not
-            # capped like a send's: the send's full text is in its task file,
-            # but this line is the steer's only full record outside the
-            # session transcript (pair_log / pair_poll read it here).
-            self._append_main_log_line(
-                f"[{datetime.now().strftime('%H:%M:%S')}] [steer {message_id}] {_log_preview(message, STEER_LOG_CHARS)}")
+            payload = self._user_frame(message_id, message)
+
+            def withdraw() -> None:
+                # Nothing was written: forget the reservation, so no result
+                # waits for it and the turn's steer count stays true.
+                with self._scope_lock:
+                    scope.pending_steers.discard(message_id)
+                    scope.own_uuids.discard(message_id)
+                    scope.steer_previews.pop(message_id, None)
+                    scope.steer_count -= 1
+
             with self._scope_lock:
                 ended = (reader_gen != self._reader_gen or self.proc is not proc
                          or self._current_scope is not scope or scope.result_snapshot is not None)
-                if ended:
-                    scope.pending_steers.discard(message_id)
             if ended or proc.poll() is not None or getattr(proc.stdin, "closed", False) is True:
+                withdraw()
                 raise _runtime_cli_error(self.spec,
                     "Turn ended before the follow-up was delivered; send it normally.",
                     stderr=self._collect_stderr(), cls=SteerNotDelivered)
+            # The record follows the write. A reply cannot close the activity
+            # turn or the log range first: the reserved uuid keeps every
+            # result that has not consumed it from ending the send, and one
+            # that has needs a model round trip.
             wrote = False
             try:
-                proc.stdin.write(payload.encode("utf-8"))
+                proc.stdin.write(payload)
                 wrote = True
                 proc.stdin.flush()
             except (OSError, ValueError) as exc:
                 if not wrote and (reader_gen != self._reader_gen or self.proc is not proc
                                   or proc.poll() is not None or getattr(proc.stdin, "closed", False) is True):
-                    with self._scope_lock:
-                        scope.pending_steers.discard(message_id)
+                    withdraw()
                     raise _runtime_cli_error(self.spec,
                         "Turn ended before the follow-up was delivered; send it normally.",
                         stderr=self._collect_stderr(), cls=SteerNotDelivered) from exc
-                # A partial write is ambiguous. Never silently queue/retry it.
+                # A partial write is ambiguous. Never silently queue/retry it;
+                # log it, since pair_log is where the caller is sent to look.
+                self._record_steer(task_id, message_id, message)
                 with self._scope_lock:
                     scope.steer_error = str(exc)
                     self._last_steer_stop_scope = scope
                 raise _runtime_cli_error(self.spec,
                     f"Steer delivery uncertain: {exc}. Inspect pair_log before retrying.",
                     stderr=self._collect_stderr()) from exc
+            self._record_steer(task_id, message_id, message)
             if reader_gen != self._reader_gen and message_id in scope.pending_steers:
                 raise _runtime_cli_error(self.spec,
                     "Turn ended while delivering the follow-up; delivery uncertain. Inspect pair_log before retrying.",
@@ -3275,16 +3384,13 @@ class PairRuntime:
             delivered = _async_tasks.delivery_message(task_id, message)
 
             payload_uuid = str(uuid.uuid4())
-            payload = json.dumps({
-                "type": "user",
-                "uuid": payload_uuid,
-                "message": {"role": "user", "content": manager_messages.with_note(delivered, note)},
-            }) + "\n"
+            payload = self._user_frame(payload_uuid, manager_messages.with_note(delivered, note))
             # Before the write: the CLI's "queued" lifecycle event for this
             # frame can be read before the write call returns.
             with self._scope_lock:
                 self._current_scope.payload_uuid = payload_uuid
                 self._current_scope.own_uuids.add(payload_uuid)
+                self._current_scope.hard_timeout_s = timeout_seconds
             # v0.25: an auto-compaction during this turn may drop a note this
             # send delivered; the runner then stores no "told" key.
             compacted = False
@@ -3298,7 +3404,7 @@ class PairRuntime:
             try:
                 try:
                     with self._input_lock:
-                        self.proc.stdin.write(payload.encode("utf-8"))
+                        self.proc.stdin.write(payload)
                         self.proc.stdin.flush()
                         # v0.24: the send's line, only once the payload is
                         # on the pipe — a failed write raises below and
@@ -3413,14 +3519,23 @@ class PairRuntime:
                                 # input. Discard it before releasing the pair lock
                                 # so it cannot run as an untracked later turn.
                                 self._stop_for_steer(scope, "turn ended before consuming all steers")
+                                # The task fails and keeps no reply: point at
+                                # any complete one it gave before the follow-up.
+                                earlier = "".join(
+                                    f" A reply this task gave before is in main.log:"
+                                    f"{e['log_line_start']}-{e['log_line_end']}."
+                                    for e in snap.get("earlier_responses") or [])
                                 raise _runtime_cli_error(self.spec,
                                     "Turn stopped/failed before all steers were consumed; "
                                     "runtime stopped to discard pending input (including background work). "
-                                    "Inspect pair_log before retrying.", stderr=self._collect_stderr())
+                                    "Inspect pair_log before retrying." + earlier, stderr=self._collect_stderr())
                             ev["_turn_cost_usd"] = snap.get("turn_cost_usd")
                             if snap.get("attribution_note"):
                                 # adapters/claude.py puts it in SendResult.notes.
                                 ev["_attribution_note"] = snap["attribution_note"]
+                            if snap.get("earlier_responses"):
+                                # adapters/claude.py: SendResult.earlier_responses.
+                                ev["_earlier_responses"] = snap["earlier_responses"]
                             if scope.steer_count:
                                 ev["duration_ms"] = snap.get("duration_ms")
                                 ev["permission_denials"] = snap.get("permission_denials")
@@ -3877,6 +3992,13 @@ def append_send_failed_log_line(pair_name: str, task_id: str | None,
     """Log that a send whose ``[send]`` line was written then failed
     (send_failed_log_line); same path and guarantees as append_send_log_line."""
     _append_pair_log_line(pair_name, lambda: send_failed_log_line(task_id, error))
+
+
+def append_send_stopped_log_line(pair_name: str, task_id: str | None,
+                                 error: BaseException | str | None = None) -> None:
+    """Log that pair_stop stopped a send whose ``[send]`` line was written
+    (send_stopped_log_line); same path and guarantees as append_send_log_line."""
+    _append_pair_log_line(pair_name, lambda: send_stopped_log_line(task_id, error))
 
 
 def _append_pair_log_line(pair_name: str, make_line: Callable[[], str]) -> None:

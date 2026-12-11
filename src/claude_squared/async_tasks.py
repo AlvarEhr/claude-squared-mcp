@@ -25,7 +25,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from filelock import FileLock, Timeout as FileLockTimeout
 
@@ -758,7 +758,15 @@ def list_running_task_ids_for_pair(pair_name: str) -> list[str]:
     """Find all tasks for a given pair that are currently in the on-disk state
     file with status='running'. Used by pair_stop to know which task IDs to
     mark for the worker thread."""
-    out: list[str] = []
+    return list(running_tasks_queued_for_pair(pair_name))
+
+
+def running_tasks_queued_for_pair(pair_name: str) -> dict[str, bool]:
+    """The pair's running tasks on disk, each mapped to whether it is still
+    queued (not yet delivered). One scan serves pair_send_async's default
+    mode both ways: a queued send ahead keeps a follow-up from overtaking
+    it, and any running task makes the "Not steered" note worth showing."""
+    out: dict[str, bool] = {}
     d = async_dir()
     if not d.exists():
         return out
@@ -766,7 +774,7 @@ def list_running_task_ids_for_pair(pair_name: str) -> list[str]:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             if data.get("pair_name") == pair_name and data.get("status") == "running":
-                out.append(data["task_id"])
+                out[data["task_id"]] = bool(data.get("queued"))
         except Exception:
             continue
     return out
@@ -963,38 +971,60 @@ def register_external_task(pair_name: str, message: str, *, claude_handoff_path:
     return state
 
 
-# How many of the newest task files resolve_launch reads. A launch's record
-# is recent when its wake comes (the work runs minutes to hours), and the scan
-# runs on the runtime's reader thread, only when its in-memory map misses.
+# resolve_launches' bounds. A launch's record is recent when its wake comes
+# (the work runs minutes to hours). It reads at most this pair's newest
+# RESOLVE_LAUNCH_SCAN_LIMIT records, among the newest RESOLVE_LAUNCH_FILE_LIMIT
+# task files of all pairs; another pair's file is read but never parsed.
 RESOLVE_LAUNCH_SCAN_LIMIT = 400
+RESOLVE_LAUNCH_FILE_LIMIT = 4000
 
 
-def resolve_launch(pair_name: str, launch_id: str, *,
-                   limit: int = RESOLVE_LAUNCH_SCAN_LIMIT) -> tuple[str, str] | None:
-    """(launching task id, root task id) for a background launch, from the
-    persisted ``result.background_launch_ids`` of this pair's newest task
-    files, or None. The root is the launcher's own ``continues_task`` when it
-    has one (a self-woken task in a chain), else the launcher itself (a send,
-    or a self-woken task whose wake had no known cause). The fallback for a
-    runtime whose in-memory launch map lacks the id; a launcher still running
-    has no result yet and is not found. Never raises."""
+def resolve_launches(pair_name: str, launch_ids: Iterable[str], *,
+                     limit: int = RESOLVE_LAUNCH_SCAN_LIMIT,
+                     file_limit: int = RESOLVE_LAUNCH_FILE_LIMIT) -> dict[str, tuple[str, str]]:
+    """launch id -> (launching task id, root task id) for the ids found in
+    the persisted ``result.background_launch_ids`` of this pair's newest task
+    records; ids found nowhere are absent. The root is the launcher's own
+    ``continues_task`` when it has one (a self-woken task in a chain), else
+    the launcher itself (a send, or a self-woken task whose wake had no known
+    cause). The fallback for a runtime whose in-memory launch map lacks the
+    ids: one scan for all of them, stopping once every id is found. A
+    launcher still running has no result yet and is not found. Never raises."""
+    wanted = {i for i in launch_ids if isinstance(i, str)}
+    found: dict[str, tuple[str, str]] = {}
+    if not wanted:
+        return found
     try:
-        files = sorted(async_dir().glob("*.json"), key=_mtime_or_zero, reverse=True)[:limit]
+        files = sorted(async_dir().glob("*.json"), key=_mtime_or_zero, reverse=True)[:file_limit]
     except OSError:
-        return None
+        return found
+    # Every record of the pair holds its name as a JSON string; a file
+    # without it is another pair's and is skipped unparsed.
+    token = json.dumps(pair_name, ensure_ascii=False)
+    read = 0
     for p in files:
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            text = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if token not in text:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
             continue
         if not isinstance(data, dict) or data.get("pair_name") != pair_name:
             continue
+        read += 1
         result = data.get("result")
         ids = result.get("background_launch_ids") if isinstance(result, dict) else None
-        if isinstance(ids, list) and launch_id in ids and data.get("task_id"):
+        if isinstance(ids, list) and data.get("task_id"):
             launcher = str(data["task_id"])
-            return launcher, str(data.get("continues_task") or launcher)
-    return None
+            for launch_id in wanted.intersection(i for i in ids if isinstance(i, str)):
+                found.setdefault(launch_id, (launcher, str(data.get("continues_task") or launcher)))
+        if len(found) == len(wanted) or read >= limit:
+            break
+    return found
 
 
 def _mtime_or_zero(p: Path) -> float:

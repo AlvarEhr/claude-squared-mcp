@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import queue
+import runpy
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,11 +24,14 @@ os.environ["CLAUDE_HOME"] = str(Path(HOME.name) / "claude")
 os.environ["CODEX_HOME"] = str(Path(HOME.name) / "codex")
 sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import activity as A, async_tasks as AT, registry as R, runtime as RT, server as S
-from claude_squared import _auto_watch as H
+from claude_squared import _auto_watch as H, _wait_script as W, completion as N
 from claude_squared.adapters import claude as CL
 from claude_squared.adapters.claude import ClaudeAdapter
 from claude_squared.errors import CLIError, PairError
 from claude_squared.models import PairSpec
+
+
+REAL_POPEN = subprocess.Popen
 
 
 def tool(value):
@@ -275,10 +280,15 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
 
     def _retire_before_write(self):
-        def retire(line):
+        """The runtime retires between the steer's reservation and its write
+        (the frame is built in that gap)."""
+        frame = self.rt._user_frame
+
+        def retire(*args):
             self.rt._reader_gen += 1
             self.rt.proc = None
-        return patch.object(self.rt, "_append_main_log_line", side_effect=retire)
+            return frame(*args)
+        return patch.object(self.rt, "_user_frame", side_effect=retire)
 
     def test_default_queues_when_the_turn_ends_before_delivery(self):
         self._busy()
@@ -718,10 +728,7 @@ class SteerTests(unittest.TestCase):
 
     def test_ended_turn_between_reservation_and_write_is_not_delivered(self):
         pipe = self.rt.proc.stdin
-        def retire(line):
-            self.rt._reader_gen += 1
-            self.rt.proc = None
-        with patch.object(self.rt, "_append_main_log_line", side_effect=retire), \
+        with self._retire_before_write(), \
                 patch.object(AT, "start_task", side_effect=AssertionError("No automatic resend")), \
                 self.assertRaises(CLIError) as caught:
             tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True)
@@ -871,6 +878,197 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(out["_turn_cost_usd"], 1.25)
         self.assertEqual(out["duration_ms"], 200)
         self.assertIsNone(self.rt._current_scope)
+
+    # ---- review 2026-12-11 ----
+
+    def _turn_result(self, ids, text, cost=1.0):
+        """A result as _build_send_result needs it (usage and model fields)."""
+        ev = {"type": "result", "subtype": "success", "is_error": False, "result": text,
+              "duration_ms": 100, "total_cost_usd": cost, "user_message_uuids": list(ids),
+              "terminal_reason": "completed",
+              "usage": {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+              "modelUsage": {"claude-haiku-4-5-20251001": {"contextWindow": 200000}}}
+        raw = json.dumps(ev)
+        if self.rt._on_event_for_log(raw) is not False:
+            self.rt._stdout_q.put(raw)
+
+    def test_a_follow_up_run_as_its_own_turn_keeps_the_first_reply(self):
+        # P2: the follow-up reached the pair after it had finished; the CLI
+        # ended the original turn and ran the follow-up as a turn of its own.
+        # The task's response is the follow-up's; the first reply is kept.
+        self.rt._current_scope = None
+        self.rt._activity.turn_closed("existing-task")
+        task = AT.register_external_task(self.spec.name, "review the branch")
+        finished = queue.Queue()
+
+        def run():
+            try:
+                finished.put(self.rt.send("review the branch", timeout_seconds=5, task_id=task.task_id))
+            except Exception as exc:
+                finished.put(exc)
+        with patch.object(AT, "mark_task_executing"):
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 3
+            while not (self.rt._current_scope and self.rt._current_scope.input_sent) and time.monotonic() < deadline:
+                time.sleep(.01)
+            scope = self.rt._current_scope
+            self.assertEqual(self.rt.steer("also check the README")[0], task.task_id)
+            mid = self.frame()["uuid"]
+            first = "FIRST REPLY\n<summary>first summary</summary>\n" + "\n".join(f"body {i}" for i in range(30))
+            self._turn_result([scope.payload_uuid], first)
+            self.assertTrue(finished.empty(), "the follow-up is still pending")
+            self._turn_result([mid], "SECOND REPLY", cost=1.5)
+            thread.join(3)
+        out = finished.get_nowait()
+        self.assertIsInstance(out, dict)
+        result = ClaudeAdapter()._build_send_result(self.spec, out)
+        AT.finalize_external_task(task, status="done", result=result)
+        tid = task.task_id
+
+        # The task record keeps the first reply, its log range and the follow-up.
+        raw = json.loads((R.async_dir() / f"{tid}.json").read_text(encoding="utf-8"))["result"]
+        self.assertEqual(raw["response"], "SECOND REPLY")
+        [earlier] = raw["earlier_responses"]
+        self.assertEqual(earlier["response"], first)
+        self.assertEqual(earlier["followups"], ["also check the README"])
+        self.assertEqual(earlier["log_line_start"], scope.start_line)
+        self.assertLessEqual(earlier["log_line_end"], raw["log_line_end"])
+        self.assertEqual(earlier["cost_usd"], 1.0)
+        self.assertEqual(raw["cost_usd"], 1.5)  # both turns (1.0 + 0.5)
+
+        # pair_poll shows both replies, first one first.
+        polled = tool(S.pair_poll)(tid)
+        self.assertIn('This task ran 2 turns: the follow-up "also check the README" arrived after the '
+                      "pair had finished, so it ran as its own turn. Its first reply (main.log:", polled)
+        self.assertIn("━━━ reply to the follow-up ━━━", polled)
+        self.assertLess(polled.index("body 29"), polled.index("SECOND REPLY"))
+
+        # Summary mode: excerpts of both; the report file holds both in full.
+        summary = tool(S.pair_poll)(tid, summary=True)
+        self.assertIn("first summary", summary)
+        self.assertNotIn("body 29", summary)
+        self.assertIn("SECOND REPLY", summary)
+        self.assertIn("Full replies (all 2 turns): ", summary)
+        report = (R.pairs_dir() / "reports" / self.spec.name / f"{tid}.md").read_text(encoding="utf-8")
+        self.assertIn("body 29", report)
+        self.assertLess(report.index("FIRST REPLY"), report.index("SECOND REPLY"))
+
+        # The completion notice (auto-watch hook) and the Codex callback mention it.
+        notice = H._notice(R.pairs_dir(), self.spec.name, 0, "", {})
+        self.assertIn("SECOND REPLY", notice)
+        self.assertIn("Earlier reply in this task: 1 (a follow-up ran as its own turn after the pair "
+                      "had finished; pair_poll shows it)", notice)
+        self.assertIn(f"{tid}=done (2 turns: a follow-up ran as its own turn; pair_poll shows every reply)",
+                      N._notice({"id": "n1", "pair": self.spec.name, "tasks": [tid]},
+                                [AT.load_task(tid)], {}, ""))
+
+        # wait.py: task mode prints a line (exit code unchanged); pair mode's summary too.
+        script = W.install_wait_script(Path(HOME.name) / f"wait-{uuid.uuid4().hex[:8]}.py")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        with patch.object(subprocess, "Popen", REAL_POPEN):  # setUp forbids the CLI, not this script
+            ran = subprocess.run([sys.executable, str(script), tid, "--timeout", "5", "--poll", "0.5"],
+                                 capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn(f"task {tid[:8]} ran 2 turns: a follow-up ran as its own turn after the pair had "
+                      f"finished; pair_poll('{tid}') shows every reply", ran.stdout)
+        ns = runpy.run_path(str(script))
+        view = {"window_turns": [{"task_id": tid, "kind": "send", "status": "done",
+                                  "ended_at": "2026-12-11T00:00:00Z", "preview": "SECOND REPLY"}]}
+        self.assertIn(f"  task {tid[:8]} ran 2 turns", ns["_summary"](self.spec.name, view, [], time.time(),
+                                                                         "2026-12-11T00:00:00Z", "idle"))
+
+    def test_a_task_without_a_late_follow_up_has_no_earlier_replies(self):
+        self.scope.task_id = str(uuid.uuid4())
+        self.rt.steer("folded in")
+        self._turn_result([self.frame()["uuid"]], "the only reply")
+        self.assertEqual(self.scope.result_snapshot["earlier_responses"], [])
+        result = ClaudeAdapter()._build_send_result(self.spec, json.loads(self.rt._stdout_q.get_nowait()))
+        self.assertIsNone(result.earlier_responses)
+        self.assertNotIn("earlier_responses", result.model_dump_json(exclude_none=True))
+        self.assertNotIn("This task ran", S._fmt_send_result(result))
+
+    def test_undelivered_follow_up_is_never_logged_or_counted(self):
+        # P3.1: a follow-up that never reached the pipe queues as a normal
+        # send; it must leave no [steer] line or steer count behind.
+        self._busy()
+        with ExitStack() as stack:
+            stack.enter_context(self._retire_before_write())
+            _, start = self._queue_fakes(stack)
+            reply = tool(S.pair_send_async)(self.spec.name, "never delivered")
+        self.assertIn("Not steered: the running turn ended before the follow-up was delivered", reply)
+        start.assert_called_once()
+        log = self.rt.main_log_path.read_text(encoding="utf-8") if self.rt.main_log_path.exists() else ""
+        self.assertNotIn("[steer ", log)
+        self.assertNotIn("steer_count", self.rt._activity._state["turn"])
+        self.assertEqual((self.scope.steer_count, self.scope.own_uuids, self.scope.steer_previews), (0, set(), {}))
+
+    def test_a_delivered_follow_up_is_logged_after_its_write(self):
+        test = self
+
+        class CheckingPipe(io.BytesIO):
+            def write(inner, data):
+                path = test.rt.main_log_path
+                test.assertNotIn("[steer ", path.read_text(encoding="utf-8") if path.exists() else "",
+                                 "logged before the write")
+                test.assertNotIn("steer_count", test.rt._activity._state["turn"])
+                return super().write(data)
+        self.rt.proc.stdin = CheckingPipe()
+        self.assertEqual(self.rt.steer("delivered")[0], "existing-task")
+        self.assertIn(f"[steer {self.frame()['uuid']}] delivered", self.rt.main_log_path.read_text(encoding="utf-8"))
+        self.assertEqual(self.rt._activity._state["turn"]["steer_count"], 1)
+
+    def test_default_queues_when_the_running_send_has_a_hard_timeout(self):
+        # P3.2: a follow-up must not run under another send's kill ceiling.
+        self._busy()
+        self.scope.hard_timeout_s = 600
+        with ExitStack() as stack:
+            _, start = self._queue_fakes(stack)
+            reply = tool(S.pair_send_async)(self.spec.name, "follow-up")
+        self.assertIn("Not steered: the running send has hard_timeout_seconds=600, and a follow-up would "
+                      "run under its kill ceiling. Instead it was queued as a normal send", reply)
+        start.assert_called_once()
+        self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+        # steer=True still joins: the caller asked for this turn.
+        reply = tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True)
+        self.assertIn("Follow-up written to the running Claude turn", reply)
+
+    def test_default_queues_behind_an_earlier_queued_send(self):
+        # P3.3: a default send must not overtake a send queued before it.
+        waiting = AT.register_external_task(self.spec.name, "queued with steer=False")
+        waiting.queued = True
+        AT._save(waiting)
+        self.addCleanup(AT.finalize_external_task, waiting, status="stopped")
+        with ExitStack() as stack:
+            _, start = self._queue_fakes(stack)
+            reply = tool(S.pair_send_async)(self.spec.name, "follow-up")
+        self.assertIn("Not steered: a send queued earlier for this pair has not run yet, and this one keeps "
+                      "its place behind it. Instead it was queued as a normal send", reply)
+        start.assert_called_once()
+        self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
+        # The running send's own record reading "queued" (mid-promotion) is no reason.
+        self.scope.task_id = waiting.task_id
+        with patch.object(AT, "start_task", side_effect=AssertionError("joins")):
+            reply = tool(S.pair_send_async)(self.spec.name, "follow-up")
+        self.assertIn("Follow-up written to the running Claude turn", reply)
+
+    def test_a_dead_servers_queued_record_does_not_block_joining(self):
+        stale = AT.register_external_task(self.spec.name, "queued by a server that died")
+        stale.queued = True
+        AT._save(stale)
+        self.addCleanup(AT.finalize_external_task, stale, status="stopped")
+        with patch.object(AT, "owner_alive", return_value=False), \
+                patch.object(AT, "start_task", side_effect=AssertionError("joins")):
+            reply = tool(S.pair_send_async)(self.spec.name, "follow-up")
+        self.assertIn("Follow-up written to the running Claude turn", reply)
+
+    def test_strict_steer_joins_ahead_of_a_queued_send(self):
+        waiting = AT.register_external_task(self.spec.name, "queued")
+        waiting.queued = True
+        AT._save(waiting)
+        self.addCleanup(AT.finalize_external_task, waiting, status="stopped")
+        reply = tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True)
+        self.assertIn("Follow-up written to the running Claude turn", reply)
 
     SEND_LINE = r"^\[\d\d:\d\d:\d\d\] \[send send-task-1\] first line / / second line$"
 

@@ -387,13 +387,46 @@ def _context_advisory_for_pair(name: str) -> str:
         return ""  # diagnostics must not turn a successfully queued send into an error
 
 
+def _earlier_reply_lines(r: SendResult) -> list[str]:
+    """The replies a task gave before its final one (SendResult.earlier_responses),
+    shown ahead of it: a follow-up that reached the pair after it had finished
+    ran as its own turn, and its reply became the task's response."""
+    earlier = r.earlier_responses or []
+    if not earlier:
+        return []
+    n = len(earlier) + 1
+
+    def follow(e: dict) -> str:
+        quoted = [f'"{p}"' for p in e.get("followups") or []]
+        if not quoted:
+            return "a follow-up"
+        return ("the follow-up " if len(quoted) == 1 else "the follow-ups ") + ", ".join(quoted)
+
+    def where(e: dict) -> str:
+        a, b = e.get("log_line_start"), e.get("log_line_end")
+        return f" (main.log:{a}-{b})" if a is not None and b is not None else ""
+
+    if n == 2:
+        e = earlier[0]
+        return [f"⏪ This task ran 2 turns: {follow(e)} arrived after the pair had finished, so it "
+                f"ran as its own turn. Its first reply{where(e)} was:",
+                str(e.get("response") or "(empty)"),
+                "━━━ reply to the follow-up ━━━"]
+    out = [f"⏪ This task ran {n} turns: follow-ups arrived after the pair had finished, so each "
+           f"ran as its own turn. Its earlier replies:"]
+    for i, e in enumerate(earlier, 1):
+        out += [f"── reply {i} of {n}{where(e)}, before {follow(e)} ──", str(e.get("response") or "(empty)")]
+    out.append(f"━━━ reply {n} of {n}, to the last follow-up ━━━")
+    return out
+
+
 def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str | None = None,
                      *, verbose: bool = False) -> str:
     # Visual separator so the agent can clearly see where the pair's response
     # starts/ends in the UI (otherwise the response text bleeds into the agent's
     # surrounding message). Bottom marker doubles as the footer (in brackets).
     header = f"━━━ pair '{r.name}' replied ━━━"
-    lines = [header, r.response]
+    lines = [header, *_earlier_reply_lines(r), r.response]
     ctx = r.context
     footer_parts: list[str] = []
     if ctx:
@@ -3106,25 +3139,37 @@ def pair_send_async(
         steer: None (default): if a send from THIS MCP server is running on
             a Claude pair, the message joins that turn as a follow-up and the
             reply keeps its task ID ("Follow-up written to the running Claude
-            turn"). Otherwise it is queued as a normal send with a new task
-            ID; when the pair is busy the reply says why ("Not steered:
-            <reason>": its turn is self-woken, another session's server runs
-            it, the running send is a one-shot override send, it is a Codex
-            pair, the runtime is on its first turn, or this call passes
-            overrides or hard_timeout_seconds). Never an error.
+            turn"). "This server" includes your session's sub-agents and
+            Workflow agents, which share it: their sends join each other's
+            running sends and get one shared reply, so pass steer=False for
+            independent work. Otherwise it is queued as a normal send with a
+            new task ID; when the pair is busy the reply says why ("Not
+            steered: <reason>": its turn is self-woken, another session's
+            server runs it, the running send is a one-shot override send or
+            has a hard_timeout_seconds, a send queued earlier has not run yet,
+            it is a Codex pair, the runtime is on its first turn — e.g.
+            pair_create's briefing — or this call passes overrides or
+            hard_timeout_seconds). A send that cannot join is queued, not
+            refused; a follow-up whose write may have partly reached the pair
+            ("delivery uncertain") still raises, since queueing it could
+            deliver it twice. If the pair had already finished its turn, the
+            follow-up runs as a turn of its own in the same task: pair_poll
+            shows both replies.
             False: queue for after this turn — always its own turn, never
             injected. True: strict; refuses overrides, hard_timeout_seconds,
-            cwd/extra_dirs and an empty message, and always says why when it
-            queues instead. A queued send never interrupts the running turn,
-            and the pair's background sub-agents keep running.
+            cwd/extra_dirs and an empty message, joins a running send even
+            with a hard timeout or a send queued behind it, and always says
+            why when it queues instead. A queued send never interrupts the
+            running turn, and the pair's background sub-agents keep running.
         cwd: Apply pair_update's cwd migration, then enqueue under the same
-            pair lock. Refused while busy or with pending background work,
-            even if the requested cwd is unchanged. Refused with steer=True;
-            otherwise the send is queued.
+            pair lock. Refused while the pair is busy (whatever steer is) or
+            has pending background work, even if the requested cwd is
+            unchanged, and refused with steer=True; on an idle pair the send
+            is queued as its own turn.
         extra_dirs: Replace the pair's extra directory grants using pair_update
             semantics (including [] to clear). Can be passed with or without
             cwd; the same busy/background refusal applies, and it too is
-            refused with steer=True; otherwise the send is queued.
+            refused with steer=True; on an idle pair the send is queued.
         hard_timeout_seconds: Auto-kill ceiling for the underlying claude
             operation. **Default None (no ceiling) — STRONGLY recommended for
             most uses.** This is NOT your "patience" — async sends don't have
@@ -3165,10 +3210,14 @@ def pair_send_async(
     notification_context = completion.prepare(ctx, spec)
     steer_note = ""
     # steer=None (the default) tries to join a running turn and otherwise
-    # queues, never raising for a send that cannot join; steer=True is strict
-    # (refusals below); steer=False always queues.
+    # queues, never refusing a send that cannot join (an uncertain delivery
+    # still raises); steer=True is strict (refusals below); steer=False
+    # always queues.
     strict = steer is True
     if steer is not False:
+        # One scan of the pair's task files, before this send's own exists:
+        # which sends are running, and which of them are still queued.
+        running = async_tasks.running_tasks_queued_for_pair(name)
         overrides = any(value is not None for value in (
             hard_timeout_seconds, override_model, override_effort, override_permission_mode))
         if not message.strip():
@@ -3189,7 +3238,12 @@ def pair_send_async(
                       "or another session's MCP server is running it)")
             if rt is not None and rt.spec.session_id == spec.session_id:
                 try:
-                    task_id, reason = rt.steer(message)
+                    # The default joins only where the follow-up keeps its
+                    # place and owner's terms: not past a send queued before
+                    # it, and not under the running send's kill ceiling.
+                    # steer=True joins as before (the caller asked for it).
+                    task_id, reason = rt.steer(message, **({} if strict else {
+                        "join_hard_timeout": False, "queued_ahead": _live_queued(running)}))
                 except runtime_mod.SteerNotDelivered:
                     # Nothing was written, so queueing cannot deliver it twice.
                     # "Delivery uncertain" is a plain CLIError and still raises.
@@ -3209,7 +3263,7 @@ def pair_send_async(
         # note appears only when the pair is busy (a running or queued task on
         # disk, checked before this send's own task exists): on an idle pair
         # every default send would otherwise carry it.
-        if strict or async_tasks.list_running_task_ids_for_pair(name):
+        if strict or running:
             steer_note = (f"Not steered: {reason}. Instead it was queued as a normal send with a new "
                           "task ID: it runs as its own turn, right away if the pair is idle, "
                           "otherwise after the current turn ends.\n")
@@ -3236,6 +3290,19 @@ def pair_send_async(
     return _format_async_handle(state.task_id, steer_note.strip(), pair_name=name,
                                 model_hint=_ack_model(spec, override_model),
                                 notification=completion.arm(state, ctx, notification_context))
+
+
+def _live_queued(running: dict[str, bool]) -> list[str]:
+    """The queued ids among ``running`` whose owner MCP process is alive: a
+    record left "queued" by a server that died is never delivered, and must
+    not keep every later follow-up from joining until someone reaps it."""
+    out = []
+    for task_id, queued in running.items():
+        if queued:
+            state = async_tasks.load_task(task_id)
+            if state is not None and async_tasks.owner_alive(state):
+                out.append(task_id)
+    return out
 
 
 def _send_async_with_paths(name: str, message: str, cwd: str | None,
@@ -3320,8 +3387,10 @@ def _drop_absent_link_fields(data: dict) -> dict:
         if data.get(key) is None:
             data.pop(key, None)
     result = data.get("result")
-    if isinstance(result, dict) and result.get("background_launch_ids") is None:
-        result.pop("background_launch_ids", None)
+    if isinstance(result, dict):
+        for key in ("background_launch_ids", "earlier_responses"):
+            if result.get(key) is None:
+                result.pop(key, None)
     return data
 
 
@@ -3689,8 +3758,16 @@ def pair_poll(
     return "\n".join(lines)
 
 
+def _reply_excerpt(reply: str) -> str:
+    marked = re.search(r"<summary>(.*?)</summary>", reply, re.DOTALL)
+    return marked[1].strip() if marked else "\n".join(reply.splitlines()[:20])
+
+
 def _poll_summary(state: AsyncTaskState) -> str:
-    reply = state.result.response
+    result = state.result
+    # The file keeps every reply in full: earlier ones (a follow-up that ran
+    # as its own turn) lead, under the same headings pair_poll shows.
+    reply = "\n".join([*_earlier_reply_lines(result), result.response])
     root = reg_mod.pairs_dir() / "reports"
     target = root / state.pair_name / (state.task_id + ".md")
     if not target.resolve().is_relative_to(root.resolve()):
@@ -3703,11 +3780,14 @@ def _poll_summary(state: AsyncTaskState) -> str:
         scratch.replace(target)
     finally:
         scratch.unlink(missing_ok=True)
-    marked = re.search(r"<summary>(.*?)</summary>", reply, re.DOTALL)
-    excerpt = marked[1].strip() if marked else "\n".join(reply.splitlines()[:20])
-    rendered = _fmt_send_result(state.result.model_copy(update={"response": excerpt}))
+    earlier = result.earlier_responses or []
+    rendered = _fmt_send_result(result.model_copy(update={
+        "response": _reply_excerpt(result.response),
+        "earlier_responses": [{**e, "response": _reply_excerpt(str(e.get("response") or ""))}
+                              for e in earlier] or None}))
+    what = f"Full replies (all {len(earlier) + 1} turns)" if earlier else "Full reply"
     return (f"{state.pair_name}: {state.status}, task {state.task_id}\n{rendered}\n"
-            f"Full reply: {target.resolve()} ({len(content):,} bytes)")
+            f"{what}: {target.resolve()} ({len(content):,} bytes)")
 
 
 # ============================================================================

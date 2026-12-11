@@ -310,9 +310,18 @@ there is one, the message is written into that turn as a follow-up ("Follow-up
 written to the running Claude turn"). It returns the existing task ID; the task
 and its activity window stay open, so existing `wait.py` and auto-watch watchers
 keep following the work. The CLI takes the message at its next input boundary.
-If it finishes the original turn first, the same task waits for the follow-up's
-result. The final task reply is the latest result; earlier replies remain in
-`pair_log` and the transcript.
+If the pair is already writing its final answer, there is no boundary left: the
+CLI ends the original turn and runs the follow-up as a turn of its own. The same
+task waits for that result, and its reply becomes the task's response. The first
+reply is kept on the task (`result.earlier_responses`). `pair_poll` shows it
+first ("This task ran 2 turns: the follow-up "…" arrived after the pair had
+finished, so it ran as its own turn. Its first reply (main.log:a-b) was:"),
+then the follow-up's reply. Summary mode's report file holds both in full. The
+auto-watch notice and `wait.py` add a line saying there is an earlier reply.
+
+"This MCP server" includes your session's sub-agents and Workflow agents, which
+share it. Their default sends join each other's running sends, sharing one task
+ID and one reply. Pass `steer=False` for independent work.
 
 Otherwise the message is **queued as a normal send** with a new task ID. It runs
 as its own turn, right away if the pair is idle, otherwise after the current
@@ -320,10 +329,16 @@ turn. It never interrupts running work, and the pair's background sub-agents
 keep running. When the pair is busy, the reply includes `Not steered:` and the
 reason: its turn is self-woken (it resumed on its own when background work
 finished, so no send owns it); another session's MCP server runs it; the running
-send is a one-shot override send; it is a Codex pair (its `exec` backend has no
-live input channel); the runtime has not yet confirmed steering support; or the
-call passes per-call overrides or `hard_timeout_seconds`, which cannot join a
-running turn. The default never fails because a send can't be steered.
+send is a one-shot override send; the running send has a `hard_timeout_seconds`
+(a follow-up would run under its kill ceiling); a send queued earlier for the
+pair hasn't run yet (a follow-up would overtake it); it is a Codex pair (its
+`exec` backend has no live input channel); the runtime has not yet confirmed
+steering support; or the call passes per-call overrides or
+`hard_timeout_seconds`, which cannot join a running turn. A send that can't join
+is queued instead of failing. Two cases still fail: a `cwd`/`extra_dirs` send
+to a busy pair is refused (see below), and a follow-up whose write may have
+partly reached the pair raises "delivery uncertain", because queueing it could
+deliver it twice.
 
 The `steer` argument picks the behaviour:
 
@@ -331,7 +346,8 @@ The `steer` argument picks the behaviour:
 - `steer=False`: queue for after this turn. Always its own turn, never written into a running one.
 - `steer=True`: strict. Per-call overrides, `hard_timeout_seconds`, `cwd`/`extra_dirs`
   and an empty message are refused instead of queued, and the reply always says
-  `Not steered:` and why when the message is queued.
+  `Not steered:` and why when the message is queued. It joins a running send even
+  when that send has a hard timeout or another send is queued behind it.
 
 Steering cannot change the running model, effort, permissions or timeout, so a
 send with overrides or `hard_timeout_seconds` queues (refused with `steer=True`).
@@ -366,6 +382,9 @@ comes back as usual. `SendMessage` was probed at the `manual` (read-only) and
 `plan` permission levels and was delivered at both. To answer a pair, use `pair_send_async`, not
 `SendMessage`: while its turn runs, your reply joins it as a tracked follow-up,
 while a `SendMessage` into a pair skips the send queue and no task tracks it.
+One exception: during the first turn after the pair's runtime starts, which
+includes `pair_create`'s briefing turn (where the pair first learns your
+address), a reply can't join. It queues and runs as the next turn.
 
 `pair_create`'s initial message carries the note too. After that it is repeated
 only when the manager session, the pair's session, or the pair's history
@@ -584,8 +603,9 @@ and matching that name prefix. Purposes are limited to 80 characters unless
 `pair_send_async(..., cwd="/repo/worktree", extra_dirs=["/repo"])`
 applies `pair_update` semantics for either or both path arguments, then enqueues
 the send under one lock. `extra_dirs` replaces the existing list; `[]` clears it.
-It refuses busy pairs or pending background work, even for unchanged values;
-path arguments cannot be combined with `steer=True`; by default such a send queues.
+It refuses busy pairs or pending background work, even for unchanged values,
+whatever `steer` says. Path arguments can't be combined with `steer=True`. On an
+idle pair the send is queued as its own turn.
 Give read-only Claude reviewers the parent code folder in `extra_dirs` so they can read sibling worktrees.
 
 Async acks and completion notices add a short clearing/compaction advisory

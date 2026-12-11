@@ -1014,9 +1014,9 @@ class ClaudeAdapter(PairAdapter):
         # the resolved value is non-None (haiku has no effort knob).
         eff = effort if effort is not None else spec.effort
         env = self._spawn_env(spec)  # a missing key refuses before the task starts
-        from claude_squared.async_tasks import delivery_message, mark_task_executing
+        from claude_squared.async_tasks import delivery_message, mark_task_executing, was_stopped
         from claude_squared.runtime import (append_send_failed_log_line, append_send_log_line,
-                                            refuse_if_shutting_down)
+                                            append_send_stopped_log_line, refuse_if_shutting_down)
         refuse_if_shutting_down()
         mark_task_executing(task_id)
         # Promoted before the argv is built: pair_queue may have replaced
@@ -1060,9 +1060,17 @@ class ClaudeAdapter(PairAdapter):
             # warm send that later fails keeps its own, and one more says it
             # failed — the log no longer reads as if it had worked. A spawn
             # that never ran logged nothing and adds nothing.
-            if logged:
+            # A stop requested meanwhile makes the task "stopped" (the async
+            # worker's rule), so the line says so rather than "failed".
+            if logged and task_id and was_stopped(task_id):
+                append_send_stopped_log_line(spec.name, task_id, exc)
+            elif logged:
                 append_send_failed_log_line(spec.name, task_id, exc)
             raise
+        if task_id and was_stopped(task_id):
+            # The turn ran to its end; the task still reads "stopped", with
+            # this reply kept on it (send_stopped_log_line).
+            append_send_stopped_log_line(spec.name, task_id)
         if isinstance(result_json, dict) and result_json.get("total_cost_usd") is not None:
             # v0.23.3: a resumed one-shot process reports the session's running total.
             result_json["_turn_cost_usd"] = cost_share(result_json.get("total_cost_usd"), baseline)
@@ -1721,6 +1729,7 @@ class ClaudeAdapter(PairAdapter):
             stop_reason=stop_reason_kept,
             background_launches=list(scope.get("background_launches") or []),
             background_launch_ids=list(scope.get("background_launch_ids") or []) or None,
+            earlier_responses=list(result_json.get("_earlier_responses") or []) or None,
             self_woken_completed=list(self_woken.get("completed") or []),
             self_woken_waited_s=waited_s,
             terminal_reason=result_json.get("terminal_reason"),

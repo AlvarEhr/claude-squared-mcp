@@ -476,7 +476,7 @@ class ToolWiringTests(Base):
 
     def test_a_follow_up_written_into_a_running_turn_builds_no_runner(self):
         runtime = SimpleNamespace(spec=R.get_pair(self.name),
-                                  steer=lambda message: ("running-task", "Follow-up written to the running Claude turn"))
+                                  steer=lambda message, **kw: ("running-task", "Follow-up written to the running Claude turn"))
         with patch.object(S.runtime_mod, "registry", return_value=SimpleNamespace(get_or_none=lambda n: runtime)):
             reply = tool(S.pair_send_async)(self.name, "follow-up")  # the default, steer=None
         self.assertIn("Follow-up written to the running Claude turn", reply)
