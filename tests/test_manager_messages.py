@@ -555,7 +555,7 @@ class PreviewTests(Base):
             adapter.send(self.spec, "do X", effort="low", task_id="send-2", note=self.NOTE)
         self.assertEqual(seen["prompt"], "do X\n\n" + self.NOTE)
         log = (R.logs_dir() / self.spec.name / "main.log").read_text(encoding="utf-8")
-        self.assertIn("[send send-2] do X", log)
+        self.assertRegex(log, r"\[send send-2\] \(one-shot, started \d\d:\d\d:\d\d\) do X$")
         self.assertNotIn("claude-squared-note", log)
 
     def test_rewind_points_and_transcript_strip_it(self):
