@@ -499,6 +499,79 @@ class ExitPathTests(Base):
 ORIGINAL_EXIT = U._exit
 
 
+class ClosedRuntimeGuardTests(Base):
+    """temper delta review: a runtime closed for an update whose CLI is still
+    running is out of the registry, and the foreign checks skip this PID, so
+    without this guard a send would resume a second CLI on the session."""
+
+    def exits_later(self, proc, after):
+        def finish():
+            time.sleep(after)
+            proc.exits = proc.closed = True
+        threading.Thread(target=finish, daemon=True).start()
+
+    def test_pair_lock_waits_for_the_closed_cli(self):
+        proc = FakeProc(exits=False)
+        U._closing.append(("p", proc))
+        self.exits_later(proc, 0.6)
+        t0 = time.monotonic()
+        with S._PairLock("p", timeout_s=10):
+            waited = time.monotonic() - t0
+        self.assertGreaterEqual(waited, 0.5)
+        self.assertFalse(U.closed_runtime_alive("p"))
+
+    def test_refused_not_delivered_when_it_outlasts_the_bound(self):
+        from claude_squared.errors import NOT_DELIVERED_PREFIX, PairError
+        proc = FakeProc(exits=False)
+        U._closing.append(("p", proc))
+        with self.assertRaises(PairError) as caught:
+            with S._PairLock("p", timeout_s=0.5):
+                self.fail("entered while the closed CLI runs")
+        self.assertTrue(str(caught.exception).startswith(NOT_DELIVERED_PREFIX), caught.exception)
+        self.assertIn("Retry", str(caught.exception))
+        # The lock was released: another pair is unaffected, and once the CLI
+        # is gone the same pair is usable.
+        with S._PairLock("other", timeout_s=1):
+            pass
+        proc.exits = proc.closed = True
+        with S._PairLock("p", timeout_s=1):
+            pass
+
+    def test_pair_stop_cancels_the_wait(self):
+        from claude_squared.errors import TaskStopped
+        U._closing.append(("p", FakeProc(exits=False)))
+        with self.assertRaises(TaskStopped):
+            U.wait_for_closed_runtime("p", 10, should_stop=lambda: True)
+
+    def test_get_or_start_never_spawns_beside_it(self):
+        from claude_squared.errors import PairError
+        from claude_squared.models import PairSpec
+        U._closing.append(("p", FakeProc(exits=False)))
+        reg = RT.RuntimeRegistry()
+        spec = PairSpec(name="p", session_id="00000000-0000-4000-8000-000000000000",
+                        cwd=str(self.tmp), model="haiku")
+        with patch.object(RT, "PairRuntime", side_effect=AssertionError("spawned")):
+            with self.assertRaises(PairError) as caught:
+                reg.get_or_start(spec, Mock())
+        self.assertIn("NOT DELIVERED", str(caught.exception))
+        self.assertEqual(reg._runtimes, {})
+
+    def test_reader_join_stays_inside_the_close_deadline(self):
+        stuck = threading.Event()
+        reader = threading.Thread(target=stuck.wait, daemon=True)
+        reader.start()
+        self.addCleanup(stuck.set)
+        rt = fake_runtime()
+        rt._reader_thread = reader
+        self.registry._runtimes["r"] = rt
+        self.change()
+        t0 = time.monotonic()
+        with patch.object(U, "RUNTIME_EXIT_WAIT_SECONDS", 0.3),                 patch.object(U, "import_check", return_value=(True, "")):
+            self.assertEqual(self.settle(), "vetoed")
+        self.assertLess(time.monotonic() - t0, 3)
+        self.exit.assert_not_called()
+
+
 class SettingTests(Base):
     def test_setting_off_disables_and_env_overrides(self):
         tool(S.pair_settings_set)(auto_update=False)

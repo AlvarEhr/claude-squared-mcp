@@ -953,6 +953,9 @@ class _PairLock:
             acquired = True
             reg_mod.assert_writable()
             claude_handoff.guard(self.name, pair_locked=True, wait=self.handoff_wait, should_stop=self.should_stop)
+            # v0.27: a runtime this process closed for a code update whose CLI
+            # is still running (self_update.wait_for_closed_runtime).
+            self_update.wait_for_closed_runtime(self.name, self.timeout_s, self.should_stop)
         except BaseException:
             if acquired:
                 self._thread_lock.release()
@@ -1159,6 +1162,9 @@ def pair_create(
         extra_dirs: Additional writable roots (``--add-dir`` on both backends).
             ~/$VAR/%VAR% expansion applies; comma-splitting NOT supported.
         persistent: Claude: keep the warm subprocess alive (no idle eviction).
+            A restart of the managing session, or a self-update (auto_update),
+            still closes it: it starts again at the next send, and schedules
+            held inside its CLI (``/loop`` wake-ups, session-only crons) end.
             Codex runs one process per turn, so this only affects bookkeeping.
         ultracode: Claude Ultracode mode (``--settings '{"ultracode": true}'``).
             Codex: not a setting — use ``effort="ultra"`` instead (error if set).

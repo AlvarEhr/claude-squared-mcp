@@ -86,7 +86,11 @@ Claude Code, switches by itself:
   checks again when the code changes again.
 - It closes its idle warm runtimes the way a manual restart does: their stdin
   is closed and each Claude CLI exits by itself; nothing is killed. Persistent
-  pairs are closed too and start again at their next send. It logs `code
+  pairs are closed too and start again at their next send. As with a manual
+  restart, schedules held inside a pair's CLI (`/loop` wake-ups, session-only
+  crons) end with it. If a closed CLI is still finishing (a turn it started
+  as it closed, or an update attempt called off midway), sends to that pair
+  wait for it, then fail NOT DELIVERED with "retry". It logs `code
   updated on disk (old -> new …); idle, exiting so the next call starts the new
   code` and exits with code 0. Nothing is lost or handed off, so no restart
   receipts or loss notes are written. Claude Code starts a fresh server, on

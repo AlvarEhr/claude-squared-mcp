@@ -89,7 +89,9 @@ cached and is retried next round.
 2. Close each idle runtime gracefully, as a manual restart does: out of the
    registry (`RuntimeRegistry.retire_if_current`; a later send spawns a fresh
    one), then `PairRuntime.close_stdin()`. No kill. Persistent pairs are
-   closed the same way and respawn at their next send. The reader is not told
+   closed the same way and respawn at their next send. Schedules held inside
+   the CLI (`/loop` wake-ups, session-only crons) end with it, as on a manual
+   restart. The reader is not told
    to stand down (unlike `stop_all(graceful=True)`'s `_handed_off`, where a
    successor owns the outcome): it keeps attributing whatever the CLI still
    prints, and its EOF handling (`_on_reader_eof`) records nothing when
@@ -99,7 +101,16 @@ cached and is retried next round.
    processes and joins their readers; one still running vetoes the exit and
    stays a busy reason until it is gone. A message or stdin read during this
    phase sets `_vetoed`; the middleware holds that message until the phase
-   ends (bounded 30 s).
+   ends (bounded 30 s; the process waits and reader joins share the 20 s
+   deadline, so the close stays inside it).
+
+   A closed runtime is out of the registry, and the foreign-process checks
+   skip this PID, so nothing else would stop a send from resuming a second
+   CLI on the session while the closed one still runs (after a veto, or a
+   turn it started at the EOF). `_PairLock.__enter__` therefore calls
+   `wait_for_closed_runtime`: it waits for that CLI, bounded by the lock's
+   timeout and `pair_stop`, then refuses NOT DELIVERED ("retry");
+   `RuntimeRegistry.get_or_start` refuses outright as the belt.
 3. `busy_reasons(quiet=0)`, then under `_gate`: not vetoed, nothing in
    flight, no stdin bytes since step 1. Set `runtime._SHUTTING_DOWN` (any
    spawn now fails as NOT DELIVERED) and phase `committed`. A veto resets the

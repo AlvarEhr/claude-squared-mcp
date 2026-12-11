@@ -305,6 +305,42 @@ def _runtime_reasons(quiet: float) -> list[str]:
     return out
 
 
+def closed_runtime_alive(name: str) -> bool:
+    """A runtime this process closed for an update whose CLI is still
+    running (a vetoed attempt, or a turn the CLI started at the EOF)."""
+    return any(n == name and proc.poll() is None for n, proc in list(_closing))
+
+
+def wait_for_closed_runtime(name: str, timeout_s: float | None,
+                            should_stop: Callable[[], bool] | None = None) -> float:
+    """Pair-lock guard: a closed runtime is out of the registry, so neither
+    the registry's own wait (wait_for_implicit_idle) nor the foreign-process
+    checks (they skip this PID) see it, and a send would resume a second CLI
+    on the same session: forked history. Wait for that CLI to exit, bounded
+    by the caller's timeout and pair_stop, like a local self-woken turn; then
+    refuse NOT DELIVERED. Returns seconds waited."""
+    from claude_squared.errors import NOT_DELIVERED_PREFIX, PairError, TaskStopped
+    t0 = time.monotonic()
+    end = t0 + (timeout_s if timeout_s is not None else CLOSE_PHASE_WAIT_SECONDS)
+    last_stop_check = 0.0
+    while closed_runtime_alive(name):
+        now = time.monotonic()
+        if now >= end:
+            raise PairError(
+                f"{NOT_DELIVERED_PREFIX}pair '{name}': its previous runtime, closed for a code "
+                f"update, is still finishing (waited {now - t0:.0f}s). Retry in a moment.")
+        if should_stop is not None and now - last_stop_check >= 1.0:
+            last_stop_check = now
+            try:
+                stop_now = bool(should_stop())
+            except Exception:
+                stop_now = False
+            if stop_now:
+                raise TaskStopped("send cancelled while the pair's previous runtime was finishing")
+        time.sleep(0.2)
+    return time.monotonic() - t0
+
+
 def _task_reasons() -> list[str]:
     from claude_squared import async_tasks
     # Any entry this process owns, whatever its status: a finishing task's
@@ -634,7 +670,11 @@ def _close_idle_runtimes() -> bool:
             return False  # still running: _closing keeps the exit blocked
         reader = getattr(rt, "_reader_thread", None)
         if reader is not None and reader is not threading.current_thread():
-            reader.join(timeout=5)  # its EOF handling settles before the final check
+            # Its EOF handling settles before the final check; inside the one
+            # deadline, so the close stays under the middleware's hold.
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            if reader.is_alive():
+                return False
     return True
 
 

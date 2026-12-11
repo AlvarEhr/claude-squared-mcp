@@ -3621,6 +3621,10 @@ class RuntimeRegistry:
     def get_or_start(self, spec: PairSpec, adapter: "ClaudeAdapter") -> PairRuntime:
         refuse_if_shutting_down()
         claude_handoff.guard(spec.name)
+        # v0.27 belt (the pair lock waits for it): never resume a second CLI
+        # while one this process closed for an update is still running.
+        if _self_update.closed_runtime_alive(spec.name):
+            _self_update.wait_for_closed_runtime(spec.name, 0)
         # v0.18.0: an API pair's key is re-read at every send: a rotated or
         # removed key file respawns the runtime, and the respawn reads the
         # file again (a missing key then refuses the send). Not while work is

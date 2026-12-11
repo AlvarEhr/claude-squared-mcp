@@ -32,7 +32,10 @@ All notable changes to this project are documented here. Format follows
     server up and is logged once; a timeout is retried.
   - The exit closes idle warm runtimes gracefully, as a manual restart does
     (stdin closed, the CLI exits by itself; no kill), persistent pairs
-    included (they start again at their next send). It writes one stderr line
+    included (they start again at their next send); schedules held inside a
+    pair's CLI (`/loop` wake-ups, session-only crons) end with it, as on a
+    manual restart. While a closed CLI is still finishing, sends to that pair
+    wait for it, then fail NOT DELIVERED with "retry". It writes one stderr line
     (`code updated on disk (…); idle, exiting so the next call starts the new
     code`), runs the normal exit handlers without the own-task sweep, and
     exits 0: no restart receipts, no loss, orphan or crash marks.
