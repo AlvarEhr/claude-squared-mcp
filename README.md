@@ -99,6 +99,8 @@ server never exits by itself). Turn it off with
 restarted. `CLAUDE_SQUARED_AUTO_UPDATE=off|on` in the server's environment
 overrides the setting. A tool call that reaches a server in the instant it
 exits gets a closed-connection error; repeat it and it reaches the new server.
+The Desktop extension (`.mcpb`) does not self-update: Claude Desktop installs
+extension updates and restarts their servers itself.
 
 ## Quick start
 
