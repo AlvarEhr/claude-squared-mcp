@@ -13,7 +13,9 @@ export type PairTurn = {
   steer_count?: number; last_steer?: { at: string | null; preview: string } | null;
 }
 // preview: "" when the task's message could not be read.
-export type QueuedSend = { task_id: string | null; preview: string; at: string | null }
+// editable (reader with claude-squared 0.26): queued by a pair_queue server that is
+// still alive; absent from an older reader.
+export type QueuedSend = { task_id: string | null; preview: string; at: string | null; editable?: boolean }
 // One conversation item from main.log (reader 0.4.0), oldest first; the pane reverses it.
 // `turn` counts dividers within the reader's window (0 before the first one).
 export type ConvItem = {
@@ -21,6 +23,7 @@ export type ConvItem = {
   turn: number; at: string | null; date: string | null;
   // null on the latest reply: the pane draws detail.reply.
   text: string | null;
+  // task: a turn's send, or (events 'queued send edited' / 'cancelled') the queued send's 8-char id.
   start?: 'send' | 'self_woken'; task?: string | null; continues?: string | null;
   latest?: boolean; truncated?: boolean;
   to?: string; tag?: string; label?: string;

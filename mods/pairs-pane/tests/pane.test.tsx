@@ -772,6 +772,10 @@ test('the pane line shortens each server reason and the task id; the note keeps 
     ['the running turn is being stopped', {}, 'turn being stopped'],
     ["the running turn already holds the CLI's maximum of 64 messages (the original plus 63 follow-ups)", {}, 'follow-up limit reached'],
     ["the pair's runtime is no longer alive", {}, 'runtime gone'],
+    // A default (steer=None) send's reasons (claude-squared 0.26); the pane's strict Send never gets them.
+    ['the running turn ended before the follow-up was delivered', {}, 'turn ended'],
+    ['this call passes per-call overrides or hard_timeout_seconds, which cannot join a running turn', {}, 'overrides'],
+    ['the message is empty', {}, 'empty message'],
     ['some new reason: with detail (and more)', {}, 'some new reason'],
   ]
   for (const [reason, context, short] of cases) expect(shortReason(reason, context)).toBe(short)
@@ -1464,6 +1468,18 @@ const QTASK = '1a2b3c4d-0000-4000-8000-000000000001'
 const MTASK = '5e6f7a8b-0000-4000-8000-000000000002'
 const PAIR_TOOLS = [{ name: 'mcp__pair__pair_send_async', description: '', mcp: true },
   { name: 'mcp__pair__pair_queue', description: '', mcp: true }]
+// pair_queue's replies as server.py words them (claude-squared 0.26, tests/test_pair_queue.py).
+function edited(task: string, pair = 'scout') {
+  return `Edited queued send ${task} for '${pair}' (edit 1): it delivers the new text when it takes the pair's lock; `
+    + 'the task record keeps the original.'
+}
+function cancelled(task: string, pair = 'scout') {
+  return `Cancelled queued send ${task} for '${pair}': it will not be delivered; its task reads stopped (cancelled while queued).`
+}
+// A PairError as FastMCP returns it: an error result.
+function refusal(message: string) {
+  return { content: [{ type: 'text', text: `Error calling tool 'pair_queue': ${message}` }], isError: true }
+}
 function waiting(name = 'scout') {
   return { ...row(name, 'manager-session'), status: 'queued', turn: null, queued_count: 2, queued: [
     { task_id: QTASK, preview: `${PANE_PREFIX}Check the parser / and then…`, at: null },
@@ -1484,7 +1500,7 @@ test('Edit opens the send box on the full text without the pane prefix; Save rep
   on('mcp.call', async (_, e) => {
     calls.push(e)
     await clock.sleep(1000)
-    return { value: text(`Queued send ${e.args.task_id} edited.`) }
+    return { value: text(edited(String(e.args.task_id))) }
   })
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
@@ -1564,7 +1580,7 @@ test('Cancel arms a confirm that lapses in 3 s; a confirmed cancel drops the sen
   on('mcp.call', async (_, e) => {
     calls.push(e)
     await clock.sleep(1000)
-    return { value: text(`Cancelled queued send ${QTASK}; the task ends stopped.`) }
+    return { value: text(cancelled(QTASK)) }
   })
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
@@ -1601,8 +1617,8 @@ test('a send already delivered is not changed: an outcome line and no note', asy
   const session = mock.session(on)
   on('tool.list', () => ({ value: PAIR_TOOLS }))
   reader(on, request => request.queued ? { queued: { message: 'Check the parser', note: null } } : { rows: [waiting()] })
-  on('mcp.call', () => ({ value: { content: [{ type: 'text',
-    text: `Refused: task ${QTASK} is no longer queued (delivery already started).` }], isError: true } }))
+  on('mcp.call', () => ({ value: refusal(`Task ${QTASK} was already delivered at 14:02:11; use pair_send_async('scout', ...) `
+    + '— it joins the running turn by default.') }))
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -1658,10 +1674,13 @@ test('an older server: a tool list without pair_queue hides the buttons; else th
   // Ten minutes on, the pane asks again: this time the server has it.
   await clock.advance(10 * 60 * 1000)
   expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeDefined()
-  answer = text(`Queued sends for scout:\n${QTASK} · 5 s · this server · Check the parser`)
+  answer = text(`Queued sends for 'scout' (1, not yet delivered; each is delivered when it takes the pair's lock, roughly in `
+    + `this order):\n- ${QTASK} | age 5s | owner this process | editable | edits 0 | Check the parser\n`
+    + `Edit: pair_queue('scout', task_id, message='...'). Cancel: pair_queue('scout', task_id, cancel=True).`)
   await ui.press({ key: `queue-cancel-scout-${QTASK}` })
   expect(calls.at(-1)).toEqual({ server: 'pair', tool: 'pair_queue', args: { name: 'scout' } })
   expect((await ui.find({ key: `queue-cancel-scout-${QTASK}` }))?.props.label).toBe('Confirm cancel')
+  answer = text(cancelled(QTASK))
   await ui.press({ key: `queue-cancel-scout-${QTASK}` })
   expect(calls.at(-1)?.args).toEqual({ name: 'scout', task_id: QTASK, cancel: true })
   // Settled: a later click asks no more.
@@ -1680,7 +1699,7 @@ test('Edit and Cancel on a pair another session manages warn, and the note says 
   on('tool.list', () => ({ value: PAIR_TOOLS }))
   reader(on, request => request.queued ? { queued: { message: 'Their work', note: null } } : { rows: [
     { ...waiting('reviewer'), watches: row('reviewer', 'another-session').watches }, waiting('scout')] })
-  on('mcp.call', (_, e) => ({ value: text(e.args.cancel ? 'Cancelled.' : 'Edited.') }))
+  on('mcp.call', (_, e) => ({ value: text(e.args.cancel ? cancelled(String(e.args.task_id), 'reviewer') : edited(String(e.args.task_id), 'reviewer')) }))
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -1796,7 +1815,7 @@ test('a cancel finishing after the session ended writes no outcome and no note',
   reader(on, () => ({ rows: [waiting()] }))
   on('mcp.call', async () => {
     await clock.sleep(1000)
-    return { value: text(`Cancelled queued send ${QTASK}.`) }
+    return { value: text(cancelled(QTASK)) }
   })
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
   await clock.advance(1)
@@ -1811,20 +1830,38 @@ test('a cancel finishing after the session ended writes no outcome and no note',
 })
 
 test('pair_queue replies classify as edited, cancelled, already delivered, unsupported or the error line', async () => {
-  expect(queueOutcome(`Queued send ${QTASK} edited.`, true, 'edit', QTASK)).toEqual({ kind: 'edited', line: 'Queued send 1a2b3c4d edited' })
-  expect(queueOutcome('Done.', true, 'cancel', QTASK)).toEqual({ kind: 'cancelled', line: 'Queued send 1a2b3c4d cancelled' })
-  expect(queueOutcome('', true, 'cancel', QTASK).kind).toBe('cancelled')
-  for (const reply of ['Task 1a2b3c4d was already delivered.', 'Refused: delivery has started.', 'It is no longer queued.',
-    'Cannot edit: the send has already started.']) {
-    expect(queueOutcome(reply, false, 'edit', QTASK)).toEqual({ kind: 'delivered', line: 'Not changed: 1a2b3c4d was already delivered' })
-    expect(queueOutcome(reply, true, 'cancel', QTASK).kind).toBe('delivered')
+  expect(queueOutcome(edited(QTASK), true, 'edit', QTASK)).toEqual({ kind: 'edited', line: 'Queued send 1a2b3c4d edited' })
+  expect(queueOutcome(cancelled(QTASK), true, 'cancel', QTASK)).toEqual({ kind: 'cancelled', line: 'Queued send 1a2b3c4d cancelled' })
+  // A success reply for the other action, or none, is not taken for done.
+  expect(queueOutcome(cancelled(QTASK), true, 'edit', QTASK).kind).toBe('error')
+  expect(queueOutcome('', true, 'cancel', QTASK)).toEqual({ kind: 'error', line: 'The reply was empty.' })
+  const delivered = `Task ${QTASK} was already delivered at 14:02:11; use pair_send_async('scout', ...) — it joins the running turn by default.`
+  for (const action of ['edit', 'cancel'] as const) {
+    expect(queueOutcome(refusal(delivered).content[0]!.text, false, action, QTASK))
+      .toEqual({ kind: 'delivered', line: 'Not changed: 1a2b3c4d was already delivered' })
+    expect(queueOutcome(delivered, false, action, QTASK).kind).toBe('delivered') // a rejected call's message
   }
-  for (const reply of ["Unknown tool: 'pair_queue'", 'MCP error -32602: Tool pair_queue not found', 'No such tool: pair_queue']) {
+  const refusals: [string, string][] = [
+    [`Task ${QTASK} was already cancelled at 14:03:00.`, 'Not changed: 1a2b3c4d was already cancelled'],
+    [`Task ${QTASK} already finished (stopped); there is nothing queued to change.`, 'Not changed: 1a2b3c4d already finished (stopped)'],
+    [`Task ${QTASK} is not an editable send: compaction, self-woken, or queued by a server from before pair_queue — restart that server.`,
+      "Not changed: 1a2b3c4d can't be edited (a compaction, a self-woken turn, or queued by an older server)"],
+    [`Task ${QTASK}'s MCP server (pid 4242) has exited; the send was never delivered and will read NOT DELIVERED. Send it again instead.`,
+      "Not changed: 1a2b3c4d's server (pid 4242) has exited; it will not be delivered, so send it again"],
+    [`No queued send ${QTASK}; a steer has no task of its own — it joined the running turn.`, 'Not changed: no queued send 1a2b3c4d'],
+    [`Task ${QTASK} belongs to pair 'builder', not 'scout'.`, 'Not changed: 1a2b3c4d belongs to pair builder'],
+    ["Pair 'scout' is busy: a stop or a delivery holds its queue lock. Try again.", 'Not changed: a stop or a delivery holds the queue; try 1a2b3c4d again'],
+    ['The new message must not be empty; to drop the send use cancel=True.', 'The new message must not be empty; to drop the send use cancel=True.'],
+  ]
+  for (const [message, line] of refusals) {
+    expect(queueOutcome(refusal(message).content[0]!.text, false, 'edit', QTASK)).toEqual({ kind: 'error', line })
+  }
+  for (const reply of ["Unknown tool: 'pair_queue'", "Error calling tool 'pair_queue': Unknown tool: 'pair_queue'",
+    'MCP error -32602: Tool pair_queue not found', 'No such tool: pair_queue']) {
     expect(queueOutcome(reply, false, 'cancel', QTASK)).toEqual({ kind: 'unsupported', line: 'Editing queued sends needs claude-squared 0.26' })
   }
   expect(queueOutcome('Unknown pair: scout\nPairs: builder, reviewer', false, 'edit', QTASK))
     .toEqual({ kind: 'error', line: 'Unknown pair: scout' })
-  expect(queueOutcome(`No queued send ${QTASK} for scout.`, true, 'cancel', QTASK).kind).toBe('error')
   expect(queueOutcome('', false, 'cancel', QTASK)).toEqual({ kind: 'error', line: 'The call failed.' })
   expect(queueNote('scout', QTASK, 'edit', 'x'.repeat(600))).toContain(`«${'x'.repeat(499)}…»`)
 })
@@ -1933,4 +1970,84 @@ test('a Queue after this turn the server refuses shows the error, keeps the text
   expect(queueAfterNote('scout', 'x', 'no handle')).toBe(
     'The user messaged pair scout from the Pairs pane and chose to queue it after the current turn: «x». The reply named no task.')
   await ui.unmount()
+})
+
+test('a reader that marks queued sends editable shows Edit and Cancel only on those; an older reader on all', async ($, on) => {
+  const clock = base(on)
+  on('tool.list', () => ({ value: PAIR_TOOLS }))
+  let editable: any = { [QTASK]: true, [MTASK]: false }
+  let answer: any = { queued: { message: null, note: "it can't be edited: its server has exited", editable: false } }
+  reader(on, request => request.queued ? answer : { rows: [{ ...waiting(), queued: waiting().queued.map(item =>
+    editable ? { ...item, editable: editable[item.task_id] } : item) }] })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: `queue-edit-scout-${QTASK}` })).toBeDefined()
+  expect(await ui.find({ key: `queue-cancel-scout-${QTASK}` })).toBeDefined()
+  expect(await ui.find({ key: `queue-edit-scout-${MTASK}` })).toBeUndefined()
+  expect(await ui.find({ key: `queue-cancel-scout-${MTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^queued: Manager work$/ }))?.text).toBe('queued: Manager work')
+  // The full-text read says it can no longer change: no box, the reader's reason.
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text).toBe("Can't edit queued send 1a2b3c4d: it can't be edited: its server has exited.")
+  answer = { queued: { message: 'Check the parser', note: null, editable: false } }
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect(await ui.find({ key: `edit-scout-${QTASK}` })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Can't edit/ }))?.text)
+    .toBe("Can't edit queued send 1a2b3c4d: it can no longer be edited (delivered, its server has exited, or it was queued by an older server).")
+  answer = { queued: { message: 'Check the parser', note: null, editable: true } }
+  await ui.press({ key: `queue-edit-scout-${QTASK}` })
+  expect((await ui.find({ key: `edit-scout-${QTASK}` }))?.props.value).toBe('Check the parser')
+  // An older reader sends no `editable`: every send with a task id has the buttons.
+  editable = null
+  await clock.advance(5000)
+  expect(await ui.find({ key: `queue-edit-scout-${MTASK}` })).toBeDefined()
+  await ui.unmount()
+})
+
+test('pair_queue changes in the conversation are quiet one-line events; a failed send is an error event', async ($, on) => {
+  const clock = base(on)
+  reader(on, () => ({ rows: [talker('scout', { conversation: [
+    { kind: 'turn', turn: 1, at: '14:00:00', date: TODAY, text: null, start: 'send', task: '8288a030' },
+    { kind: 'send', turn: 1, at: '14:00:00', date: TODAY, text: 'Review the parser' },
+    { kind: 'event', turn: 1, at: '14:01:00', date: TODAY, text: 'Review the lexer instead', label: 'queued send edited', task: '1a2b3c4d' },
+    { kind: 'event', turn: 1, at: '14:02:00', date: TODAY, text: null, label: 'queued send cancelled', task: '5e6f7a8b' },
+    { kind: 'event', turn: 1, at: '14:03:00', date: TODAY, text: 'claude exited with code 1', label: 'failed' },
+    { kind: 'reply', turn: 1, at: '14:05:00', date: TODAY, text: null, latest: true }] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'desktop') {
+      await ui.press({ key: 'detail-scout' })
+      await clock.advance(1)
+    }
+    const edited = await ui.find({ type: 'Text', text: /^queued send 1a2b3c4d edited/ })
+    expect(edited?.text).toBe('queued send 1a2b3c4d edited: Review the lexer instead · 14:01')
+    expect(edited?.props.dimColor).toBe(true)
+    expect(edited?.props.color).toBeUndefined()
+    const dropped = await ui.find({ type: 'Text', text: /^queued send 5e6f7a8b/ })
+    expect(dropped?.text).toBe('queued send 5e6f7a8b cancelled · 14:02')
+    expect(dropped?.props.color).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /^failed · 14:03$/ }))?.props.color).toBe('error')
+    expect((await ui.find({ type: 'Text', text: /^claude exited with code 1$/ }))?.text).toBeDefined()
+    // Bookkeeping, not messages: Messages leaves them out.
+    await ui.press({ key: 'conv-messages-scout' })
+    expect(await ui.find({ type: 'Text', text: /^queued send/ })).toBeUndefined()
+    await ui.press({ key: 'conv-all-scout' })
+    await ui.unmount()
+  }
+})
+
+test('Queue after this turn and Send read pair_send_async as claude-squared 0.26 words it', async () => {
+  // steer=False: no "Not steered" reason, in either handle layout (server.py _format_async_handle).
+  expect(queueAfterLine(`Async task: ${QTASK}\nscout: claude-opus-5-5; auto-watch hook armed`))
+    .toBe('Queued after the current turn as task 1a2b3c4d')
+  expect(queueAfterLine(`\nAsync task: ${QTASK}\n  pair_poll('scout')                          # instant status\n`))
+    .toBe('Queued after the current turn as task 1a2b3c4d')
+  // steer=True (Send): steered and strict-queued replies are worded as before.
+  expect(sendLine(steeredReply(QTASK))).toBe('Steered into the running turn · task 1a2b3c4d')
+  expect(sendLine(queuedReply(QTASK, 'the running turn is being stopped'), { busy: true, kind: 'send' }))
+    .toBe('Queued as task 1a2b3c4d · turn being stopped')
 })

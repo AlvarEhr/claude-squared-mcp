@@ -621,7 +621,14 @@ OWN_TOOL = re.compile(r"^\[T-\d+\] ")
 OWN_CALL = re.compile(r"^\[T-\d+\] \[(?:tool_use\]|-> sub-agent )")
 SEND_MESSAGE = re.compile(r"^\[(T-\d+)\] \[tool_use\] SendMessage\((.*)$")
 SUB_AGENT_ID = re.compile(r"^a[0-9a-f]{16}$")
-CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer) )")
+# Server lines of 2026-12-11 (runtime.py send_failed_log_line, queue_edit_log_line,
+# queue_cancel_log_line): a one-shot send that ran and failed, and pair_queue's
+# edit / cancel of a queued send (never a [send] line: it isn't delivered).
+CONV_SEND_FAILED = re.compile(r"^\[error\] send (\S+) failed: ?(.*)$")
+CONV_QUEUE_EDIT = re.compile(r"^\[queue-edit ([^\]\s]*)\] ?(.*)$")
+CONV_QUEUE_CANCEL = re.compile(r"^\[queue-cancel ([^\]\s]*)\]")
+CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel) "
+                        r"|\[error\] send \S+ failed:)")
 LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async agent launched|\[background launch: agent\])")
 TASK_REF = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]*)?$")  # not "untracked"
 TURN_END_LABELS = ("stopped", "failed", "self-woken turn stopped", "self-woken turn failed")
@@ -729,13 +736,21 @@ def _assign_dates(rows, mtime):
     mtime when there is none (a > 12 h forward jump = the day before)."""
     first = next((index for index, row in enumerate(rows) if row["set"]), None)
     if first is not None:
-        current, previous = None, None
+        current, previous, marker = None, None, False
         for row in rows[first:]:
             if row["set"]:
                 current = row["set"]
+            elif (marker and row["secs"] is not None and previous is not None
+                    and row["secs"] > previous + HALF_DAY):
+                # Written just after the first write of a day, stamped before
+                # midnight: a one-shot send carries its spawn time (runtime.py
+                # send_log_line ``at``) and the DATE line is the append's own.
+                row["date"] = current - timedelta(days=1)
+                continue
             elif row["secs"] is not None and previous is not None and row["secs"] < previous - HALF_DAY:
                 current += timedelta(days=1)
             row["date"] = current
+            marker = bool(row["set"]) and bool(DATE_MARK.match(row["parts"][0]))
             if row["secs"] is not None:
                 previous = row["secs"]
         date = rows[first]["set"]
@@ -853,6 +868,34 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         steer = CONV_STEER.match(rest)
         if steer:
             add("steer", _one_line(steer.group(1), CONV_TEXT), row)
+            continue
+        failed = CONV_SEND_FAILED.match(rest)
+        if failed:
+            # It follows its send's [send] line; that send's turn takes it. A
+            # window that cut the [send] off gets a divider for it here.
+            task = _divider_task(failed.group(1))
+            number = next((n for n in range(len(groups) - 1, 0, -1) if groups[n][0].get("start") == "send"
+                           and groups[n][0].get("task") == task), None)
+            if number is None:
+                groups.append([])
+                events.append([])
+                last_text, tool_after = None, False
+                add("turn", None, row, start="send", task=task)
+                number = len(groups) - 1
+            item = {"kind": "event", "turn": number, "at": row["at"],
+                    "date": row["date"].isoformat() if row["date"] else None,
+                    "text": _one_line(failed.group(2), CONV_TEXT) or None, "label": "failed"}
+            groups[number].append(item)
+            events[number].append(item)
+            if number == len(groups) - 1:
+                last_text = None
+            continue
+        edited = CONV_QUEUE_EDIT.match(rest)
+        cancelled = CONV_QUEUE_CANCEL.match(rest) if not edited else None
+        if edited or cancelled:
+            add("event", _one_line(edited.group(2), CONV_TEXT) if edited else None, row,
+                label="queued send edited" if edited else "queued send cancelled",
+                task=_divider_task((edited or cancelled).group(1)))
             continue
         text = CONV_TEXT_LINE.match(rest)
         if text:
@@ -1011,6 +1054,14 @@ def task_message(pairs, task_id, reads):
 
 
 def queued_message(home, name, task_id):
+    """0.4.0 ``queued``: _queued_message, with ``editable`` always set
+    (False whenever there is no editable queued send)."""
+    result = _queued_message(home, name, task_id)
+    result.setdefault("editable", False)
+    return result
+
+
+def _queued_message(home, name, task_id):
     """0.4.0 ``queued``: a queued send's full text, for the pane's Edit, or
     why there is none. A send's task file stores its message as the caller
     wrote it (a pane send with its prefix); the server adds any
@@ -1043,7 +1094,33 @@ def queued_message(home, name, task_id):
     message = task_message(pairs, task_id, reads)
     if not isinstance(message, str) or not message.strip():
         return {"message": None, "note": "its text could not be read"}
-    return {"message": _strip_note(message), "note": None}
+    editable, note = queue_editable(pairs, data)
+    return {"message": _strip_note(message), "note": note, "editable": editable}
+
+
+def queue_editable(pairs, data):
+    """(editable, note) for a queued send's record, as pair_queue decides:
+    the record says ``queue_editable`` (servers from before pair_queue never
+    do) and its owner server is alive, by wait.py's task-owner check (alive
+    unless known dead or a later process on its PID)."""
+    if data.get("queue_editable") is not True:
+        return False, "not an editable send"
+    script = pairs / "wait.py"
+    try:
+        reader = runpy.run_path(str(script)) if script.is_file() else {}
+    except Exception:
+        reader = {}
+    check, parse = reader.get("_av_task_owner_alive"), reader.get("_av_parse")
+    owner = data.get("owner_pid")
+    if not callable(check) or not callable(parse):
+        return True, None  # liveness unknown
+    if not isinstance(owner, int) or isinstance(owner, bool) or owner <= 0:
+        return False, "its MCP server has exited"
+    try:
+        alive = check(owner, parse(data.get("started_at")))
+    except Exception:
+        return True, None
+    return (True, None) if alive else (False, "its MCP server has exited")
 
 
 def _text(value, limit):
@@ -1138,9 +1215,14 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
     queued = []
     for item in waiting[:QUEUED_LIST]:
         message = task_message(pairs, item.get("task_id"), reads)
+        # The view's "queued" state already means its owner server is alive
+        # (or not known dead): wait.py's task-owner check. The record was
+        # read for the message (reads.memo), so this costs no read.
+        record = reads.memo.get(pairs / "async" / (str(item.get("task_id")) + ".json"))
         queued.append({"task_id": _task_ref(item.get("task_id")),
                        "preview": _one_line(message, QUEUED_PREVIEW_CHARS) if message is not None else "",
-                       "at": iso(item.get("started_at"))})
+                       "at": iso(item.get("started_at")),
+                       "editable": isinstance(record, dict) and record.get("queue_editable") is True})
     return turn, queued, len(waiting)
 
 

@@ -747,7 +747,7 @@ class SnapshotTests(unittest.TestCase):
         row = data["rows"][0]
         self.assertEqual(row["turn"], {"task_id": None, "kind": "send", "started_at": None, "steer_count": 0,
                                        "last_steer": {"at": None, "preview": ""}, "message": None})
-        self.assertEqual(row["queued"], [{"task_id": "queued", "preview": "", "at": None}])
+        self.assertEqual(row["queued"], [{"task_id": "queued", "preview": "", "at": None, "editable": False}])
         self.self_woken(background_finished=[junk], window_task_id=["x"])
         turn = P.snapshot(self.home)["rows"][0]["turn"]
         self.assertEqual(turn["woke_after"], [{"kind": "unknown", "description": "", "status": "",
@@ -780,14 +780,48 @@ class SnapshotTests(unittest.TestCase):
 
     def test_queued_only_pair_is_queued_not_busy(self):
         for i in range(4):
-            self.task(f"q{i}", f"Queued send {i}\nsecond   line", queued=True, started_at=self.ago(-i, naive=True))
-        row = P.snapshot(self.home)["rows"][0]
+            # Editable only when the record says so (a server from before
+            # pair_queue writes no flag).
+            self.task(f"q{i}", f"Queued send {i}\nsecond   line", queued=True, started_at=self.ago(-i, naive=True),
+                      **({"queue_editable": True, "original_message": "First text",
+                          "message_edits": [{"at": self.ago(0, naive=True), "message": "Queued send 0"}]}
+                         if i == 0 else {}))
+        original = Path.open
+        read = []
+
+        def track(path, *args, **kwargs):
+            read.append(path.name)
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "open", track):
+            data = P.snapshot(self.home)
+        row = data["rows"][0]
+        self.assertEqual([item["editable"] for item in row["queued"]], [True, False, False])
+        self.assertEqual(read.count("q0.json"), 1)  # one open: editable costs no read of its own
+        cached = json.dumps(data["cache"])
+        self.assertNotIn("First text", cached)
+        self.assertNotIn("message_edits", cached)
         self.assertEqual(row["status"], "queued")
         self.assertIsNone(row["turn"])
         self.assertEqual(row["queued_count"], 4)
         self.assertEqual([item["task_id"] for item in row["queued"]], ["q0", "q1", "q2"])
         self.assertEqual(row["queued"][0]["preview"], "Queued send 0 / second line")
         self.assertTrue(row["queued"][0]["at"].endswith("+00:00"))
+
+    def test_queued_send_with_large_message_edits_stays_under_the_task_cap(self):
+        # pair_queue keeps original_message and every edit in the record: a
+        # file past 64 KiB is never read (as a huge prompt never was). The
+        # row stays listed, undecided, with the budget notice.
+        edits = [{"at": self.ago(0, naive=True), "message": "e" * 20000} for _ in range(3)]
+        path = self.task("big", "Current text", queued=True, queue_editable=True,
+                         original_message="o" * 20000, message_edits=edits)
+        self.assertGreater(path.stat().st_size, P.TASK_LIMIT)
+        data = P.snapshot(self.home)
+        row = data["rows"][0]
+        self.assertEqual((row["name"], row["status"], row["details_skipped"]), ("scout", "unknown", True))
+        self.assertIn("budget", data["notice"])
+        self.assertLess(data["io"]["bytes"], P.TASK_LIMIT)
+        self.assertEqual(P.queued_message(self.home, "scout", "big"),
+                         {"message": None, "note": "its text is over the 64 KiB the pane reads", "editable": False})
 
     def test_busy_pair_with_a_queued_send_shows_the_executing_turn(self):
         self.task("task", "Executing work")
@@ -820,13 +854,22 @@ class SnapshotTests(unittest.TestCase):
         prefix = "[From the user via the Pairs pane, not your manager] "
         text = "Check the parser\n\n" + "and then the lexer, " * 40 + "in full"
         self.task("q1", prefix + text + "\n\n<claude-squared-note>You are pair \"scout\".</claude-squared-note>",
-                  queued=True)
-        self.assertEqual(P.queued_message(self.home, "scout", "q1"), {"message": prefix + text, "note": None})
+                  queued=True, queue_editable=True)
+        self.assertEqual(P.queued_message(self.home, "scout", "q1"),
+                         {"message": prefix + text, "note": None, "editable": True})
         result = subprocess.run([sys.executable, "-S", "-B", str(ROOT / "mods/pairs-pane/read_pairs.py"),
                                  "--home", str(self.home)], capture_output=True, encoding="utf-8",
                                 input=json.dumps({"queued": {"pair": "scout", "task_id": "q1"}}), timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"queued": {"message": prefix + text, "note": None}})
+        self.assertEqual(json.loads(result.stdout), {"queued": {"message": prefix + text, "note": None, "editable": True}})
+        # Not editable: a record from a server before pair_queue (no flag), or
+        # one whose owner server has exited; the text still comes back.
+        self.task("old", "From an older server", queued=True)
+        self.task("orphan", "Owner gone", queued=True, queue_editable=True, owner_pid=DEAD_PID_BASE)
+        self.assertEqual(P.queued_message(self.home, "scout", "old"),
+                         {"message": "From an older server", "note": "not an editable send", "editable": False})
+        self.assertEqual(P.queued_message(self.home, "scout", "orphan"),
+                         {"message": "Owner gone", "note": "its MCP server has exited", "editable": False})
         # Refused: ids outside the reader's filename rules, another pair's
         # task, a send no longer queued, a file over the task cap, none at all.
         self.write("secret.json", {"pair_name": "scout", "status": "running", "queued": True, "message": "no"})
@@ -834,21 +877,21 @@ class SnapshotTests(unittest.TestCase):
         self.task("started", "Running now", queued=False)
         self.task("done", "Finished", status="stopped", queued=True)
         self.task("large", "x" * P.TASK_LIMIT, queued=True)
-        gone = {"message": None, "note": "no queued send by that id"}
+        gone = {"message": None, "note": "no queued send by that id", "editable": False}
         for pair, task_id in [("scout", "../secret"), ("scout", "..\\secret"), ("scout", "q1.json"), ("scout", ""),
                               ("scout", None), ("scout", 7), ("scout", "missing"), ("builder", "q1"),
                               ("../pairs", "q1"), ("scout", "other")]:
             with self.subTest(pair=pair, task_id=task_id):
                 self.assertEqual(P.queued_message(self.home, pair, task_id), gone)
         self.assertEqual(P.queued_message(self.home, "scout", "started"),
-                         {"message": None, "note": "it was already delivered"})
+                         {"message": None, "note": "it was already delivered", "editable": False})
         self.assertEqual(P.queued_message(self.home, "scout", "done"),
-                         {"message": None, "note": "it already ended (stopped)"})
+                         {"message": None, "note": "it already ended (stopped)", "editable": False})
         self.assertEqual(P.queued_message(self.home, "scout", "large"),
-                         {"message": None, "note": "its text is over the 64 KiB the pane reads"})
+                         {"message": None, "note": "its text is over the 64 KiB the pane reads", "editable": False})
         (self.pairs / "async/broken.json").write_text("{not json", encoding="utf-8")
         self.assertEqual(P.queued_message(self.home, "scout", "broken"),
-                         {"message": None, "note": "its task file could not be read"})
+                         {"message": None, "note": "its task file could not be read", "editable": False})
 
     def test_current_matches_the_snapshot_and_reads_only_that_pair(self):
         pid = os.getpid()
@@ -1623,6 +1666,64 @@ class ConversationTests(unittest.TestCase):
         # A line that no longer fits the preview starts an entry, whatever its time.
         lines = ["[10:00:00] [text] " + "a" * 390, "[09:00:00] [send 55555555-e] after a full text"]
         self.assertEqual(len(P._entries("\n".join(lines))), 2)
+
+    def test_send_failure_and_queue_lines(self):
+        # Server lines of 2026-12-11: a one-shot send that ran and failed
+        # follows its [send] line; pair_queue's edit / cancel join the
+        # current turn. None of them is tool activity.
+        lines = ["[10:00:00] [send 11111111-aaaa] Build it",
+                 "[10:00:00] [queue-edit 22222222-bbbb] Then / the docs",
+                 "[10:00:30] [error] send 11111111-aaaa failed: CLIError: fixture failure",
+                 "[10:01:00] [queue-cancel 22222222-bbbb]",
+                 "[10:02:00] [error] send 33333333-cccc failed: auto-killed after 5s",  # its [send] is cut off
+                 "[10:03:00] [error] send untracked failed: no task id",
+                 "[10:03:01] [error] stream disconnected"]
+        latest = {"task_id": "33333333-cccc", "status": "failed", "outcome": "failed", "finished_at": _utc(10, 2, 0)}
+        conv = self.build(lines, [latest], latest, None)
+        self.assertEqual([(item["kind"], item["turn"], item.get("label"), item.get("task"), item["text"])
+                          for item in conv], [
+            ("turn", 1, None, "11111111", None), ("send", 1, None, None, "Build it"),
+            ("event", 1, "queued send edited", "22222222", "Then / the docs"),
+            ("event", 1, "failed", None, "CLIError: fixture failure"),
+            ("event", 1, "queued send cancelled", "22222222", None),
+            ("turn", 2, None, "33333333", None), ("event", 2, "failed", None, "auto-killed after 5s"),
+            ("reply", 2, None, None, None),  # the latest task's own turn: no second divider or event
+            ("turn", 3, None, None, None), ("event", 3, "failed", None, "no task id")])
+        self.assertEqual(P.own_logs(P._entries("\n".join(lines))), ["[10:03:01] [error] stream disconnected"])
+
+    def test_dates_in_the_servers_formats(self):
+        # The lines as the server writes them (its main.log tests): a DATE line
+        # opens every runtime start and precedes the first line after local
+        # midnight; RUNTIME START, BACKGROUND LOST and SELF-WOKEN TURN <STATUS>
+        # carry the date after the kind.
+        console = "exit code 0xC000013A (console close, logoff or shutdown event)"
+        lines = ["[23:59:58] [text] yesterday's line",
+                 "[00:00:01] === DATE 2026-12-11 ===",
+                 "[00:00:01] [text] today's first line",
+                 "[09:00:00] === DATE 2026-12-11 ===",
+                 "[09:00:00] === RUNTIME START 2026-12-11 (pair=builder, model=haiku, cwd=C:/w) ===",
+                 "[09:00:05] === SELF-WOKEN TURN (task 44444444) — the pair resumed on its own after background "
+                 "work completed; no pair_send behind this turn ===",
+                 f"[09:01:00] === SELF-WOKEN TURN FAILED: 2026-12-11 — CRASHED: pair runtime exited mid "
+                 f"self-woken turn ({console}) ===",
+                 f"[09:01:00] === BACKGROUND LOST 2026-12-11 (local_bash): the pair's claude process exited "
+                 f"({console}) — its background work died with it ===",
+                 # A one-shot send logs once its process runs, stamped with its
+                 # spawn time: after midnight's DATE line, it is the day before.
+                 "[00:05:00] === DATE 2026-12-12 ===",
+                 "[23:59:50] [send 55555555-eeee] spawned before midnight",
+                 "[00:05:01] [text] after"]
+        conv = self.build(lines)
+        self.assertEqual([(item["kind"], item["date"], item.get("label"), item["text"]) for item in conv], [
+            ("text", "2026-12-10", None, "yesterday's line"),
+            ("text", "2026-12-11", None, "today's first line"),
+            ("turn", "2026-12-11", None, None),
+            ("event", "2026-12-11", "self-woken turn failed",
+             f"CRASHED: pair runtime exited mid self-woken turn ({console})"),
+            ("event", "2026-12-11", "background lost",
+             f"the pair's claude process exited ({console}) — its background work died with it"),
+            ("turn", "2026-12-11", None, None), ("send", "2026-12-11", None, "spawned before midnight"),
+            ("text", "2026-12-12", None, "after")])
 
     def test_untracked_turns_have_no_task(self):
         conv = self.build(["[10:00:00] [send untracked] Hello",

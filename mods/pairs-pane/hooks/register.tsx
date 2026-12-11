@@ -211,6 +211,8 @@ export function dividerLine(item: ConvItem, today = localDay()): string {
   return `── ${parts.filter(Boolean).join(' · ')} ──`
 }
 
+const QUEUE_EVENTS = new Set(['queued send edited', 'queued send cancelled'])
+
 // The Messages switch keeps who said what to whom; the pair's own narration and events go.
 const MESSAGE_KINDS = new Set(['turn', 'send', 'steer', 'reply', 'to_session', 'from_session'])
 const LATEST: ConvItem = { kind: 'reply', latest: true, turn: 0, at: null, date: null, text: null }
@@ -633,6 +635,11 @@ export function shortReason(reason: string, context: SendContext = {}): string {
   if (/is being stopped/.test(reason)) return 'turn being stopped'
   if (/maximum of 64 messages/.test(reason)) return 'follow-up limit reached'
   if (/no longer alive/.test(reason)) return 'runtime gone'
+  // Only a default (steer=None) send words these (claude-squared 0.26); the pane's
+  // Send is strict (steer=True), where they raise instead. Kept for an older pane's words.
+  if (/^the running turn ended before the follow-up was delivered/.test(reason)) return 'turn ended'
+  if (/per-call overrides or hard_timeout_seconds/.test(reason)) return 'overrides'
+  if (/^the message is empty/.test(reason)) return 'empty message'
   return reason.split(/[:;(]/)[0]?.trim() || reason
 }
 
@@ -791,10 +798,13 @@ async function interrupt($: EngineInterface, row: PairRow) {
   } finally { stopping.delete(name) }
 }
 
-// What pair_queue (claude-squared 0.26) did with an edit or a cancel. Its reply
-// wording isn't pinned yet, so this reads it loosely: a refusal because
-// delivery started, a server without the tool, any other error (its first
-// line), else done. Align the patterns here when the server's words settle.
+// What pair_queue (claude-squared 0.26) did with an edit or a cancel, read from
+// its replies (server.py pair_queue / _refuse_queue_change, tests/test_pair_queue.py).
+// Success: "Edited queued send <id> for '<pair>' (edit n): …" and "Cancelled
+// queued send <id> for '<pair>': …". A refusal is a PairError, which reaches
+// $.mcp.call as an error result ("Error calling tool 'pair_queue': <message>");
+// a server without the tool answers "Unknown tool: 'pair_queue'", as a result
+// or a rejected call. Anything else shows its first line.
 export type QueueOutcome = { kind: 'edited' | 'cancelled' | 'delivered' | 'unsupported' | 'error'; line: string }
 
 // By a queued send's Edit box and armed Cancel on a pair another session manages.
@@ -803,20 +813,35 @@ export const FOREIGN_QUEUED = 'Another session manages this pair, so this send i
 
 export const QUEUE_UNSUPPORTED = 'Editing queued sends needs claude-squared 0.26'
 
+// _refuse_queue_change's reasons, and the queue lock's, in a few words each.
+const QUEUE_REFUSALS: [RegExp, (id: string, match: RegExpExecArray) => string][] = [
+  [/was already cancelled at/, id => `Not changed: ${id} was already cancelled`],
+  [/already finished \(([a-z_]+)\)/, (id, m) => `Not changed: ${id} already finished (${m[1]})`],
+  [/is not an editable send/, id => `Not changed: ${id} can't be edited (a compaction, a self-woken turn, or queued by an older server)`],
+  [/MCP server \(pid (\d+)\) has exited/, (id, m) => `Not changed: ${id}'s server (pid ${m[1]}) has exited; it will not be delivered, so send it again`],
+  [/^No queued send /, id => `Not changed: no queued send ${id}`],
+  [/belongs to pair '([^']*)'/, (id, m) => `Not changed: ${id} belongs to pair ${m[1]}`],
+  [/is busy: a stop or a delivery holds its queue lock/, id => `Not changed: a stop or a delivery holds the queue; try ${id} again`],
+]
+
 export function queueOutcome(reply: string, ok: boolean, action: 'edit' | 'cancel', task: string): QueueOutcome {
   const id = task.slice(0, 8)
-  const first = reply.split('\n').map(line => line.trim()).find(Boolean) || (ok ? '' : 'The call failed.')
+  const lines = reply.split('\n').map(line => line.trim().replace(/^(?:Error calling tool '?pair_queue'?:\s*|Error:\s*)/i, ''))
+  const first = lines.find(Boolean) || (ok ? 'The reply was empty.' : 'The call failed.')
   if (!ok && /unknown tool|no such tool|tool\b[^\n]*\bnot (found|available|exist)|not a known tool/i.test(reply)) {
     return { kind: 'unsupported', line: QUEUE_UNSUPPORTED }
   }
-  if (/already (been )?(delivered|started|running|executing)|delivery (has )?(already )?(started|begun)|no longer queued|is not queued/i.test(reply)) {
-    return { kind: 'delivered', line: `Not changed: ${id} was already delivered` }
-  }
-  if (!ok || /^(not |no |cannot|can't|refused|error|failed|unknown)/i.test(first)) {
+  if (/was already delivered at/.test(reply)) return { kind: 'delivered', line: `Not changed: ${id} was already delivered` }
+  if (!ok) {
+    for (const [pattern, say] of QUEUE_REFUSALS) {
+      const match = pattern.exec(first)
+      if (match) return { kind: 'error', line: say(id, match) }
+    }
     return { kind: 'error', line: oneLine(first, 300) }
   }
-  return action === 'edit' ? { kind: 'edited', line: `Queued send ${id} edited` }
-    : { kind: 'cancelled', line: `Queued send ${id} cancelled` }
+  if (action === 'edit' && /\bEdited queued send \S/.test(reply)) return { kind: 'edited', line: `Queued send ${id} edited` }
+  if (action === 'cancel' && /\bCancelled queued send \S/.test(reply)) return { kind: 'cancelled', line: `Queued send ${id} cancelled` }
+  return { kind: 'error', line: oneLine(first, 300) }
 }
 
 // `foreign`: only another session watches the pair (the card's row-level
@@ -899,7 +924,9 @@ async function editQueued($: EngineInterface, name: string, task: string, foreig
     let note = 'its text could not be read'
     try {
       const data = (await readOnce($, { queued: { pair: name, task_id: task } }))?.queued
-      if (typeof data?.message === 'string' && data.message.trim()) message = data.message
+      if (data?.editable === false) note = typeof data?.note === 'string' && data.note ? data.note
+        : 'it can no longer be edited (delivered, its server has exited, or it was queued by an older server)'
+      else if (typeof data?.message === 'string' && data.message.trim()) message = data.message
       else if (typeof data?.note === 'string' && data.note) note = data.note
     } catch (error) { note = `the pair reader failed (${error instanceof Error ? error.message : String(error)})` }
     const text = message == null ? null : message.startsWith(PANE_PREFIX) ? message.slice(PANE_PREFIX.length) : message
@@ -1212,7 +1239,7 @@ export const register: Register = (on, configured) => {
 
     // Who said it, and when: the manager or the person through this pane, the
     // pair, a peer session, or the runtime's own events.
-    const itemLabel = (item: ConvItem): { who: string; color?: string; body: string } => {
+    const itemLabel = (item: ConvItem): { who: string; color?: string; body: string; quiet?: boolean } => {
       const raw = typeof item.text === 'string' ? item.text : ''
       const pane = raw.startsWith(PANE_PREFIX)
       const body = pane ? raw.slice(PANE_PREFIX.length) : raw
@@ -1222,6 +1249,11 @@ export const register: Register = (on, configured) => {
       if (item.kind === 'reply') return { who: 'reply', body: item.truncated && !body.endsWith('…') ? `${body}…` : body }
       if (item.kind === 'to_session') return { who: `pair → ${item.to || 'session'}`, body }
       if (item.kind === 'from_session') return { who: `from ${item.label || item.to || 'session'}`, body }
+      if (item.kind === 'event' && QUEUE_EVENTS.has(item.label || '')) {
+        // pair_queue's own changes (reader 0.4.0): bookkeeping, not trouble.
+        const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${item.label === 'queued send edited' ? 'edited' : 'cancelled'}`
+        return { who: body ? `${what}: ${body}` : what, body: '', quiet: true }
+      }
       if (item.kind === 'event') {
         const label = item.label || 'event'
         return { who: label, body, color: /failed|crashed/.test(label) ? 'error' : 'warning' }
@@ -1251,8 +1283,10 @@ export const register: Register = (on, configured) => {
           const open = flipped.includes(key) !== latest
           const toggle = () => { void toggleItem($, row.name, key) }
           if (latest) return latestReply(row, index, open, toggle)
-          const { who, color, body } = itemLabel(item)
+          const { who, color, body, quiet } = itemLabel(item)
           const when = itemWhen(item, today)
+          if (quiet) return <Text key={`conv-${row.name}-${index}`} {...cap} dimColor wrap="truncate-end">
+            {who}{when ? ` · ${when}` : ''}</Text>
           const short = excerpt(body)
           // A message to another session opens its full call, as Tool activity does.
           const call = item.kind === 'to_session' && item.tag ? `conv|${key}` : null
@@ -1330,7 +1364,9 @@ export const register: Register = (on, configured) => {
       queued.forEach((item, index) => {
         const text = `queued${index === 0 && total > 1 ? ` (${total})` : ''}: ${preview(item?.preview, 200)}`
         const task = typeof item?.task_id === 'string' && item.task_id ? item.task_id : null
-        if (!task || !queueEditable()) { parts.push(line(text)); return }
+        // A reader that sends `editable` (claude-squared 0.26) says whether the
+        // send can still change: queued by a pair_queue server that is alive.
+        if (!task || !queueEditable() || item.editable === false) { parts.push(line(text)); return }
         parts.push(<Box key={`queued-${row.name}-${task}`} gap={1} minWidth={0}>
           <Box flexShrink={1} flexGrow={1} minWidth={0} overflow="hidden">{line(text)}</Box>
           <Button key={`queue-edit-${row.name}-${task}`} plain dimColor label={c.editing?.task === task ? 'Editing' : 'Edit'}

@@ -359,7 +359,20 @@ the turn's end event. A soft interrupt ends `TURN ERROR_DURING_EXECUTION`
 (read as failed) while its record says stopped, so it shows once, as
 stopped. Orphaned or crashed relabel the same way. A failed record, or no
 record, leaves "failed". With no end line in the log, the record adds the
-event. main.log has no crash line.
+event. main.log has no crash line. Server 0.26 adds three lines:
+`[error] send <task> failed: <reason>` after a failed one-shot send's `[send]`
+line (a failed event in that turn; if the `[send]` line is outside the window
+it opens that send's divider), and `[queue-edit <task>] <preview>` /
+`[queue-cancel <task>]` (quiet "queued send … edited/cancelled" events in the
+current turn). All three are kept out of Tool activity.
+
+DATE placement (checked against the 0.26 server's tests): a DATE line opens
+every runtime start and Codex exec, and comes before the first write after
+local midnight; a new file gets none. A one-shot send's `[send]` line is
+stamped with its spawn time but written when the process starts, so it can
+follow that day's DATE line with a time from before midnight. A line right
+after a DATE line whose time is more than 12 h later than the DATE line's is
+dated the day before.
 
 Incoming messages from other sessions are not in main.log. Probed on CLI
 2.1.332: a busy pair gets them injected into its next API request, and an
@@ -416,17 +429,35 @@ send (the task ends `stopped`). Both are refused once delivery has started.
   now the user's. The box hides a stored prefix.
 - **Cancel** arms like Interrupt: one armed send per pair, and the arm lapses
   after 3 s.
-- **Outcomes** come from `queueOutcome` (exported; align its patterns when
-  the server wording is final). The order is: unsupported (a failed call
-  saying unknown / no such tool), then already delivered (already
-  delivered/started/running, delivery started, no longer queued / not
-  queued), then error (failed, or a first line starting with a negative word),
-  else edited / cancelled. The patterns were written before the server tool
-  existed.
+- **Outcomes** come from `queueOutcome`, matched to the 0.26 server's text.
+  A refusal is a `PairError`, which FastMCP returns as an error result
+  `Error calling tool 'pair_queue': <message>`; the prefix is stripped.
+  Success is `Edited queued send <id> for '<pair>' (edit n): …` or
+  `Cancelled queued send <id> for '<pair>': …`, and only the matching action
+  counts as done. Refusals map to "Not changed: <id> …": already delivered,
+  already cancelled, already finished (<status>), can't be edited (a
+  compaction, a self-woken turn, or queued by an older server), its server
+  (pid N) has exited, no queued send, belongs to pair X, or the queue lock is
+  busy. An unknown tool gives the 0.26 line. Anything else shows its first
+  line, with no note.
+- **Which sends get buttons.** Each queued send carries `editable`. It is
+  true only when the task record has `queue_editable` (set by a 0.26+ server
+  on sends it can edit; absent on compactions, self-woken turns and older
+  servers' sends) and wait.py's view keeps the task queued, which needs its
+  owner alive (unknown counts as alive). There are no extra reads: the record
+  is already loaded for the preview. Edit and Cancel are drawn unless
+  `editable` is false. The `{queued}` request returns `editable` too, and a
+  false one opens no box but says why. `original_message` and `message_edits`
+  stay out of the summary cache. Both are stored in full, so repeated edits
+  of a ~16 KiB message pass the 64 KiB task cap. The send then shows as
+  details skipped instead of queued, and Edit says its text is over the
+  limit (as for any prompt over 64 KiB).
 - **Notes.** Edited and cancelled each add a manager note (`queueNote`). The
   edit note quotes at most 500 chars and says the task id is kept. Refusals,
   errors and unsupported add none.
-- **Older servers.** While a card lists queued sends, `$.tool.list()` is read
+- **Older servers.** `editable` describes the server that queued the send,
+  not the `pair` server this pane calls, so the tool check stays. While a
+  card lists queued sends, `$.tool.list()` is read
   at most every 30 s. It returns the session's whole tool pool, deferred
   tools included. If it names `mcp__pair__*` tools but not `pair_queue`, the
   buttons are hidden. If it names `pair_queue`, they just work. If it names no
