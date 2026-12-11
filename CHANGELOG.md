@@ -59,6 +59,36 @@ All notable changes to this project are documented here. Format follows
   above. The manager note now follows the outcome: a send that ends up queued
   gets it, including a `steer=True` fallback, and a steered one never does.
   Blocking `pair_send` is unchanged (it waits behind a running turn).
+- **Pairs pane 0.4.0: Details is a conversation.** An expanded card now shows
+  three sections. **Conversation** (open, newest first) lists what was said:
+  sends and steers to the pair (the manager's or the pane's), the pair's own
+  written messages, its `SendMessage` calls to other sessions, replies, and
+  the turn events that matter (stopped, failed, crashed, orphaned, background
+  lost). A thin divider marks each turn's start (`turn · 14:02 · send
+  8288a030`, or `self-woken`), and items from older turns are dimmed, so an
+  older reply is never read as the current one. The latest reply is the
+  newest item, expanded, with the same interim / background continued / no
+  reply wording as before. An **All | Messages** switch per pair hides the
+  pair's mid-turn text. **Tool activity (N)** (collapsed) holds only the
+  pair's own tool calls and system events: no sub-agent lines, which made up
+  about three quarters of the old Activity list on a busy pair.
+  **Sub-agents** opens by itself while one runs; picking one shows its calls
+  in Tool activity. Incoming messages from other sessions aren't in the pair's
+  log, so they stay in the Transcript only.
+- **Pairs pane: edit or cancel a queued send.** Each queued send on a card
+  gets **Edit** (the message box opens on its full text; saving replaces it
+  through `pair_queue`) and **Cancel** (confirm within 3 s; the task ends
+  `stopped`). The card shows edited, cancelled or "already delivered", and the
+  manager gets a note. On a server without `pair_queue` the buttons are hidden
+  or say it needs 0.26.
+- **Pairs pane: Queue after this turn.** While a pair is busy, the message
+  box has a dimmer second button that sends with `steer=False`, so the message
+  waits for the running turn instead of joining it. **Send** still steers
+  when it can.
+- The pane reads dates from main.log's `=== DATE … ===` markers when a server
+  writes them, and otherwise infers each line's day from the log's
+  modification time. A self-woken turn's divider names the send it continues
+  when the task record says so (`continues_task`).
 
 ### Fixed
 

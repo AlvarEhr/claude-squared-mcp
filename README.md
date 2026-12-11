@@ -828,11 +828,23 @@ message (a few lines, expandable). For a self-woken turn it is the background
 work that woke it and the last real send. When a follow-up was steered in, it
 shows **steered ×N** with the latest one, and queued sends are listed
 separately. A pair with only queued sends shows as **queued**, not working.
-**Details** loads the latest reply (marked interim, or as the latest reply
-while a newer turn runs) and the activity log, newest first. The log includes
-sends, steers and self-woken turn starts. Reply/log text wraps; **More reply** and
-**More activity** reveal the rest of the bounded content already loaded.
-Replies initially show 12 lines. Timestamps use the local time zone for each
+**Details** has three sections. **Conversation** (open, newest first) lists
+what was said: sends and steers to the pair (from its manager or this pane),
+the pair's own written messages, its `SendMessage` calls to other sessions,
+replies, and the turn events that matter (stopped, failed, crashed, orphaned,
+background lost). Each turn's group starts with a thin divider such as
+`── turn · 14:02 · send 8288a030 ──` or `── self-woken · 14:02 ──` (with
+`continues send …` when the server records which send a self-woken turn
+continues), and items from older turns are dimmed. The latest reply is an
+item there, expanded, marked interim or as the latest reply while a newer turn
+runs; other items show a few lines and expand on click. **All | Messages**
+(per pair, remembered) hides the pair's mid-turn text and events. Messages
+from other sessions *to* the pair are not in its log; the Transcript shows
+them. **Tool activity (N)** (collapsed) lists the pair's own tool calls and
+system events, never its sub-agents' lines; clicking a call opens its full
+input and output. **Sub-agents** opens by itself while one runs; picking one
+shows its calls in Tool activity. Replies initially show 12 lines; dates
+appear only for items not from today. Timestamps use the local time zone for each
 date, including DST; naive task timestamps are interpreted as UTC. Interrupted
 turns show **orphaned**, **failed**, **stopped**, or **crashed** and **No reply**,
 instead of treating an error message as a reply. Log lines follow physical file
@@ -847,18 +859,29 @@ is labelled `unknown`; orphaned tasks needing recovery stay visible as
 `needs attention`. Filtering, refreshing and closing the pane never stop or
 send work. It does not replace the completion hook.
 
-Two controls act on a pair, through this session's own `pair` server.
+Three controls act on a pair, through this session's own `pair` server.
 **Message** sends your text with `pair_send_async(steer=True)`, prefixed
 `[From the user via the Pairs pane, not your manager]`. It joins a running
 send from this session or queues as a normal send, and the pane shows which
-(with the task id and, when queued, why it wasn't steered). **Interrupt** is a soft `pair_stop` and needs a confirming second
+(with the task id and, when queued, why it wasn't steered). While the pair
+is busy, a dimmer **Queue after this turn** sends the same text with
+`steer=False`, so it waits for the running turn to end instead of joining it. **Interrupt** is a soft `pair_stop` and needs a confirming second
 click within 3 s. It can still end in a hard stop. On a Claude pair, an
 interrupt the runtime doesn't acknowledge within 3 s becomes a tree-kill, and
 so does one while a follow-up has not been taken in yet (the confirm warns
 then). On a Codex pair any stop kills the running exec; the thread is kept.
 It refuses if the pair has moved on to another turn, or taken a new
 follow-up, since the first click.
-After either action the pane adds a note to this session's next model request
+Each queued send listed on a card has **Edit** and **Cancel** (claude-squared
+0.26+, `pair_queue`). **Edit** opens the message box on the send's full text;
+saving replaces it, sent as from the user via the pane even when the manager
+wrote the original. **Cancel** needs a confirming second click within 3 s and
+ends the task `stopped`. Both are refused once delivery has started, and the
+card then says the send was already delivered. On a pair another session
+manages, they warn that the send is likely that session's. On an older server
+the buttons are hidden, or the first Edit or Cancel click says the server
+needs 0.26.
+After any of these actions the pane adds a note to this session's next model request
 (it never starts a turn), so the manager knows. For a pair another session
 drives, that session's manager gets no note, and a message sent here queues
 behind its turn. The pane never clears, forgets, rewinds,
@@ -910,8 +933,8 @@ The pane checks visibility every five seconds and starts a reader only while
 placed and shown. A bundled stdlib Python reader reuses `wait.py`'s activity
 rules and PID checks with a bounded input set. Session/all filtering happens
 before activity reads. Collapsed and filtered-out rows never read log detail;
-expanded rows read at most 8 KiB each and reply payloads within the task-file
-cap. View switches and expand/collapse redraw cached content immediately;
+an expanded row reads its log backward in 256 KiB chunks until it holds six
+turn starts (at most 1 MiB), plus its reply payload within the task-file cap. View switches and expand/collapse redraw cached content immediately;
 reads run in the background, with at most one reader at a time. More controls
 do no I/O. Transcripts are read only while open: on a page request, and every five seconds at **Latest**.
 
