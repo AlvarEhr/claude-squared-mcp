@@ -4,6 +4,21 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Self-woken turns link back to their send** (Claude). When background work
+  a send launched wakes the pair, the self-woken task's record
+  (`async/<task>.json`) now has `continues_task` (the original send, also
+  through a chain of self-woken turns) and `woken_by` (the CLI background task
+  ids whose completion woke it). The runtime learns these from the stream and,
+  when the turn closes, from the CLI's task-notification rows in the session
+  file. `continues_task` is set only when every waking id traces back to one
+  send. A turn woken by anything else has neither field. Each turn's record
+  lists the background task ids it launched (`result.background_launch_ids`).
+  `pair_poll` on a self-woken task shows `continues send <id> (woken by …)`.
+
 ## [0.25.1] — 2026-12-11
 
 ### Fixed

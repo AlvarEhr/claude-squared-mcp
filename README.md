@@ -937,7 +937,17 @@ its own async task, so nothing about it is hidden:
   queues behind it too) and its footer gives the self-woken count with a
   `pair_info` pointer. Verbose send/poll includes task ids, log ranges and cost;
 - `main.log` shows `=== SELF-WOKEN TURN (task …) ===`, `[background launch: …]`
-  and the CLI's `task_notification` so the wake-up has a visible cause.
+  and the CLI's `task_notification` so the wake-up has a visible cause;
+- the self-woken task's record links back to the send it continues. In
+  `async/<task>.json`, `continues_task` is the id of the original send whose
+  turn launched the background work, and `woken_by` lists the CLI's background
+  task ids whose completion woke it. A chain of self-woken turns, where one
+  launches more work that wakes another, points at the original send.
+  `continues_task` is set only when every `woken_by` id traces back to one send.
+  A turn woken by anything else, such as a message from another session, has
+  neither field. Each send's and self-woken turn's `result.background_launch_ids`
+  lists the background task ids its turn launched. `pair_poll` on a self-woken
+  task shows `continues send <id> (woken by …)`.
 
 **Background protection (0.16.0).** Killing a runtime kills its background work,
 and the pair never wakes for it. So:

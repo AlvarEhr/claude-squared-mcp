@@ -776,6 +776,13 @@ class SendResult(BaseModel):
     premium_note: str | None = None
     # v0.12.0 self-woken turns (Claude runtime only).
     background_launches: list[str] = Field(default_factory=list)
+    # The CLI task ids of those launches (task_started; sub-agents' own work
+    # excluded), so a later self-woken turn they wake can be linked back to
+    # this task from disk when the runtime's in-memory map doesn't have them
+    # (async_tasks.resolve_launch). None when there were none: task files
+    # are saved with exclude_none, so a turn with no launches keeps its old
+    # shape.
+    background_launch_ids: list[str] | None = None
     self_woken_completed: list[dict[str, Any]] = Field(default_factory=list)
     self_woken_waited_s: float | None = None
     terminal_reason: str | None = None
@@ -871,6 +878,14 @@ class AsyncTaskState(BaseModel):
     # count when this task finished (activity.mutation_seq). A live owner
     # whose activity file hasn't reached it reads "unknown", not idle.
     activity_seq: int | None = None
+    # Self-woken tasks only, set when the turn opens: the CLI task ids of the
+    # background launches whose completion woke it (None when the wake had
+    # no known cause: a peer message, a bare init), and the task those
+    # launches continue — the send at the root of the chain, or a self-woken
+    # task whose own wake had no known cause — only when every woken_by id
+    # resolves to that one root (runtime._open_implicit_turn_locked).
+    woken_by: list[str] | None = None
+    continues_task: str | None = None
 
 
 class ActionInfo(BaseModel):

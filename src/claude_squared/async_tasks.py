@@ -768,12 +768,17 @@ def is_self_woken_task(state_or_message: "AsyncTaskState | str | None") -> bool:
     return msg.startswith(SELF_WOKEN_MESSAGE_PREFIX)
 
 
-def register_external_task(pair_name: str, message: str, *, claude_handoff_path: str | None = None) -> AsyncTaskState:
+def register_external_task(pair_name: str, message: str, *, claude_handoff_path: str | None = None,
+                           woken_by: list[str] | None = None,
+                           continues_task: str | None = None) -> AsyncTaskState:
     """Register a RUNNING task for work this process observes but did not start.
 
     No worker thread — the observer finalizes it via ``finalize_external_task``.
     Creates the in-process Event so ``wait_for_task`` / ``pair_poll(wait_seconds)``
     wake instantly on completion, exactly like a ``start_task`` task.
+    ``woken_by`` / ``continues_task``: a self-woken turn's link back to the
+    work that woke it (AsyncTaskState); empty means unknown and is stored as
+    absent.
     """
     now = datetime.utcnow()
     if now.microsecond == 0:
@@ -791,12 +796,55 @@ def register_external_task(pair_name: str, message: str, *, claude_handoff_path:
         claude_handoff_path=claude_handoff_path,
         owner_note=("On host exit, the runtime finishes its turn; receipt: " + claude_handoff_path
                     if claude_handoff_path else None),
+        woken_by=list(woken_by) if woken_by else None,
+        continues_task=continues_task,
     )
     _save(state)
     _get_or_create_event(state.task_id)
     with _states_guard:
         _local_states[state.task_id] = state
     return state
+
+
+# How many of the newest task files resolve_launch reads. A launch's record
+# is recent when its wake comes (the work runs minutes to hours), and the scan
+# runs on the runtime's reader thread, only when its in-memory map misses.
+RESOLVE_LAUNCH_SCAN_LIMIT = 400
+
+
+def resolve_launch(pair_name: str, launch_id: str, *,
+                   limit: int = RESOLVE_LAUNCH_SCAN_LIMIT) -> tuple[str, str] | None:
+    """(launching task id, root task id) for a background launch, from the
+    persisted ``result.background_launch_ids`` of this pair's newest task
+    files, or None. The root is the launcher's own ``continues_task`` when it
+    has one (a self-woken task in a chain), else the launcher itself (a send,
+    or a self-woken task whose wake had no known cause). The fallback for a
+    runtime whose in-memory launch map lacks the id; a launcher still running
+    has no result yet and is not found. Never raises."""
+    try:
+        files = sorted(async_dir().glob("*.json"), key=_mtime_or_zero, reverse=True)[:limit]
+    except OSError:
+        return None
+    for p in files:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("pair_name") != pair_name:
+            continue
+        result = data.get("result")
+        ids = result.get("background_launch_ids") if isinstance(result, dict) else None
+        if isinstance(ids, list) and launch_id in ids and data.get("task_id"):
+            launcher = str(data["task_id"])
+            return launcher, str(data.get("continues_task") or launcher)
+    return None
+
+
+def _mtime_or_zero(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def finalize_external_task(

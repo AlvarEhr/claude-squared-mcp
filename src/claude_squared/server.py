@@ -3009,7 +3009,7 @@ async def pair_send(
                             and getattr(final.result, "background_launches", None)
                             and completion.background_followup(state)) else None)
         if verbose:
-            value = final.result.model_dump(mode="json")
+            value = _drop_absent_link_fields({"result": final.result.model_dump(mode="json")})["result"]
             value["formatted_reply"] = _fmt_send_result(final.result, verbose=True)
             if notification is not None:
                 value["codex_completion_notification"] = notification
@@ -3255,6 +3255,35 @@ def _read_current_or_last_turn_log(
     return all_lines[prev_marker + 1: last_marker + 1], "most recently completed turn"
 
 
+def _drop_absent_link_fields(data: dict) -> dict:
+    """A task (or {"result": ...}) dump without the self-woken link fields
+    when they are unset — most tasks — so verbose output gains no nulls."""
+    for key in ("woken_by", "continues_task"):
+        if data.get(key) is None:
+            data.pop(key, None)
+    result = data.get("result")
+    if isinstance(result, dict) and result.get("background_launch_ids") is None:
+        result.pop("background_launch_ids", None)
+    return data
+
+
+def _self_woken_link_line(state: AsyncTaskState) -> str | None:
+    """pair_poll's line linking a self-woken task to what woke it, or None
+    (not self-woken, or no known cause — old records too)."""
+    if not async_tasks.is_self_woken_task(state) or not (state.woken_by or state.continues_task):
+        return None
+    woken = (f"woken by {', '.join(str(i)[:12] for i in state.woken_by)}"
+             if state.woken_by else "")
+    if not state.continues_task:
+        return f"  {woken}"
+    try:
+        root = async_tasks.load_task(state.continues_task)
+    except Exception:
+        root = None
+    what = "self-woken turn" if async_tasks.is_self_woken_task(root) else "send"
+    return f"  continues {what} {_short(state.continues_task)}" + (f" ({woken})" if woken else "")
+
+
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True})
 def pair_poll(
     task_id: str,
@@ -3431,7 +3460,7 @@ def pair_poll(
     if summary and isinstance(state.result, SendResult):
         return _poll_summary(state)
     if verbose:
-        data = state.model_dump(mode="json")
+        data = _drop_absent_link_fields(state.model_dump(mode="json"))
         if isinstance(state.result, SendResult):
             data["formatted_reply"] = _fmt_send_result(state.result, verbose=True)
         return json.dumps(data, ensure_ascii=False, indent=2)
@@ -3506,6 +3535,9 @@ def pair_poll(
         headline = f"unknown status: {state.status}"
 
     lines = [headline]
+    link = _self_woken_link_line(state)
+    if link:
+        lines.append(link)
     notification_status = completion.status(state.task_id)
     if notification_status:
         lines.append(notification_status)
@@ -5381,7 +5413,7 @@ def pair_handoff(
     if verbose:
         return json.dumps({"pair": spec.model_dump(mode="json"), "size_tokens": size.tokens,
                            "size_line": size_line, "task_id": state.task_id if state else None,
-                           "task": final.model_dump(mode="json") if final else None,
+                           "task": _drop_absent_link_fields(final.model_dump(mode="json")) if final else None,
                            "text": text}, ensure_ascii=False, indent=2)
     return text
 

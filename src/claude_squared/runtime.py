@@ -25,6 +25,7 @@ import io
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -144,6 +145,82 @@ def is_conversation_row(row: object) -> bool:
 # a few hundred bytes each, but background sub-agents write one per API
 # response (CLI 2.1.332), so hours of them between two sends add up.
 _BOOKKEEPING_SCAN_LIMIT = 8 * 1024 * 1024
+
+# Self-woken turn causes from the session file (2026-12-11, transcripts of
+# CLI 2.1.33x): a turn the CLI starts for a background completion begins with
+# a top-level ``user`` row, ``origin.kind == "task-notification"``, whose
+# string content is a ``<task-notification>`` block naming ``<task-id>`` and
+# ``<status>``. Several can start one turn (each dequeued notification writes
+# its own row; a peer message's row may sit beside them). A completion folded
+# into a RUNNING turn is written differently, as an ``attachment`` row
+# (``queued_command``, ``commandMode == "task-notification"``) between that
+# turn's tool rounds, so it is never read as a cause. The rows land after
+# the previous turn's result, and a completion that arrives while a turn is
+# finishing is still dequeued as the NEXT turn's row: the reader sees it
+# with a turn open and leaves woken_by empty, so the turn's close reads it
+# from here (PairRuntime._complete_woken_by).
+_FINISHED_LINKS_MAX = 256
+_TASK_ID_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
+_TASK_STATUS_RE = re.compile(r"<status>\s*([^<]*?)\s*</status>")
+
+
+def woken_turn_notifications(path: Path, start: int,
+                             limit: int = _BOOKKEEPING_SCAN_LIMIT) -> list[str] | None:
+    """Task ids of the completion notifications that started the first turn
+    written after byte ``start`` of a session JSONL: the ``task-notification``
+    user rows of that turn's opening run of user rows, up to its first
+    assistant row. Rows before the run (the previous turn's last assistant
+    row, its folded ``attachment`` notifications) don't count, nor a
+    notification whose status doesn't wake the pair (a "stopped" resume
+    notice, a kill). None when the file can't be read or the part to read is
+    larger than ``limit``; never raises."""
+    ids: list[str] = []
+    started = False
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            budget = limit
+            for raw in fh:
+                budget -= len(raw)
+                if budget < 0:
+                    return None
+                if not raw.endswith(b"\n"):
+                    break  # a row still being written
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue  # also the tail of a row cut by ``start``
+                if (not isinstance(row, dict) or row.get("isSidechain")
+                        or row.get("parent_tool_use_id")):
+                    continue
+                kind = row.get("type")
+                if kind == "assistant":
+                    if started:
+                        break
+                    continue  # the previous turn's, written after its result
+                if kind != "user":
+                    continue
+                content = (row.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                        continue  # inside a turn
+                    content = "\n".join(str(b.get("text") or "") for b in content
+                                        if isinstance(b, dict) and b.get("type") == "text")
+                started = True
+                origin = row.get("origin")
+                if (not isinstance(origin, dict) or origin.get("kind") != "task-notification"
+                        or not isinstance(content, str)):
+                    continue
+                status = _TASK_STATUS_RE.search(content)
+                if status and status.group(1).lower() not in _activity.WAKING_STATUSES:
+                    continue
+                for task_id in _TASK_ID_RE.findall(content):
+                    if task_id not in ids:
+                        ids.append(task_id)
+    except (OSError, ValueError):
+        return None
+    return ids
+
 
 # 2026-12-06: how long a send that finds the session file changed waits for
 # this runtime's reader to announce a self-woken turn before treating the
@@ -573,6 +650,19 @@ class TurnLogScope:
         # v0.12.0: background launches observed in this turn ("agent" / "bash" /
         # "workflow") — the turn may end before they finish (placeholder reply).
         self.background_launches: list[str] = []
+        # The CLI task ids of the pair's own background launches in this turn
+        # (task_started), persisted on its task record so a later wake can be
+        # linked back to it from disk (async_tasks.resolve_launch).
+        self.background_launch_ids: list[str] = []
+        # Self-woken scopes only: the task this turn continues (its record's
+        # continues_task), so launches made in it map to the chain's root.
+        self.root_task_id: str | None = None
+        # Self-woken scopes only: the launches the reader saw wake it, with
+        # their resolved links, and the session-file size at the previous
+        # result, where the close looks for the rows that started this turn
+        # (woken_turn_notifications).
+        self.woken: list[tuple[str, tuple[str, str] | None]] = []
+        self.jsonl_start: int | None = None
         # v0.12.0: reader-side snapshot taken the instant this turn's result
         # event was attributed (exact end_line). send() prefers it over the
         # live fields, which a self-woken continuation may already have moved.
@@ -770,6 +860,29 @@ class PairRuntime:
         # sub-agent, and a wake noted for it never came, so sends waited out
         # the wake bound (2026-12-03).
         self._subagent_tasks: set[str] = set()
+        # Self-woken turn links. launch task id -> (the task whose turn
+        # launched it, the root of its chain): the open send's task (root =
+        # itself), or the open self-woken task (root = its continues_task, or
+        # itself when its own wake had no known cause). Filled at task_started
+        # (or a move to the background) with a turn open, dropped when the
+        # task ends. Guarded by _scope_lock.
+        self._launch_links: dict[str, tuple[str, str]] = {}
+        # (launch id, its link or None) for each waking completion that
+        # announced or joined the pending wake with no turn open; the
+        # self-woken turn that opens next takes them as its woken_by. Emptied
+        # with the wake: a turn opening, any result, a solicited turn
+        # opening, a wake cleared or lost, and a new wake sign after the old
+        # one went stale (_note_wake). A completion folded into an open turn
+        # never lands here: it wakes nothing. Guarded by _scope_lock.
+        self._wake_launches: list[tuple[str, tuple[str, str] | None]] = []
+        # Links of launches that ended (newest _FINISHED_LINKS_MAX), kept for
+        # a turn whose close finds their notification in the session file: a
+        # completion that arrived with a turn open can still start the next
+        # turn (woken_turn_notifications). Guarded by _scope_lock.
+        self._finished_links: dict[str, tuple[str, str]] = {}
+        # Reader thread only: the session-file size when it handled the
+        # latest result (the turn boundary a self-woken scope starts from).
+        self._result_jsonl_size: int | None = None
         # v0.23.4: one entry per "stopped" resume notice, in order. The CLI
         # answers EACH with its own empty result (two killed agents gave two
         # on 2026-11-28); a single slot absorbed the first and the send took
@@ -882,12 +995,20 @@ class PairRuntime:
         scope = self._current_scope
         return self._implicit_scope is None and (scope is None or scope.result_snapshot is not None)
 
-    def _note_wake(self) -> bool:
+    def _note_wake(self, launch: tuple[str, tuple[str, str] | None] | None = None) -> bool:
         """Reader thread: a self-woken turn is starting with no turn open.
-        False (and nothing recorded) while one is."""
+        False (and nothing recorded) while one is. ``launch``: the completed
+        background launch (id, link) that announced it, kept for the turn's
+        woken_by."""
         with self._scope_lock:
             if not self._no_turn_locked():
                 return False
+            if not self._wake_live_locked():
+                # A fresh wake: what an earlier, expired one collected is not
+                # this turn's cause (a peer message an hour later).
+                self._wake_launches.clear()
+            if launch is not None and all(launch[0] != lid for lid, _ in self._wake_launches):
+                self._wake_launches.append(launch)
             self._wake_at = time.monotonic()
             self._implicit_done.clear()
         return True
@@ -915,6 +1036,7 @@ class PairRuntime:
     def _clear_wake(self) -> None:
         with self._scope_lock:
             self._wake_at = None
+            self._wake_launches.clear()
             if self._implicit_scope is None:
                 self._implicit_done.set()
         self._activity.clear_wake(gen=self._gen)
@@ -1222,7 +1344,9 @@ class PairRuntime:
         Returns the new lost records ([] when nothing was pending)."""
         with self._scope_lock:
             self._bg_tasks.clear()
+            self._launch_links.clear()
             self._wake_at = None
+            self._wake_launches.clear()
             if self._implicit_scope is None:
                 self._implicit_done.set()
         lost = self._activity.lose_background(why, gen=self._gen)
@@ -1849,6 +1973,7 @@ class PairRuntime:
                     self._subagent_tasks.add(full_tid)
                 if backgrounded:
                     self._track_background(full_tid, str(kind), desc)
+                    self._note_launch(full_tid)
             fg = "" if backgrounded else " (foreground)"
             log_line(f"[{ts}] [system:task_started] {kind}{fg} {tid}: {desc}")
             return
@@ -1860,6 +1985,7 @@ class PairRuntime:
                 # A foreground command the CLI moved to the background (its
                 # timeout) — it now outlives the turn like any background work.
                 self._track_background(full_tid, *self._known_tasks[full_tid])
+                self._note_launch(full_tid)
             end = str(patch.get("status") or "").lower()
             if (full_tid and end in self._TASK_TERMINAL_STATUSES
                     and not (end == "completed"
@@ -1912,6 +2038,30 @@ class PairRuntime:
         num = self._subagent_numbers.get(self._task_tool_use_ids.get(parent, ""))
         return f"[sub-agent #{num}]" if num else "[sub-agent]"
 
+    def _note_launch(self, task_id: str) -> None:
+        """Reader thread: the pair's own background task started (or moved to
+        the background). Put its id on the open turn's record and map it to
+        that turn's task and chain root (``_launch_links``), so the turn its
+        completion wakes can name the send it continues. A sub-agent's own
+        task is never a launch: its end goes to the sub-agent and wakes
+        nothing (v0.23.5). No open turn, or one with no task: no mapping."""
+        if task_id in self._subagent_tasks:
+            return
+        with self._scope_lock:
+            scope = self._current_scope or self._implicit_scope
+            if scope is None:
+                return
+            if task_id not in scope.background_launch_ids:
+                scope.background_launch_ids.append(task_id)
+            if scope is self._current_scope:
+                launcher = root = scope.task_id
+            else:
+                task = self._implicit_task
+                launcher = task.task_id if task is not None else None
+                root = scope.root_task_id or launcher
+            if launcher and root:
+                self._launch_links[task_id] = (launcher, root)
+
     def _track_background(self, task_id: str, kind: str, desc: str) -> None:
         with self._scope_lock:
             if task_id in self._bg_tasks:
@@ -1927,6 +2077,11 @@ class PairRuntime:
         # completion (same millisecond, CLI 2.1.280): report it once.
         with self._scope_lock:
             was_bg = self._bg_tasks.pop(task_id, None) is not None
+            link = self._launch_links.pop(task_id, None) if was_bg else None
+            if link is not None:
+                self._finished_links[task_id] = link
+                while len(self._finished_links) > _FINISHED_LINKS_MAX:
+                    self._finished_links.pop(next(iter(self._finished_links)))
         if was_bg:
             # With no turn open the CLI queues a wake-up turn for a
             # completion or a failure (both observed). A kill/stop/cancel —
@@ -1937,7 +2092,9 @@ class PairRuntime:
             # v0.23.5: a sub-agent's own task never wakes the pair.
             wakes = task_id not in self._subagent_tasks
             if wakes and str(status).lower() in _activity.WAKING_STATUSES:
-                self._note_wake()
+                # Its id joins the pending wake's woken_by; with a turn open
+                # the completion folds into that turn and the link is dropped.
+                self._note_wake((task_id, link))
             self._activity.background_finished(task_id, status, gen=self._gen, wakes=wakes)
 
     def _is_stale_resume_result(self, ev: dict) -> bool:
@@ -2025,17 +2182,23 @@ class PairRuntime:
             with self._main_log_lock:
                 start_line = self._main_log_lines + 1
             scope = TurnLogScope(self.main_log_path, start_line)
+            scope.jsonl_start = self._result_jsonl_size
             self._implicit_scope = scope
             self._implicit_task = None
             self._wake_at = None  # the wake became this turn
+            woken, self._wake_launches = self._wake_launches, []
             self._implicit_done.clear()
-        # Registration is file I/O — outside the lock (see __init__ note).
+        # Resolution (a task-file scan on a map miss) and registration are
+        # file I/O — outside the lock (see __init__ note).
+        woken = self._resolve_links(woken)
+        woken_by, continues = self._woken_by_root(woken)
         task: AsyncTaskState | None = None
         try:
             handoff = ({"claude_handoff_path": str(claude_handoff.path_for(self.spec.name))}
                        if self.proc is not None and self._process_started_at is not None else {})
             task = _async_tasks.register_external_task(
                 self.spec.name, _async_tasks.SELF_WOKEN_MESSAGE, **handoff,
+                woken_by=woken_by, continues_task=continues,
             )
         except Exception:
             task = None
@@ -2043,6 +2206,8 @@ class PairRuntime:
             still_ours = self._implicit_scope is scope
             if still_ours:
                 self._implicit_task = task
+                scope.root_task_id = continues
+                scope.woken = woken
         if not still_ours:
             # stop()/abort raced us between the pointer flip and registration.
             if task is not None:
@@ -2065,6 +2230,75 @@ class PairRuntime:
             f"[{ts}] === SELF-WOKEN TURN (task {tid}) — the pair resumed on its own "
             f"after background work completed; no pair_send behind this turn ==="
         )
+
+    def _resolve_links(
+        self, woken: list[tuple[str, tuple[str, str] | None]],
+    ) -> list[tuple[str, tuple[str, str] | None]]:
+        """Reader thread, outside _scope_lock: fill each missing link from the
+        launch maps (a launch still tracked, or one that ended), else from
+        this pair's task files (async_tasks.resolve_launch). None stays for an
+        id found nowhere."""
+        missing = [launch_id for launch_id, link in woken if link is None]
+        if not missing:
+            return list(woken)
+        with self._scope_lock:
+            known = {launch_id: self._launch_links.get(launch_id) or self._finished_links.get(launch_id)
+                     for launch_id in missing}
+        out = []
+        for launch_id, link in woken:
+            if link is None:
+                link = known.get(launch_id)
+            if link is None:
+                try:
+                    link = _async_tasks.resolve_launch(self.spec.name, launch_id)
+                except Exception:
+                    link = None
+            out.append((launch_id, link))
+        return out
+
+    @staticmethod
+    def _woken_by_root(
+        woken: list[tuple[str, tuple[str, str] | None]],
+    ) -> tuple[list[str], str | None]:
+        """(woken_by, continues_task) of a self-woken turn from its resolved
+        launches. The turn continues a task only when EVERY launch that woke
+        it resolves to the same root: launches from two different sends
+        completing together, or one of unknown origin, leave continues_task
+        unset (woken_by still lists them all) — naming one of two roots would
+        hide the other."""
+        roots = {link[1] for _, link in woken if link is not None}
+        unresolved = any(link is None for _, link in woken)
+        continues = next(iter(roots)) if len(roots) == 1 and not unresolved else None
+        return [launch_id for launch_id, _ in woken], continues
+
+    def _complete_woken_by(self, scope: TurnLogScope, task: AsyncTaskState) -> None:
+        """Reader thread, at the self-woken turn's close, outside _scope_lock:
+        add the completions the session file says started this turn
+        (woken_turn_notifications) that the stream could not attribute — one
+        that arrived while the previous turn was still open is dequeued as
+        this turn's first row, but the reader saw it with a turn open. Ids
+        the stream already gave come first and are never removed; the root
+        is recomputed over all of them by the same single-root rule, and the
+        turn's own launches are re-pointed to it. A file that can't be read
+        leaves the registration-time fields as they are."""
+        if scope.jsonl_start is None:
+            return
+        found = woken_turn_notifications(self._jsonl_path, scope.jsonl_start,
+                                         limit=_BOOKKEEPING_SCAN_LIMIT)
+        known = {launch_id for launch_id, _ in scope.woken}
+        extra = [(launch_id, None) for launch_id in found or [] if launch_id not in known]
+        if not extra:
+            return
+        woken = list(scope.woken) + self._resolve_links(extra)
+        woken_by, continues = self._woken_by_root(woken)
+        task.woken_by, task.continues_task = woken_by, continues
+        scope.woken = woken
+        root = continues or task.task_id
+        with self._scope_lock:
+            for links in (self._launch_links, self._finished_links):
+                for launch_id, (launcher, _) in list(links.items()):
+                    if launcher == task.task_id:
+                        links[launch_id] = (launcher, root)
 
     def _forget_manager_note(self) -> None:
         """v0.25: a compaction may have summarized the manager note away, so
@@ -2136,6 +2370,15 @@ class PairRuntime:
         returns False, like a result held open for a late steer."""
         if self.spec.mcp_whitelist:
             ev["_mcp_servers"] = (self._init_event or {}).get("mcp_servers")
+        # The turn boundary for the next self-woken turn's session-file read
+        # (woken_turn_notifications): the CLI dequeues the next turn's
+        # notifications after this result, and this turn's opening rows are
+        # long written. Its last assistant row may still land after the
+        # stat; the read skips an assistant row that precedes any user row.
+        try:
+            self._result_jsonl_size = self._jsonl_path.stat().st_size
+        except OSError:
+            self._result_jsonl_size = None
         self._result_seq += 1
         self._stale_notices.clear()
         self._assistant_since_result = False
@@ -2159,6 +2402,7 @@ class PairRuntime:
         late = False
         with self._scope_lock:
             self._wake_at = None  # any result ends what a wake announced
+            self._wake_launches.clear()
             solicited = self._current_scope
             if solicited is not None and solicited.result_snapshot is not None:
                 # The send's reply is already taken (send() is about to
@@ -2278,6 +2522,7 @@ class PairRuntime:
             "end_line": solicited.end_line,
             "subagent_logs": list(solicited.subagent_logs),
             "background_launches": list(solicited.background_launches),
+            "background_launch_ids": list(solicited.background_launch_ids),
             "attribution_note": note,
         }
         if solicited.pending_steers:
@@ -2419,6 +2664,7 @@ class PairRuntime:
                 "end_line": scope.end_line,
                 "subagent_logs": list(scope.subagent_logs),
                 "background_launches": list(scope.background_launches),
+                "background_launch_ids": list(scope.background_launch_ids),
             }
             result = None
             error: str | None = None
@@ -2440,6 +2686,10 @@ class PairRuntime:
             elif error is not None:
                 status = "failed"
             if task is not None:
+                try:
+                    self._complete_woken_by(scope, task)
+                except Exception:
+                    pass
                 try:
                     # Publication watermark (see AsyncTaskState.activity_seq).
                     task.activity_seq = self._activity.mutation_seq()
@@ -2620,6 +2870,10 @@ class PairRuntime:
                     if not blocked:
                         scope.task_id = task_id
                         self._current_scope = scope
+                        # A completion that arrives from here on folds into
+                        # this turn, and what an earlier wake collected never
+                        # opened a turn: neither may name a later wake's cause.
+                        self._wake_launches.clear()
                 if blocked:
                     # Waiting again: the task must read QUEUED meanwhile, or a
                     # default pair_stop aimed at the self-woken turn cancels
@@ -3003,6 +3257,9 @@ class PairRuntime:
                                 "subagent_logs": list(snap.get("subagent_logs", scope.subagent_logs)),
                                 "background_launches": list(
                                     snap.get("background_launches", scope.background_launches)
+                                ),
+                                "background_launch_ids": list(
+                                    snap.get("background_launch_ids", scope.background_launch_ids)
                                 ),
                             }
                         # Completed self-woken turns are popped from the spec by

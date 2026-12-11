@@ -1701,6 +1701,7 @@ class ClaudeAdapter(PairAdapter):
             safety_kind=safety_kind,
             stop_reason=stop_reason_kept,
             background_launches=list(scope.get("background_launches") or []),
+            background_launch_ids=list(scope.get("background_launch_ids") or []) or None,
             self_woken_completed=list(self_woken.get("completed") or []),
             self_woken_waited_s=waited_s,
             terminal_reason=result_json.get("terminal_reason"),

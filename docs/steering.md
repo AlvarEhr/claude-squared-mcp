@@ -174,6 +174,45 @@ why the note asks the pair to start with `[pair <name>]`. Senders at
 `--permission-mode manual` and `plan` with no `--allowedTools` also delivered
 (same day, same CLI), so the note is given at every permission level.
 
+## Linking a self-woken turn to its send — 2026-12-11
+
+A self-woken task's record gets `continues_task` (the original send) and
+`woken_by` (the CLI background task ids whose completion woke it). The
+runtime learns them from two sources:
+
+- **Stdout.** A backgrounded, non-sub-agent `task_started` (or a `task_updated`
+  that moves a task to the background) maps that launch id to the open turn's
+  task and its root. The root is the send itself, or for a self-woken turn its
+  own `continues_task`; with none, the self-woken task's own id. When the
+  launch's notification (`completed` or `failed`) arrives with no turn open,
+  its id joins the pending wake. The self-woken turn takes those ids when it
+  opens. A solicited turn opening, any result, or an expired wake clears the
+  pending list.
+- **The session file**, read when the turn closes. A completion that arrives
+  while a turn is still open is often delivered as the next turn's first rows
+  instead: a top-level `user` row with `origin.kind == "task-notification"`
+  and a `<task-id>` in its content. In real transcripts on 2026-12-11, 34 of 47
+  such cases looked like this. The runtime reads the rows appended since the
+  previous result, up to the turn's first assistant row. Ids found there are
+  added after the stdout ones, and `continues_task` is recomputed. A
+  completion folded into a running turn is written as an `attachment` row
+  instead, so it is never counted twice. The other 11 of the 47 cases were
+  attachment-only and stay unlinked.
+
+`continues_task` is set only when every `woken_by` id resolves to one root.
+Work from two sends, or an id that can't be resolved, leaves `woken_by` alone.
+A wake with no known cause, such as a peer message, gets neither field. Each
+turn's launch ids are persisted in its record (`result.background_launch_ids`).
+When the in-memory map misses, `async_tasks.resolve_launch` scans this pair's
+newest 400 task records for them.
+
+Coverage: a runtime respawn can't lose a link that matters, because killing
+the runtime kills its background work, and the next `--resume` reports those
+tasks as `stopped`, which wakes nothing. After an MCP server restart, a
+self-woken task that was already in flight keeps the fields it was registered
+with. A turn that the old, orphaned runtime runs after the restart is never
+seen by the new server, so it can't be linked.
+
 ## Bookkeeping and locks
 
 `_input_lock` serializes complete stdin frames (send, steer, interrupt). It is
