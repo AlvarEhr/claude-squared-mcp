@@ -500,7 +500,7 @@ ORIGINAL_EXIT = U._exit
 
 
 class ClosedRuntimeGuardTests(Base):
-    """temper delta review: a runtime closed for an update whose CLI is still
+    """Review: a runtime closed for an update whose CLI is still
     running is out of the registry, and the foreign checks skip this PID, so
     without this guard a send would resume a second CLI on the session."""
 
