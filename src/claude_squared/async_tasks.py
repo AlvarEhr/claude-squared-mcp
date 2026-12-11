@@ -67,6 +67,14 @@ def local_running_tasks(pair_name: str) -> dict[str, AsyncTaskState]:
                 and state.status == "running"}
 
 
+def local_running_task_ids() -> list[tuple[str, str]]:
+    """(task id, pair) of every task this process owns that is still running,
+    queued ones included: the self-update idle gate (v0.27)."""
+    with _states_guard:
+        return [(tid, state.pair_name) for tid, state in _local_states.items()
+                if state.owner_pid == os.getpid() and state.status == "running"]
+
+
 def _is_pid_alive(pid: int) -> bool:
     """Cross-platform PID liveness check using stdlib only.
 

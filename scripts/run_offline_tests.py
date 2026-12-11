@@ -169,6 +169,10 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_pair_queue.py", "-v",
     ]))
+    commands.append(("self_update", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_self_update.py", "-v",
+    ]))
     commands.append(("offline_runner", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_offline_runner.py", "-v",

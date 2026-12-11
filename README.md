@@ -62,7 +62,43 @@ extracts it into your platform's Claude Extensions directory:
 
 Restart Claude Desktop after installing. (Don't install both paths — you'd get duplicate tools.)
 
-> **Upgrading**: **restart every open Claude and Codex session after installing** any version. v0.13.0 migrated the registry in place to the backend-neutral vocabulary (a `registry.v2.backup.json` is kept) and a pre-0.13 process would drop the new spellings; v0.14.0 changed the cancellation protocol (per-task `<task_id>.cancel` files) and a pre-0.14 process only understands the compatibility stop marker. An MCP process keeps the code it loaded until it exits.
+> **Upgrading**: **restart every open Claude and Codex session after installing** any version. v0.13.0 migrated the registry in place to the backend-neutral vocabulary (a `registry.v2.backup.json` is kept) and a pre-0.13 process would drop the new spellings; v0.14.0 changed the cancellation protocol (per-task `<task_id>.cancel` files) and a pre-0.14 process only understands the compatibility stop marker. An MCP process keeps the code it loaded until it exits; from 0.27 it exits by itself once idle (see Updates).
+
+### Updates (0.27)
+
+Each Claude session runs its own claude-squared server, which keeps the code it
+loaded. From 0.27 a server notices when the installed code changes on disk (a
+`git pull` or merge into an editable install, a `pip install`) and switches by
+itself:
+
+- About once a minute it compares the package files' sizes and modification
+  times with what it loaded; contents are hashed only when those change (a
+  touch with identical contents is ignored), and a tree that is still changing
+  is left alone for another check.
+- It exits only at a fully idle moment: no MCP request in flight and none for
+  30 s, no warm runtime with a turn open, background work, a pending wake-up
+  or a self-woken turn, no async task (running or queued) owned by this
+  server, no pair lock held. Busy, it keeps checking.
+- Before exiting it imports the new code in a child Python. If that fails it
+  stays up on the old code, logs the error once (to its stderr, which Claude
+  Code keeps with the server's MCP logs) and checks again when the code
+  changes again.
+- It closes its idle warm runtimes the way the idle evictor does, logs
+  `code updated on disk (old -> new …); idle, exiting so the next call starts
+  the new code`, and exits with code 0. Nothing is lost or handed off, so no
+  restart receipts or loss notes are written. Claude Code starts a fresh
+  server, on the new code, at the next pair tool call (measured on CLI
+  2.1.332–2.1.345); that call answers normally.
+
+While a server waits, `pair_runtimes` and `pair_settings_get` end with `This
+server: update pending (…): waiting for idle — <reason>`.
+
+The first version with this needs one manual restart of each session (an older
+server never exits by itself). Turn it off with
+`pair_settings_set(auto_update=False)`: every server then keeps its code until
+restarted. `CLAUDE_SQUARED_AUTO_UPDATE=off|on` in the server's environment
+overrides the setting. A tool call that reaches a server in the instant it
+exits gets a closed-connection error; repeat it and it reaches the new server.
 
 ## Quick start
 
@@ -209,7 +245,7 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 
 ### Per-user defaults
 - `pair_settings_get()` — show writable defaults + file paths + read-only env knobs + the permission-level table + Codex models listed for your plan
-- `pair_settings_set(model?, effort?, permission_mode?, backend?, context_window?, persistent?, ultracode?, fallback_model?, extra_dirs?, allowed_invocations?)` — fill defaults for new pairs (per-call args ALWAYS override defaults)
+- `pair_settings_set(model?, effort?, permission_mode?, backend?, context_window?, persistent?, ultracode?, fallback_model?, extra_dirs?, allowed_invocations?)` — fill defaults for new pairs (per-call args ALWAYS override defaults); the server-wide `auto_update` (Updates, above) and the all-pairs triage/context/`manager_messages` settings are set here too
 - `pair_settings_reset()` — delete defaults file → fall back to hardcoded fallbacks (claude / `opus`, high, auto, default window)
 
 > **Ultracode (v0.9.10+, Claude)**: Anthropic's "Ultracode" mode (xhigh effort + dynamic workflows) is surfaced via `--settings '{"ultracode": true}'`, **not** `--effort ultracode` — merged with any `backend_options.settings` into one `--settings` flag and passed on every spawn path (0.17.0). Use `pair_create(ultracode=True)` or `pair_settings_set(ultracode=True)`. On Codex the equivalent opt-in is `effort="ultra"` (maximum reasoning + automatic task delegation).

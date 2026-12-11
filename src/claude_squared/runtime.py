@@ -42,6 +42,7 @@ from claude_squared.errors import CLIError, CommandTimeout, ServerShuttingDown, 
 from claude_squared import activity as _activity
 from claude_squared import async_tasks as _async_tasks
 from claude_squared import claude_handoff, manager_messages, process_identity
+from claude_squared import self_update as _self_update
 from claude_squared.models import SPAWN_PINNED_FIELDS, AsyncTaskState, PairSpec
 from claude_squared.registry import claude_home, logs_dir
 from claude_squared.process_spawn import hidden_process_kwargs
@@ -3907,6 +3908,10 @@ class _EofInput(io.RawIOBase):
 
     def readinto(self, buffer):
         count = self.raw.readinto(buffer)
+        if count:
+            # v0.27: a request read but not yet dispatched still counts as
+            # activity for the self-update exit gate.
+            _self_update.note_input()
         if count == 0 and len(buffer):
             _shutdown_runtimes()
             if _FAST_CLAUDE_SHUTDOWN.is_set():

@@ -4,6 +4,42 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Quiet self-update.** A server whose installed code changed on disk (a
+  merge into an editable install, a reinstall) exits by itself at its first
+  fully idle moment, and the host starts the new code at the next pair tool
+  call (Claude Code restarts a stdio server that exited cleanly; measured on
+  CLI 2.1.332 and 2.1.345). The check runs about once a minute on file sizes
+  and modification times, hashing contents only when those change, and waits
+  for a tree that is still changing to settle. Idle means: no MCP request in
+  flight or in the last 30 s (counted from the stdin read, so a request not yet
+  dispatched counts), no warm runtime with a turn open, background work, a
+  pending wake-up or a self-woken turn, no async task owned by the server
+  (running or queued, Codex included), no unsaved task result, no pair lock
+  held. The new code must import in a child Python first; if it does not, the
+  server stays up and logs that once. The exit closes idle warm runtimes
+  through the idle evictor's path, writes one stderr line (`code updated on
+  disk (…); idle, exiting so the next call starts the new code`), runs the
+  normal exit handlers and exits 0: no restart receipts, no loss, orphan or
+  crash marks. `pair_runtimes` and `pair_settings_get` show `update pending
+  (…): waiting for idle — <reason>` meanwhile. New setting
+  `pair_settings_set(auto_update=False)` (default on);
+  `CLAUDE_SQUARED_AUTO_UPDATE=off|on` overrides it.
+
+### Known issues
+
+- A request the host writes in the instant after the server committed to
+  exit gets a closed connection (the host's next call starts the new server).
+  The decision, the closing of idle runtimes and the commit are fenced by the
+  same gate that every stdin read and MCP message passes, so the window is
+  the time from the commit to process exit (the exit handlers, at most 5 s,
+  normally milliseconds).
+- The first version with self-update needs one manual restart of each
+  session: an older server never exits by itself.
+
 ## [0.26.0] — 2026-12-11
 
 ### Added
