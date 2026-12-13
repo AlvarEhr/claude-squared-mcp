@@ -700,6 +700,9 @@ LOG_LINES = 60
 LOG_LINE_CHARS = 4000
 TEXT_PREVIEW = 400  # the server's [text] cap: an older reply at this length was cut
 HALF_DAY = 12 * 3600
+# A log's creation time bounds its dates only when it is clearly before the
+# last write (see conversation()): equal means the mtime was set, not earned.
+BORN_MARGIN_S = 2.0
 TURN_START = re.compile(rb"\n(?:\[[^\]\n]{0,40}\] )?(?:\[send |=== SELF-WOKEN TURN \()")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 STAMP = re.compile(r"^\[(?:(\d{4}-\d\d-\d\d)[ T])?(\d\d):(\d\d):(\d\d)(?:\.\d+)?\] ?")
@@ -1191,9 +1194,13 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
                      "at": "{}:{}:{}".format(*stamp.groups()[1:]) if stamp else None,
                      "secs": _secs(stamp), "anchor": anchor})
     if rows:
-        born = window.get("born")  # a creation time after the last write is no bound (a copied file)
+        # A creation time at or after the last write is no bound: a copied
+        # file (Windows, Linux), or one whose mtime was set back (macOS, like
+        # BSD utimes(2), lowers st_birthtime to an mtime set before it — a
+        # restore or `cp -p`; seen on CI 2026-12-13 as born == mtime).
+        born = window.get("born")
         _assign_dates(rows, window["mtime"], datetime.fromtimestamp(born).date()
-                      if born and born <= window["mtime"] else None)
+                      if born and born < window["mtime"] - BORN_MARGIN_S else None)
     groups = [[]]  # groups[n]: turn n's items; groups[n][0] is its divider for n > 0
     events = [[]]  # each turn's turn-end event items
     last_text, tool_after = None, False

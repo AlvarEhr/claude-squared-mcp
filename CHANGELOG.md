@@ -8,6 +8,17 @@ All notable changes to this project are documented here. Format follows
 
 ### Fixed
 
+- **"A pair's newest task" no longer depends on directory order.** The
+  auto-watch hook, wait.py, `pair_poll(<name>)` and the `wait` command picked
+  it by start time alone; tasks registered within one clock tick (about
+  15.6 ms on Windows before Python 3.13) tied. Ties now go to a running or
+  queued task, then the later finish, then the id.
+- **Self-update status:** a server whose new code fails to import says so
+  ("does not import") instead of "waiting for idle".
+- **Pairs pane dates:** a log whose creation time equals its last write
+  (macOS lowers the birth time when a file's mtime is set back) no longer
+  pushes earlier turns a day late.
+
 - **A report given in a self-woken turn reaches whoever watches the send.**
   When a send's turn launched background work and ended on an interim reply,
   the real report came in a self-woken turn, but managers were shown the

@@ -408,6 +408,12 @@ class ExitPathTests(Base):
         self.assertEqual(self.log.call_count, 1)
         self.assertIn("does not import (SyntaxError: boom)", self.log.call_args.args[0])
         self.assertIn("does not import", U.status_line())
+        # A request in flight (the pair_runtimes call asking for this
+        # status) must not turn it into "waiting for idle" (CI 2026-12-13).
+        with patch.object(U, "busy_reasons", return_value=["1 MCP request(s) in flight"]):
+            self.assertEqual(U.check_once(), "import-failed")
+        self.assertIn("does not import", U.status_line())
+        self.assertNotIn("waiting for idle", U.status_line())
         self.exit.assert_not_called()
         # A fix lands: the new code is checked again.
         self.change("a.py", "A = 9\n")
@@ -748,8 +754,16 @@ class EndToEndTests(unittest.TestCase):
         self.start(quiet="0.5")
         self.edit("\ndef broken(:\n")
         self.assertIsNone(self.wait_exit(12))
-        # Still serving on the loaded code, and says why it stays.
-        self.assertIn("does not import", self.call("pair_runtimes", 2))
+        # Still serving on the loaded code, and says why it stays. Polled: on
+        # a slow runner the import check may not have run yet (the status
+        # then says what it waits for), but it must within the bound.
+        deadline, rid, runtimes = time.monotonic() + 45, 2, ""
+        while "does not import" not in runtimes and time.monotonic() < deadline:
+            if rid > 2:
+                time.sleep(1.5)  # leave idle gaps longer than quiet=0.5 s
+            runtimes, rid = self.call("pair_runtimes", rid), rid + 1
+        self.assertIn("does not import", runtimes)
+        self.assertIsNone(self.proc.poll(), "the server stays up on the loaded code")
         stderr = "".join(self.err)
         self.assertEqual(stderr.count("does not import"), 1, stderr[-2000:])
         path = self.src / "claude_squared" / "tool_details.py"

@@ -311,18 +311,19 @@ def _latest_task_for_pair(pair_name: str) -> "str | None":
     d = _async_dir()
     if not d.is_dir():
         return None
-    best_id, best_started = None, ""
+    from claude_squared.activity import task_recency  # same tie-break as wait.py and the hook
+    best, best_key = None, None
     for p in d.glob("*.json"):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if data.get("pair_name") != pair_name:
+        if not isinstance(data, dict) or data.get("pair_name") != pair_name:
             continue
-        started = data.get("started_at") or ""
-        if best_id is None or started > best_started:
-            best_id, best_started = data.get("task_id"), started
-    return best_id
+        key = task_recency(data)
+        if best is None or key > best_key:
+            best, best_key = data.get("task_id"), key
+    return best
 
 
 def _find_task_prefix(prefix: str) -> "list[str]":
