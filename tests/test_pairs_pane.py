@@ -2150,8 +2150,8 @@ class ConversationTests(unittest.TestCase):
                   '[12:00:09] [T-1] [denied] Bash({"command": "git push origin main"}) — reason: This command requires approval',
                   '[12:00:09] [denied] Write({"file_path": "c.py"})',
                   "[12:00:09] === TURN SUCCESS (9000ms) ==="]
-        forge = re.compile(r"^\[(\d\d:\d\d:\d\d)\] (?:\[(T-\d+)\] )?\[denied\] (\S+)\((.*?)\)(?: — reason: (.*))?$")
-        self.assertTrue(all(forge.match(line) for line in server[5:7]))  # the fixtures are in its exact form
+        denied_line = re.compile(r"^\[(\d\d:\d\d:\d\d)\] (?:\[(T-\d+)\] )?\[denied\] (\S+)\((.*?)\)(?: — reason: (.*))?$")
+        self.assertTrue(all(denied_line.match(line) for line in server[5:7]))  # the fixtures are in its exact form
         self.assertEqual(P.own_logs(P._entries("\n".join(server))), [
             '[12:00:01] [T-1] [denied] Bash({"command": "git push origin main"}) — This command requires approval',
             '[12:00:02] [T-2] [tool_use] Read({"file_path": "a.py"})',
