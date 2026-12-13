@@ -241,6 +241,11 @@ def summarize_task(data, filename, reader):
     context = result.get("context") if isinstance(result, dict) else None
     if isinstance(context, dict):
         summary["result_context"] = {key: context.get(key) for key in ("tokens_used", "tokens_max")}
+    # The CLI's permission_denials (the pair's and its sub-agents' denied
+    # calls): the turn divider's "n blocked" when higher than the log's count.
+    denials = result.get("permission_denials") if isinstance(result, dict) else None
+    if isinstance(denials, list) and denials:
+        summary["denials"] = len(denials)
     # 0.4.0 pane: a self-woken task names the send it continues; the key is
     # always set on self-woken summaries so a cached one from an older reader
     # (without it) is re-read once (task_summaries).
@@ -526,7 +531,7 @@ def subagent_activity(root, name, spec, ident, text=None):
     else:
         lines = []
     return {"id": ident, "type": entry.get("type"), "description": entry.get("description", ""),
-            "status": entry["status"], "logs": lines}
+            "status": entry["status"], "logs": _mark_denials(lines)}
 
 
 def task_outcome(data):
@@ -647,7 +652,25 @@ CONV_QUEUE_CANCEL = re.compile(r"^\[queue-cancel ([^\]\s]*)\]")
 CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel) "
                         r"|\[error\] send \S+ failed:|\[stopped\] send \S+ stopped by pair_stop)")
 LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async agent launched|\[background launch: agent\])")
-TASK_REF = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]*)?$")  # not "untracked"
+# Denied tool calls: the one place that recognises them (denial()). Tool
+# activity shows each as the canonical "[T-n] [denied] Tool(args) — reason"
+# (_mark_denials), which the pane parses; a turn's divider counts them by tag.
+# DENIED_LINE (groups: tag, body) and DENIED_BODY (groups: call, reason) read
+# a dedicated per-call line: point them at the server's format once it is
+# fixed. Today a denial is a "[T-n] [tool_result ERR]" whose text is a refusal
+# from the permission system, a safety check or a PreToolUse hook (each
+# phrase shows within the 120 chars of a result the server logs).
+DENIED_LINE = re.compile(r"^(?:\[(T-\d+|toolu_\w+)\] )?\[denied\] ?(.*)$")
+DENIED_RESULT = re.compile(r"^\[(T-\d+|toolu_\w+)\] \[tool_result ERR\] ?(.*)$")
+DENIED_REASON = re.compile(
+    r"requires? (?:manual |explicit )?approval|haven't granted it|^Permission for this \w+ (?:was|has been) denied"
+    r"|^PreToolUse:\S* hook error|^The user doesn't want to proceed with this tool use|can't be checked before it runs"
+    r"|changes directory before running a version-control command|after a cd in a compound command"
+    r"|cannot be statically validated|auto mode classifier", re.IGNORECASE)
+TOOL_CALL = re.compile(r"^\[(T-\d+|toolu_\w+)\] \[tool_use\] ?(.*)$")
+# A DENIED_LINE body: "Tool(args)", then " — reason"; either may be missing.
+DENIED_BODY = re.compile(r"^(?:([\w.-]+\(.*?\))(?: — |$))?(.*)$", re.DOTALL)
+TASK_REF =re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]*)?$")  # not "untracked"
 TURN_END_LABELS = ("stopped", "failed", "self-woken turn stopped", "self-woken turn failed")
 
 
@@ -754,7 +777,61 @@ def own_logs(entries):
         if LOG_NOISE.match(rest):
             continue
         lines.append(_cut(_folded(parts), LOG_LINE_CHARS))
-    return lines[-LOG_LINES:]
+    return _mark_denials(lines)[-LOG_LINES:]
+
+
+def _unlabelled(line):
+    """``line`` without its stamp and sub-agent label: (prefix, rest)."""
+    stamp = STAMP.match(line)
+    rest = line[stamp.end():] if stamp else line
+    label = re.match(r"\[sub-agent(?: #\d+)?\] ", rest)
+    cut = len(line) - len(rest) + (label.end() if label else 0)
+    return line[:cut], line[cut:]
+
+
+def denial(rest):
+    """(tag, call, reason) when ``rest`` (a log entry without its stamp and
+    sub-agent label) records a denied tool call, else None. ``tag`` (T-n or
+    a tool-use id) and ``call`` ("Tool(args)") may be None."""
+    line = DENIED_LINE.match(rest)
+    if line:
+        body = DENIED_BODY.match(line.group(2))
+        return line.group(1), body.group(1), body.group(2) or ""
+    result = DENIED_RESULT.match(rest)
+    if result and DENIED_REASON.search(result.group(2)):
+        return result.group(1), None, result.group(2)
+    return None
+
+
+def _mark_denials(lines):
+    """Tool activity lines with each denied call as one canonical
+    "[T-n] [denied] Tool(args) — reason" line: the call line it answers
+    (same tag, when still listed) goes, and a call logged both ways (a
+    dedicated line and a refused result) shows once."""
+    out, calls, shown = [], {}, {}
+    for line in lines:
+        prefix, rest = _unlabelled(line)
+        call = TOOL_CALL.match(rest)
+        if call:
+            calls[call.group(1)] = len(out)
+        denied = denial(rest)
+        if denied:
+            tag, said, reason = denied
+            at = calls.pop(tag, None) if tag else None
+            if at is not None:
+                if said is None and out[at] is not None:
+                    said = TOOL_CALL.match(_unlabelled(out[at])[1]).group(2)
+                out[at] = None
+            if tag in shown:  # the same call again: one line, with what each said
+                index, before, why = shown[tag]
+                out[index] = None
+                said, reason = said or before, reason or why
+            if tag:
+                shown[tag] = (len(out), said, reason)
+            line = prefix + (f"[{tag}] " if tag else "") + "[denied] " + " — ".join(
+                part for part in (said, reason) if part)
+        out.append(line)
+    return [line for line in out if line is not None]
 
 
 def _valid_date(text):
@@ -867,6 +944,8 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
     groups = [[]]  # groups[n]: turn n's items; groups[n][0] is its divider for n > 0
     events = [[]]  # each turn's turn-end event items
     last_text, tool_after = None, False
+    denied = {}  # turn number: tags of the denied tool calls logged in it (the pair's and its sub-agents')
+    last_call = {}  # turn number: the index in its group just after its latest own tool call
 
     def add(kind, text, row, **extra):
         item = {"kind": kind, "turn": len(groups) - 1, "at": row["at"],
@@ -883,6 +962,11 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
 
     for row in rows:
         rest, parts = row["rest"], row["parts"]
+        found = denial(_unlabelled(parts[0])[1])
+        if found:  # by tag: a call logged both ways counts once
+            seen = denied.setdefault(len(groups) - 1, [])
+            if found[0] is None or found[0] not in seen:
+                seen.append(found[0])
         if SUB_LINE.match(rest) or DATE_MARK.match(parts[0]):
             continue
         send, woke = CONV_SEND.match(rest), CONV_WOKE.match(rest)
@@ -967,6 +1051,7 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         if OWN_TOOL.match(rest):
             if OWN_CALL.match(rest):
                 tool_after = tool_after or last_text is not None
+                last_call[len(groups) - 1] = len(groups[-1])
             message = SEND_MESSAGE.match(rest)
             if message:
                 to, said = _send_message(_folded([message.group(2)] + parts[1:]))
@@ -1018,6 +1103,14 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         at, date = _local_stamp(task.get("finished_at"), parse)
         groups[number].append({"kind": "event", "turn": number, "at": at,
                                "date": date.isoformat() if date else None, "text": None, "label": outcome})
+    # Denied calls per turn, on its divider: those logged in it, or the task
+    # record's count (the CLI's permission_denials) when that is higher.
+    for number in range(1, len(groups)):
+        task = by_prefix.get(groups[number][0].get("task")) if groups[number][0].get("task") else None
+        recorded = task.get("denials") if task else None
+        total = max(len(denied.get(number, ())), recorded if type(recorded) is int else 0)
+        if total:
+            groups[number][0]["denied"] = total
     latest_item = None
     if latest is not None:
         key = _divider_task(latest.get("task_id") if isinstance(latest.get("task_id"), str) else None)
@@ -1029,8 +1122,17 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
             latest_item["compaction"] = True
         number = next((n for n in range(len(groups) - 1, 0, -1) if key and groups[n][0].get("task") == key), None)
         if number is not None:
+            # The log's copy of this reply goes: the reply folded from the
+            # turn's final message (after its last own tool call), and texts
+            # the reply holds. A turn can log more than one result (a wake on
+            # background work inside the same task, a phantom one at a session
+            # init): a reply folded before a later tool call is mid-turn text
+            # the pair wrote, and stays.
             said = _norm(reply) if isinstance(reply, str) else None
-            groups[number] = [entry for entry in groups[number] if entry["kind"] != "reply" and not (
+            tail = last_call.get(number, 0)
+            final = next((index for index in range(len(groups[number]) - 1, tail - 1, -1)
+                          if groups[number][index]["kind"] == "reply"), None)
+            groups[number] = [entry for index, entry in enumerate(groups[number]) if index != final and not (
                 said is not None and entry["kind"] == "text" and entry["_norm"] in said)]
             if compaction:
                 groups[number][0]["start"] = "compaction"
@@ -1047,6 +1149,8 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
             if woken:
                 continues = latest.get("continues_task")
                 divider["continues"] = continues[:8] if isinstance(continues, str) and continues else None
+            if type(latest.get("denials")) is int and latest["denials"] > 0:
+                divider["denied"] = latest["denials"]
             finished = (latest_item["date"], at) if at and latest_item["date"] else None
             number = next((n for n in range(1, len(groups)) if finished and groups[n][0]["date"]
                            and groups[n][0]["at"] and (groups[n][0]["date"], groups[n][0]["at"]) > finished),
@@ -1062,9 +1166,15 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
             if holds_latest and (entry is latest_item or (number and entry is group[0])):
                 pinned.add(len(items))  # the latest reply and its divider survive the trim
             items.append(entry)
-    keep = set(range(len(items) - CONV_ITEMS, len(items)))
-    if len(items) > CONV_ITEMS and pinned - keep:
-        keep = pinned | set(range(len(items) - (CONV_ITEMS - len(pinned)), len(items)))
+    # Trimmed to CONV_ITEMS, newest kept, plus the pinned items and the
+    # divider of every turn that keeps an item: without its divider a turn's
+    # items would be drawn under the turn before.
+    dividers = {entry["turn"]: index for index, entry in enumerate(items) if entry["kind"] == "turn"}
+    for room in range(CONV_ITEMS, 0, -1):
+        keep = pinned | set(range(max(0, len(items) - room), len(items)))
+        keep |= {dividers[items[index]["turn"]] for index in list(keep) if items[index]["turn"] in dividers}
+        if len(keep) <= max(CONV_ITEMS, len(pinned)):
+            break
     return [entry for index, entry in enumerate(items) if index in keep]
 
 
@@ -1697,15 +1807,24 @@ def _transcript_path(home, name):
         codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         databases = sorted(Path(e.path) for e in reads.entries(codex) if re.fullmatch(r"state_\d+\.sqlite", e.name))
         if databases:
-            try:
-                con = sqlite3.connect(databases[-1].resolve().as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)
+            database = databases[-1].resolve()
+            # Codex keeps the database in WAL mode: a thread made or moved since
+            # its last checkpoint (a new pair, pair_clear) is only in the -wal,
+            # which immutable=1 ignores. While a -wal exists, read through it
+            # (as the server does); without one, immutable creates no files.
+            modes = (["?mode=ro"] if database.with_name(database.name + "-wal").is_file() else []) \
+                + ["?mode=ro&immutable=1"]
+            for mode in modes:
                 try:
-                    record = con.execute("SELECT rollout_path FROM threads WHERE id=?", (session,)).fetchone()
-                    path = Path(record[0]) if record and record[0] else None
-                finally:
-                    con.close()
-            except (OSError, sqlite3.Error):
-                pass
+                    con = sqlite3.connect(database.as_uri() + mode, uri=True, timeout=1)
+                    try:
+                        record = con.execute("SELECT rollout_path FROM threads WHERE id=?", (session,)).fetchone()
+                        path = Path(record[0]) if record and record[0] else None
+                    finally:
+                        con.close()
+                    break
+                except (OSError, sqlite3.Error):
+                    pass
     elif isinstance(spec.get("cwd"), str):
         path = root / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", spec["cwd"]) / (session + ".jsonl")
     if path is None or path.suffix != ".jsonl" or not path.is_file():
@@ -1805,11 +1924,16 @@ def _transcript_record(raw):
     message = (event.get("message") or event.get("payload") or event) if isinstance(event, dict) else None
     if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
         return None
+    if event.get("type") == "api-request-blob" and message["role"] == "assistant":
+        return None  # the next request's copy of the reply just written: shown once, from its own row
     text = _joined_text(message.get("content"))
     if not text.strip():
         return None
-    line = _transcript_line(message["role"], event.get("timestamp"), text, event.get("isMeta"))
-    if event.get("type") == "api-request-blob" and line["role"] == "notification":
+    # A request's user row is harness text ("Tool loaded.", reminders), never
+    # the manager's words, which have their own row.
+    blob = event.get("type") == "api-request-blob"
+    line = _transcript_line(message["role"], event.get("timestamp"), text, True if blob else event.get("isMeta"))
+    if blob and line["role"] == "notification":
         full = _strip_note(text) if message["role"] == "user" else text
         parts = _peer_parts(full)
         if parts:
@@ -1832,6 +1956,8 @@ def _transcript_preview(head, tail, size):
     role = re.search(r'"role"\s*:\s*"(\w+)"', text)
     if not role or role.group(1) not in ("user", "assistant"):
         return None
+    if role.group(1) == "assistant" and re.match(r'\{\s*"type"\s*:\s*"api-request-blob"', text):
+        return None  # a request's copy of a reply, as in _transcript_record
     content = re.compile(r'"content"\s*:\s*([\["])').search(text, role.end())
     if not content:
         return None
@@ -1874,7 +2000,7 @@ def transcript_page(home, name, end=None):
     """An explicit user read, tail-first (v0.24): the messages before ``end``
     (None = the file's end), newest page first, at record boundaries."""
     def empty(note, size=None):
-        return {"lines": [], "note": note, "start": None, "end": None, "size": size, "older": None, "newer": False}
+        return {"lines": [], "note": note, "start": None, "end": None, "size": size, "older": None, "newer": False, "activity": None}
 
     path, note = _transcript_path(home, name)
     if path is None:
@@ -1895,9 +2021,44 @@ def _unfound_record():
                             note="Record start not found within the read limit")
 
 
+TOOL_BLOCKS = ("tool_use", "function_call", "custom_tool_call", "local_shell_call")
+TRANSCRIPT_TOOLS = 100  # counted to here; the pane shows 99+
+TOOL_HEAD = re.compile(r'"role"\s*:\s*"assistant"\s*,\s*"content"\s*:\s*\[\s*\{\s*"type"\s*:\s*"tool_use"')
+
+
+def _activity(raw, length, tail):
+    """A record's (timestamp, is a tool call) for the Latest page's freshness
+    line, from the bytes the page already read; (None, False) when unknown."""
+    if length > TRANSCRIPT_CHUNK:  # only the head and tail were read: the preview's view
+        head = raw[:TRANSCRIPT_CHUNK].decode("utf-8", "replace")
+        stamps = re.findall(r'"timestamp"\s*:\s*"([^"]+)"', (tail or b"").decode("utf-8", "replace"))
+        blob = re.match(r'\{\s*"type"\s*:\s*"api-request-blob"', head)
+        return (stamps[-1] if stamps else None), bool(not blob and TOOL_HEAD.search(head))
+    try:
+        event = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, False
+    if not isinstance(event, dict):
+        return None, False
+    at = event.get("timestamp") if isinstance(event.get("timestamp"), str) and event.get("timestamp") else None
+    if event.get("type") == "api-request-blob":
+        return at, False  # a request's copy, not a call
+    body = event.get("message") or event.get("payload") or {}
+    content = body.get("content") if isinstance(body, dict) else None
+    tool = isinstance(body, dict) and (body.get("type") in TOOL_BLOCKS or (
+        body.get("role") == "assistant" and isinstance(content, list)
+        and any(isinstance(block, dict) and block.get("type") in TOOL_BLOCKS for block in content)))
+    return at, bool(tool)
+
+
 def _transcript_page(read, size, end):
+    latest = type(end) is not int
     end = max(0, min(end, size)) if type(end) is int else size
     scanned = 0
+    # Latest only: the newest record's time of any kind, and the tool calls
+    # after the newest message (a notification, such as a request's "Tool
+    # loaded.", does not stop the count), from records this page reads anyway.
+    activity_at, tools, said = None, 0, False
     note = None
     lines = []  # newest first
     if end and read(end - 1, 1) != b"\n":
@@ -1907,7 +2068,7 @@ def _transcript_page(read, size, end):
         if found is None:
             start = end - scanned
             return {"lines": [_unfound_record()], "note": None, "start": start, "end": end, "size": size, "older": start or None,
-                    "newer": end < size}
+                    "newer": end < size, "activity": None}
         end = found
     cursor, pending = end, b""  # pending: bytes [cursor, cursor + len) of a record whose start is unknown
     count = text = 0
@@ -1943,9 +2104,14 @@ def _transcript_page(read, size, end):
             blob.pop("label", None)
 
     def take(raw, length, tail=None):
-        nonlocal count, text, malformed
+        nonlocal count, text, malformed, activity_at, tools, said
         if not raw.strip():
             return False
+        if latest and (not said or activity_at is None):
+            at, tool = _activity(raw, length, raw[-4096:] if tail is None else tail)
+            activity_at = activity_at or at
+            if tool and not said and tools < TRANSCRIPT_TOOLS:
+                tools += 1
         try:
             line = (_transcript_preview(raw[:TRANSCRIPT_CHUNK], raw[-4096:] if tail is None else tail, length)
                     if length > TRANSCRIPT_CHUNK else _transcript_record(raw))
@@ -1961,6 +2127,7 @@ def _transcript_page(read, size, end):
         if queued is not None and copies.get(queued):
             drop_copy(*copies[queued].pop())
         lines.append(line)
+        said = said or line["role"] != "notification"
         count += 1
         text += len(line["text"].encode("utf-8"))
         return count >= TRANSCRIPT_MESSAGES or text >= TRANSCRIPT_TEXT
@@ -2007,8 +2174,9 @@ def _transcript_page(read, size, end):
     for line in lines:
         line.pop("_full", None)
     lines.reverse()
+    activity = {"at": activity_at, "tools": tools} if latest and (activity_at or tools) else None
     return {"lines": lines, "note": note, "start": start, "end": end, "size": size,
-            "older": start if start > 0 else None, "newer": end < size}
+            "older": start if start > 0 else None, "newer": end < size, "activity": activity}
 
 
 DETAIL_CHARS = 6000

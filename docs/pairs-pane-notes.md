@@ -151,10 +151,12 @@ The interval cuts scheduled launches from 30 to 12/minute (60%); clicks do not
 await those reads. These are offline reader timings, not Desktop frame timings.
 
 Transcript lookup is explicit only: Claude's home/projects/cwd/session path,
-or Codex's indexed thread path from an immutable SQLite connection
-(`mode=ro&immutable=1`). A checkpointed WAL-database regression asserts no files
-appear in the source directory. Immutable mode reads checkpointed state only;
-a new path still only in the live WAL may be unavailable until checkpointed.
+or Codex's indexed thread path from the state database. While a `-wal`
+file exists it is opened `mode=ro` (as the server does), so a thread made
+since the last checkpoint, or a rollout path changed in the WAL, is found;
+otherwise, or if that fails, `mode=ro&immutable=1`, which creates no files
+(0.4.1; before, immutable mode alone missed such threads). A checkpointed
+WAL-database regression asserts no files appear in the source directory.
 No recursive
 rollout search or model call. Missing/compressed files have visible
 explanations. Since v0.24 the transcript opens at the end: the request is
@@ -163,7 +165,24 @@ explanations. Since v0.24 the transcript opens at the end: the request is
 2026-12-04 diagnosis found the old forward pages useless on real files: page 1
 was the creation probe, the newest message 29–60 pages in, and 7–15 pages empty
 (tool records only). Pages cover user/assistant text; tool and metadata records
-are skipped without counting toward the page. A trailing partial line at EOF
+are skipped without counting toward the page. The CLI's `api-request-blob`
+rows repeat the request: assistant-role ones are copies of the reply just
+written (all 22 seen on four busy pairs on 2026-12-13 were) and are skipped;
+user-role ones are harness text and show as notifications, unless they carry
+a peer message (0.4.1; before, the newest reply showed twice, the copy
+undated). A Latest page also returns `activity: {at, tools}`: the newest
+timestamp of any record read for the page, and the tool calls (capped at 100;
+the mod shows 99+) newer than its newest message, with no extra reads. Older
+pages return null. The mod draws `working · N tool calls since · last
+activity HH:MM` above the newest message. The 2026-12-13 "transcript is
+stale" report found the paths current (registry read on every request,
+correct after `pair_clear` and a cwd move) and no partial-line loss. What
+looked stale was a busy pair's tool-only stretch past its newest message,
+which this line now shows. Opening a transcript and Older / Newer / Latest
+also call `$.ui.scroll({in: 'pairs', to: 'start'})`, because the engine keeps
+the pane's scroll offset across a redraw and the newest message could sit
+above the window. The test kit has no `ui.scroll`, so that call is
+unverified; the 5 s follow never scrolls. A trailing partial line at EOF
 (still being written) is excluded. A record larger than a chunk is located and
 shown as a head preview with a size note. If its start can't be found within
 the extra 4 MiB, the page says so and Older continues from where the scan
@@ -353,8 +372,12 @@ table above) and three consumers share the text:
   delivery writes no `[send]` line, or the turn scrolled out) it gets a turn
   of its own: a divider (send, or self-woken with `continues`) at the task's
   start time, placed before the first divider later than its finish, else
-  last. It drops the turn's `text` items it contains. Trimming to 80 items
-  always keeps the latest reply and its divider. A divider's task is null
+  last. It drops the turn's `text` items it contains, and only the reply
+  folded after the turn's last own tool call (0.4.1: a turn that logs more
+  than one result, e.g. a wake inside the same task, used to lose every
+  earlier folded text). Trimming to 80 items always keeps the latest reply,
+  and the divider of every turn that keeps an item (0.4.1: a cut divider drew
+  a turn's items under the turn before). A divider's task is null
   unless it looks like a task id (`[send untracked]` shows just "turn"). `SendMessage` counts as `to_session` unless `to` is a sub-agent id
   (`a` + 16 hex); a `uds:` address shows as "session".
 - `subagents(…, text=)`, which used to make its own 256 KiB read.
@@ -505,3 +528,51 @@ send (the task ends `stopped`). Both are refused once delivery has started.
   stops the box from opening.
 - **Guards.** A synchronous per-pair+task guard covers read, save and cancel.
   The session-end `epoch` rule applies to outcomes and notes.
+
+## Denied tool calls (0.4.1)
+
+What main.log and the task records carry today (2026-12-13, CLI 2.1.33x):
+- **main.log** has no dedicated line. A denial is `[HH:MM:SS] [T-n]
+  [tool_result ERR] <refusal>` (optionally with `[sub-agent #N]` after the
+  stamp), cut at 120 chars. The common refusals in the last 4 MB of every
+  log were "This command requires approval", "… contains multiple
+  operations. The following part(s) require(s) approval", "… changes
+  directory before running a version-control command", "PreToolUse:<tool>
+  hook error: …", "Permission for this action was denied by the Claude Code
+  auto mode classifier", "Claude requested permissions to read from …", and
+  "The user doesn't want to proceed with this tool use". The CLI's own
+  `<tool_use_error>Blocked: sleep …` validation is not a denial (the CLI
+  doesn't count it either).
+- **Task records**: `result.permission_denials`, a list of `{tool_name,
+  tool_input, tool_use_id}` that includes sub-agents' denials and hook
+  blocks. It often disagrees with the log (one pair: 9 vs 6; another 16 vs 0).
+
+Recognition lives in one block in `read_pairs.py`, above `TOOL_CALL`:
+`DENIED_LINE` and `DENIED_BODY` (a dedicated line: tag, call, reason),
+`DENIED_RESULT` and `DENIED_REASON` (today's refusal phrases), all read by
+`denial()`. A dedicated server line is meant to need changes to
+`DENIED_LINE`/`DENIED_BODY` only. `[T-n] [denied] Tool(args) — reason`
+already matches. `_mark_denials` rewrites each denied call to that canonical
+line and drops the `tool_use` line it answered, so a call shows once in
+Tool activity. A dedicated line written in addition to the ERR result must
+carry the same `[T-n]` tag, or it is counted twice.
+
+The divider's `denied` is the number of unique tags of the turn's own and
+sub-agent denials, or the record's `permission_denials` count when that is
+higher (summaries carry `denials`). The record count is available only for
+tasks in the reader's recent window (about 2 h). The mod draws `· n
+blocked` on the divider in red, and Tool activity draws kind `denied` in the
+error colour as `Bash: <command> — <reason>`.
+
+## Mid-turn text report (2026-12-13)
+
+The report was that Conversation showed sends, steers and replies but not
+the pair's mid-turn `[text]`. On 36 recently active logs every own `[text]`
+line became its own entry (e.g. 87/87, 107/107, 84/84), and per turn, for
+all 29 registered pairs, the log's own `[text]` count equals the
+conversation's text plus reply items. Real snapshots rendered through the
+test kit show the texts under All on desktop and terminal. The two real
+causes found are fixed above (folded replies in multi-result turns,
+dividers cut by the trim). The rest of the symptom matches the **Messages**
+filter word for word: it is kept per pair until session end. That is
+unconfirmed.

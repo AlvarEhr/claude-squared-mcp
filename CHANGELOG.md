@@ -4,6 +4,32 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Pairs pane 0.4.1.**
+  - Conversation:
+    - A turn that logs more than one result no longer loses the pair's
+      earlier mid-turn text.
+    - The 80-item trim keeps each kept turn's divider, so a running turn's
+      text is no longer drawn under the previous turn.
+  - Transcript:
+    - The newest reply no longer appears twice (the CLI's request-copy
+      rows are skipped).
+    - A Codex thread made since the state database's last checkpoint is
+      found.
+    - Opening it or paging scrolls to the newest message.
+
+### Added
+
+- **Pairs pane 0.4.1.**
+  - Tool activity shows denied calls (commands needing approval, auto-mode
+    or hook blocks) as red **denied** entries with their command, and the
+    turn's divider says **n blocked**.
+  - The Transcript at Latest says how many tool calls the pair has made
+    since its newest message and when it was last active.
+
 ## [0.27.0] — 2026-12-11
 
 ### Added

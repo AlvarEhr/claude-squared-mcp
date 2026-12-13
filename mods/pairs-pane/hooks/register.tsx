@@ -209,6 +209,8 @@ export function dividerLine(item: ConvItem, today = localDay()): string {
     ? ['self-woken', when, item.continues ? `continues send ${item.continues}` : '']
     : item.start === 'compaction' ? ['compaction', when]
     : ['turn', when, item.task ? `send ${item.task}` : '']
+  // Denied tool calls in the turn (reader 0.4.1: logged, or the task record's count).
+  if (typeof item.denied === 'number' && item.denied > 0) parts.push(`${item.denied} blocked`)
   return `── ${parts.filter(Boolean).join(' · ')} ──`
 }
 
@@ -267,6 +269,17 @@ const MARK_RE = new RegExp(String.raw`^(?:\[(\d\d:\d\d):\d\d\]\s*)?` + SUB_LABEL
 const WOKE_RE = /^(?:\[(\d\d:\d\d):\d\d\]\s*)?=== SELF-WOKEN TURN \(/
 const LINE_RE = new RegExp(String.raw`^(?:\[(\d\d:\d\d):\d\d\]\s*)?` + SUB_LABEL + String.raw`(?:\[(?:T-\d+|toolu_\w+)\]\s*)?(?:\[(?:sub-)?([a-z_]+(?::[a-z_]+)?)( ERR)?\]\s*)?([\s\S]*)$`)
 
+// A denied tool call: the reader writes each as one "[T-n] [denied] Tool(args) — reason"
+// line (read_pairs.py denial()). Shown as the command, then why.
+function deniedText(body: string): string {
+  const call = /^([\w.-]+)\(([\s\S]*?)\)(?: — ([\s\S]*))?$/.exec(body)
+  if (!call) return body
+  const [, name = '', args = '', reason = ''] = call
+  const command = /"command"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(args)?.[1]
+  const what = command != null ? command.replace(/\\n/g, ' ').replace(/\\(["\\])/g, '$1') : args
+  return `${name.replace(/^mcp__.+?__/, '')}: ${what}${reason ? ` — ${reason}` : ''}`
+}
+
 export function parseLog(line: string): LogEntry {
   const parsed = parseRaw(line)
   const tag = TAG_RE.exec(line)?.[1]
@@ -300,6 +313,7 @@ function parseRaw(line: string): LogEntry {
     ? { at, kind: '↳ failed', text: body.replace(/^exit \d+\s*/, ''), color: 'error' }
     : { at, kind: '↳', text: body.replace(/^exit 0\s*/, ''), dim: true, quiet: true }
   if (kind === 'error') return { at, kind: 'error', text: body, color: 'error' }
+  if (kind === 'denied') return { at, kind: 'denied', text: deniedText(body), color: 'error' }
   if (kind === 'thinking' || kind === 'summary') return { at, kind: 'thinking', text: body, dim: true }
   if (kind === 'text') return { at, kind: 'says', text: body, color: 'claude' }
   if (kind.startsWith('system:')) return { at, kind: kind.slice(7).replace(/_/g, ' '), text: body, dim: true }
@@ -404,7 +418,7 @@ async function refresh($: EngineInterface) {
       // `end` stays the page asked for: the reader's own end is a number even at Latest.
       if (active && generation === currentGeneration) await update($, transcript, current => current?.pair === page.pair
         && current.end === page.end ? { ...current, lines: got.lines || [], note: got.note ?? null, older: got.older ?? null,
-          newer: !!got.newer, start: got.start, size: got.size, loading: false } : current)
+          newer: !!got.newer, start: got.start, size: got.size, activity: got.activity ?? null, loading: false } : current)
       return
     }
     if (!Array.isArray(data.rows)) throw new Error('The pair reader returned an invalid snapshot.')
@@ -496,25 +510,47 @@ async function toggleMore($: EngineInterface, name: string, kind: 'reply' | 'log
   else await update($, logs, value => value.includes(name) ? value.filter(item => item !== name) : [...value, name])
 }
 
-const PAGE = { loading: true, lines: [], note: null, older: null, newer: false } as const
+const PAGE = { loading: true, lines: [], note: null, older: null, newer: false, activity: null } as const
+
+// The pane's scroll window is the engine's and outlives a redraw (on the
+// terminal it also follows an end it was at): a page opened from a card list
+// scrolled down kept that window, past the newest messages, which are drawn
+// first. A new page starts at the top; the 5 s follow at Latest leaves the
+// person's own scrolling alone.
+// The Latest page's freshness line: "working · 7 tool calls since · last
+// activity 14:02", the time alone with no calls since; '' when unknown.
+export function freshness(activity: { at: string | null; tools: number }) {
+  const tools = activity.tools > 99 ? '99+ tool calls' : activity.tools === 1 ? '1 tool call' : `${activity.tools} tool calls`
+  const at = activity.at ? `last activity ${localTime(activity.at)}` : ''
+  return [activity.tools > 0 ? `working · ${tools} since` : '', at].filter(Boolean).join(' · ')
+}
+
+async function toTop($: EngineInterface) {
+  try { await $.ui.scroll({ in: PANE, to: 'start', block: 'start' }) } catch { /* no surface, or an older engine */ }
+}
 
 // Opens at the newest messages, where the pair's work is.
 async function openTranscript($: EngineInterface, name: string) {
   await update($, transcript, () => ({ pair: name, end: null, history: [], ...PAGE, lines: [] }))
   requestRefresh($)
+  await toTop($)
 }
 
 // Older pushes the page left behind so Newer can walk back; Latest forgets the walk.
 async function pageTranscript($: EngineInterface, to: 'older' | 'newer' | 'latest') {
+  let moved = false
   await update($, transcript, page => {
-    if (!page) return page
-    if (to === 'older' && page.older != null) return { ...page, ...PAGE, lines: [], end: page.older, history: [...page.history, page.end] }
-    if (to === 'newer' && page.history.length) return { ...page, ...PAGE, lines: [],
-      end: page.history[page.history.length - 1] ?? null, history: page.history.slice(0, -1) }
-    if (to === 'latest') return { ...page, ...PAGE, lines: [], end: null, history: [] }
-    return page
+    const next = !page ? page
+      : to === 'older' && page.older != null ? { ...page, ...PAGE, lines: [], end: page.older, history: [...page.history, page.end] }
+      : to === 'newer' && page.history.length ? { ...page, ...PAGE, lines: [],
+        end: page.history[page.history.length - 1] ?? null, history: page.history.slice(0, -1) }
+      : to === 'latest' ? { ...page, ...PAGE, lines: [], end: null, history: [] }
+      : page
+    moved = next !== page
+    return next
   })
   requestRefresh($)
+  if (moved) await toTop($)
 }
 
 // A one-off reader request beside the snapshot queue (a tool call's detail,
@@ -1101,6 +1137,8 @@ export const register: Register = (on, configured) => {
       {page.loading && <Text dimColor>Loading transcript…</Text>}
       {page.note && <Text dimColor>{page.note}</Text>}
       {!page.loading && page.lines.length === 0 && !page.note && <Text dimColor>No messages here.</Text>}
+      {/* A tool-only stretch adds no message: say the pair works past the newest one. */}
+      {page.end === null && page.activity && freshness(page.activity) && <Text key="transcript-activity" {...cap} dimColor>{freshness(page.activity)}</Text>}
       {/* Newest first, like the activity list: the latest message is on top
           without scrolling, and Older continues below the page's oldest. */}
       {page.lines.slice().reverse().map((line, index) => {
@@ -1298,7 +1336,8 @@ export const register: Register = (on, configured) => {
         {!hasLatest && d.note && <Text {...cap} dimColor>{d.note}</Text>}
         {(more ? list : list.slice(0, 12)).map((item, index) => {
           const dim = (typeof item.turn === 'number' ? item.turn : 0) < newest
-          if (item.kind === 'turn') return <Text key={`conv-${row.name}-${index}`} {...cap} dimColor wrap="truncate-end">{dividerLine(item, today)}</Text>
+          if (item.kind === 'turn') return <Text key={`conv-${row.name}-${index}`} {...cap} wrap="truncate-end"
+            {...(item.denied ? { color: 'error' } : { dimColor: true })}>{dividerLine(item, today)}</Text>
           const key = itemKey(item, d.reply_at)
           const latest = item.kind === 'reply' && !!item.latest
           const open = flipped.includes(key) !== latest

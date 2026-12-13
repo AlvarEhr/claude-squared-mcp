@@ -602,6 +602,79 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual([line.get("label") for line in lines], [
             "message from another session (builder)", None, "message from another session (builder)", None])
 
+    def test_transcript_skips_a_request_blobs_copy_of_the_reply(self):
+        # The CLI's next api-request-blob row repeats the reply just written
+        # (role assistant, no timestamp); shown, it sat on top of the newest
+        # page as an undated duplicate. Its user rows (reminders) stay.
+        reply = "Checked: the suite passes."
+        copy = {"type": "api-request-blob", "hash": "h", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "t"}, {"type": "text", "text": reply},
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+        big = "B" * (100 * 1024)
+        big_copy = {"type": "api-request-blob", "hash": "h2", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": big}]}}
+        reminder = "<system-reminder>\nThe date has changed.\n</system-reminder>"
+        self.transcript([self.said("user", "Run the suite"), self.said("assistant", reply), copy, self.blob(reminder),
+                         self.said("assistant", big), big_copy])
+        lines = P.transcript_page(self.home, "scout")["lines"]
+        self.assertEqual([(line["role"], line["text"][:40]) for line in lines], [
+            ("user", "Run the suite"), ("assistant", reply), ("notification", reminder[:40]), ("assistant", "B" * 40)])
+        self.assertTrue(all(line["at"] for line in lines if line["role"] == "assistant"))
+
+    def tool_calls(self, count, at="2026-12-13T10:05:00Z"):
+        records = []
+        for i in range(count):
+            records.append({"type": "assistant", "timestamp": at, "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"toolu_{i}", "name": "Bash", "input": {"command": "x"}}]}})
+            records.append({"type": "user", "timestamp": at, "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"toolu_{i}", "content": "y"}]}})
+        return records
+
+    def test_transcript_latest_page_says_how_fresh_the_pair_is(self):
+        # A tool-only stretch adds no message; the Latest page still says the
+        # pair works past its newest one: the calls since and the last record's time.
+        said = dict(self.said("assistant", "Running the suite now."), timestamp="2026-12-13T10:00:00Z")
+        blob = {"type": "api-request-blob", "hash": "h", "message": {"role": "user", "content": [
+            {"tool_use_id": "toolu_6", "type": "tool_result", "content": "A"}, {"type": "text", "text": "Tool loaded."}]}}
+        copy = {"type": "api-request-blob", "hash": "h2", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_6", "name": "Bash", "input": {}}]}}
+        tail = self.tool_calls(7) + [blob, copy, {"type": "last-prompt", "lastPrompt": "x"},
+                                     {"type": "api-request", "timestamp": "2026-12-13T10:06:30Z"}]
+        self.transcript([self.said("user", "Run it"), said] + tail)
+        page = P.transcript_page(self.home, "scout")
+        self.assertEqual(page["activity"], {"at": "2026-12-13T10:06:30Z", "tools": 7})
+        # The request's "Tool loaded." row is the harness's, not the manager's, and does not stop the count.
+        self.assertEqual([line["role"] for line in page["lines"]], ["user", "assistant", "notification"])
+        # Nothing since the newest message: its own time, no calls.
+        self.transcript([self.said("user", "Run it"), said])
+        self.assertEqual(P.transcript_page(self.home, "scout")["activity"], {"at": "2026-12-13T10:00:00Z", "tools": 0})
+        # Counted to the cap; an older page carries none.
+        self.transcript([said] + self.tool_calls(150))
+        page = P.transcript_page(self.home, "scout")
+        self.assertEqual(page["activity"]["tools"], P.TRANSCRIPT_TOOLS)
+        self.assertIsNone(P.transcript_page(self.home, "scout", page["end"])["activity"])
+        # An oversized tool call counts from its head and tail.
+        big = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_big", "name": "Write", "input": {"content": "z" * (100 * 1024)}}]},
+            "timestamp": "2026-12-13T10:09:00Z"}
+        self.transcript([said, big])
+        self.assertEqual(P.transcript_page(self.home, "scout")["activity"], {"at": "2026-12-13T10:09:00Z", "tools": 1})
+
+    def test_transcript_follows_the_registry_after_a_clear_and_a_cwd_move(self):
+        # pair_clear rotates session_id; pair_update cwd moves the JSONL to the
+        # new project folder. Each read takes both from the registry afresh.
+        self.transcript([self.said("assistant", "old session")])
+        self.assertEqual(P.transcript_page(self.home, "scout")["lines"][0]["text"], "old session")
+        self.write("registry.json", {"pairs": {"scout": {"backend": "claude", "cwd": "/fixture", "session_id": "cleared"}}})
+        (self.home / "projects/-fixture/cleared.jsonl").write_text(json.dumps(self.said("assistant", "new session")) + "\n",
+                                                                   encoding="utf-8")
+        self.assertEqual(P.transcript_page(self.home, "scout")["lines"][0]["text"], "new session")
+        moved = self.home / "projects/C--work-moved/cleared.jsonl"
+        moved.parent.mkdir(parents=True)
+        (self.home / "projects/-fixture/cleared.jsonl").replace(moved)
+        self.write("registry.json", {"pairs": {"scout": {"backend": "claude", "cwd": "C:/work/moved", "session_id": "cleared"}}})
+        self.assertEqual(P.transcript_page(self.home, "scout")["lines"][0]["text"], "new session")
+
     def test_transcript_strips_only_a_trailing_claude_squared_note(self):
         middle = "Read <claude-squared-note>this stays</claude-squared-note> and go on."
         self.transcript([
@@ -967,6 +1040,32 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn("compressed", P.transcript_page(self.home, "scout")["note"])
             self.assertFalse(path.exists())
         self.assertEqual(database.read_bytes(), before)
+
+    def test_codex_transcript_lookup_sees_a_thread_still_in_the_wal(self):
+        # A thread Codex made since its last checkpoint (a new pair, pair_clear)
+        # is only in state_N.sqlite-wal while Codex runs; immutable=1 missed it.
+        codex = self.home / "codex"
+        codex.mkdir()
+        path = codex / "rollout-thread.jsonl"
+        path.write_text(json.dumps({"payload": {"role": "assistant", "content": [{"type": "output_text", "text": "Reply"}]}}) + "\n", encoding="utf-8")
+        database = codex / "state_5.sqlite"
+        writer = sqlite3.connect(database)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("INSERT INTO threads VALUES (?, ?)", ("thread", str(path)))
+            writer.commit()
+            self.assertTrue((codex / "state_5.sqlite-wal").stat().st_size)
+            self.write("registry.json", {"pairs": {"scout": {"backend": "codex", "session_id": "thread"}}})
+            before = database.read_bytes()
+            with patch.dict(os.environ, {"CODEX_HOME": str(codex)}):
+                self.assertEqual(P.transcript_page(self.home, "scout")["lines"][0]["text"], "Reply")
+            self.assertEqual(database.read_bytes(), before)
+        finally:
+            writer.close()
 
     def test_sixty_pairs_busy_last_is_prioritized_and_idle_uses_only_registry(self):
         names = [f"idle-{i:02}" for i in range(59)] + ["zz-busy"]
@@ -1634,16 +1733,19 @@ class ConversationTests(unittest.TestCase):
     def test_trim_keeps_the_latest_reply_and_its_divider(self):
         # A long running turn after the latest reply's turn: the newest 80
         # items would drop it; it and its divider stay, the rest are newest.
+        # The running turn keeps its own divider too (0.4.1): without it the
+        # pane drew that turn's texts under the turn before.
         running = [f"[10:{1 + i // 60:02}:{i % 60:02}] [text] step {i}" for i in range(100)]
         latest = {"task_id": "11111111-a", "finished_at": _utc(10, 0, 3)}
         conv = self.build(self.TURNS[:3] + ["[10:01:00] [send 66666666-b] Second"] + running, [latest], latest, "Done")
         self.assertEqual(len(conv), P.CONV_ITEMS)
-        self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv[:3]],
-                         [("turn", 1, None), ("reply", 1, True), ("text", 2, None)])
-        self.assertEqual((conv[2]["text"], conv[-1]["text"]), ("step 22", "step 99"))
-        # Without a latest task the newest 80 are kept as before.
+        self.assertEqual([(item["kind"], item["turn"], item.get("latest")) for item in conv[:4]],
+                         [("turn", 1, None), ("reply", 1, True), ("turn", 2, None), ("text", 2, None)])
+        self.assertEqual((conv[3]["text"], conv[-1]["text"]), ("step 23", "step 99"))
+        # Without a latest task the newest 80 are kept, the turn's divider first.
         conv = self.build(self.TURNS[:3] + ["[10:01:00] [send 66666666-b] Second"] + running)
-        self.assertEqual((len(conv), conv[0]["text"]), (P.CONV_ITEMS, "step 20"))
+        self.assertEqual((len(conv), conv[0]["kind"], conv[0]["task"], conv[1]["text"]),
+                         (P.CONV_ITEMS, "turn", "66666666", "step 21"))
 
     def test_task_record_relabels_the_turns_end_event(self):
         def turn(end, outcome=None, woken=False):
@@ -1814,6 +1916,115 @@ class ConversationTests(unittest.TestCase):
                            "[10:01:00] === SELF-WOKEN TURN (task untracked) — the pair resumed on its own ==="])
         self.assertEqual([(item["kind"], item.get("task")) for item in conv],
                          [("turn", None), ("send", None), ("turn", None)])
+
+    # The line shapes of a busy Claude pair's main.log (synthetic words).
+    BUSY = ["[12:15:00] [send 11111111-a] Build the contract",
+            "[12:15:02] [thinking] Planning the order",
+            "[12:15:03] [text] Reading the spec first.",
+            '[12:15:03] [T-1] [tool_use] Read({"file_path": "spec.md"})',
+            "[12:15:04] [T-1] [tool_result] # Spec",
+            "[12:15:05] [T-2] [-> sub-agent #5: scout] launching: Survey the tests",
+            "[12:15:06] [sub-agent #5] [text] Scanning the test folder.",
+            "[12:15:07] [sub-agent #5] [T-3] [tool_use] Grep({\"pattern\": \"def test_\"})",
+            "[12:15:20] [text] Now writing the contract:",
+            "- one entry per call", "- dated markers",
+            '[12:15:21] [T-4] [tool_use] Write({"file_path": "contract.md"})',
+            "[12:15:22] [T-4] [tool_result] ok",
+            "[12:15:25] [sub-agent #5] [text] Found 12 tests.",
+            "[12:15:31] [text] The contract is written.",
+            "[12:15:31] [summary] The contract is written.",
+            "[12:15:31] === TURN SUCCESS (31000ms) ==="]
+
+    def test_mid_turn_texts_show_and_sub_agent_texts_do_not(self):
+        latest = {"task_id": "11111111-a", "finished_at": _utc(12, 15, 32)}
+        for tasks, reply in (((), None), ([latest], "The contract is written.")):
+            conv = self.build(self.BUSY, tasks, tasks[0] if tasks else None, reply)
+            said = [(item["kind"], item["text"]) for item in conv if item["kind"] in ("text", "reply")]
+            self.assertEqual(said[:2], [("text", "Reading the spec first."),
+                                        ("text", "Now writing the contract: / - one entry per call / - dated markers")])
+            # The final text is the reply: the log's preview, or the task's reply in its place.
+            self.assertEqual(said[2:], [("reply", None if tasks else "The contract is written.")])
+            self.assertNotIn("Scanning", json.dumps(conv))
+            self.assertNotIn("Found 12", json.dumps(conv))
+
+    def test_latest_reply_keeps_text_folded_by_an_earlier_result_in_its_turn(self):
+        # One task, two CLI results: the pair woke on its background work inside
+        # the same turn. The first result's text is mid-turn output, not a
+        # copy of the latest reply: before 0.4.1 every folded reply of the
+        # latest turn was dropped.
+        lines = self.BUSY[:5] + [
+            "[12:15:10] [text] Waiting on the scout.",
+            "[12:15:10] [summary] Waiting on the scout.",
+            "[12:15:10] === TURN SUCCESS (10000ms) ===",
+            "[12:16:00] [system:task_notification] task a1b2c3d4 completed: done",
+            '[12:16:01] [T-9] [tool_use] Read({"file_path": "scout.md"})',
+            "[12:16:02] [text] All done.", "[12:16:02] [summary] All done.",
+            "[12:16:02] === TURN SUCCESS (1000ms) ==="]
+        latest = {"task_id": "11111111-a", "finished_at": _utc(12, 16, 3)}
+        conv = self.build(lines, [latest], latest, "All done.")
+        self.assertEqual([(item["kind"], item["text"]) for item in conv if item["kind"] in ("text", "reply")],
+                         [("text", "Reading the spec first."), ("reply", "Waiting on the scout."), ("reply", None)])
+        self.assertTrue(conv[-1]["latest"])
+
+    def test_denied_calls_in_tool_activity_and_on_the_turn_divider(self):
+        lines = ["[12:00:00] [send 11111111-a] Ship it",
+                 '[12:00:01] [T-1] [tool_use] Bash({"command": "git push origin main", "description": "Push"})',
+                 "[12:00:01] [T-1] [tool_result ERR] This command requires approval",
+                 '[12:00:02] [T-2] [tool_use] Bash({"command": "cd repo && git status"})',
+                 "[12:00:02] [T-2] [tool_result ERR] This Bash command contains multiple operations. The following part requires approval: cd re",
+                 '[12:00:03] [T-3] [tool_use] Read({"file_path": "a.py"})',
+                 "[12:00:03] [T-3] [tool_result ERR] File does not exist.",
+                 '[12:00:04] [sub-agent #2] [T-4] [tool_use] Bash({"command": "git grep x"})',
+                 "[12:00:04] [sub-agent #2] [T-4] [tool_result ERR] PreToolUse:Bash hook error: guard: git grep is refused",
+                 "[12:00:05] [T-5] [denied] Edit({\"file_path\": \"b.py\"}) — Permission for this action was denied",
+                 "[12:00:06] === TURN SUCCESS (6000ms) ===",
+                 "[12:01:00] [send 22222222-b] Again",
+                 "[12:01:01] [T-6] [tool_result ERR] exit 1 failed"]
+        logs = P.own_logs(P._entries("\n".join(lines)))
+        # Each denied call is one line with its call; the call line it answered goes.
+        self.assertEqual(logs, [
+            '[12:00:01] [T-1] [denied] Bash({"command": "git push origin main", "description": "Push"}) — This command requires approval',
+            '[12:00:02] [T-2] [denied] Bash({"command": "cd repo && git status"}) — This Bash command contains multiple '
+            "operations. The following part requires approval: cd re",
+            '[12:00:03] [T-3] [tool_use] Read({"file_path": "a.py"})',
+            "[12:00:03] [T-3] [tool_result ERR] File does not exist.",
+            "[12:00:05] [T-5] [denied] Edit({\"file_path\": \"b.py\"}) — Permission for this action was denied",
+            "[12:01:01] [T-6] [tool_result ERR] exit 1 failed"])
+        # The turn's divider counts its denials, the sub-agent's too; a turn with none has no count.
+        conv = self.build(lines)
+        dividers = [item for item in conv if item["kind"] == "turn"]
+        self.assertEqual([item.get("denied") for item in dividers], [4, None])
+        # The task record's count (the CLI's permission_denials) when higher.
+        tasks = [{"task_id": "11111111-a", "denials": 6}, {"task_id": "22222222-b", "denials": 1}]
+        conv = self.build(lines, tasks)
+        self.assertEqual([item.get("denied") for item in conv if item["kind"] == "turn"], [6, 1])
+        # A latest task with no divider in the window gets its record's count.
+        latest = {"task_id": "33333333-c", "started_at": _utc(12, 2, 0), "finished_at": _utc(12, 3, 0), "denials": 2}
+        conv = self.build(lines, [latest], latest, "Done")
+        self.assertEqual([item.get("denied") for item in conv if item["kind"] == "turn"], [4, None, 2])
+        # A sub-agent's own activity list marks its denials the same way.
+        self.assertEqual(P._mark_denials([
+            '[12:00:04] [toolu_01] [tool_use] Bash({"command": "rm -rf build"})',
+            "[12:00:04] [toolu_01] [tool_result ERR] Claude requested permissions to write to build, but you haven't granted it yet."]),
+            ['[12:00:04] [toolu_01] [denied] Bash({"command": "rm -rf build"}) — Claude requested permissions to write '
+             "to build, but you haven't granted it yet."])
+        # A call logged both ways (a dedicated line and its refused result) is one line and counts once.
+        both = ["[12:00:00] [send 11111111-a] Ship it",
+                '[12:00:01] [T-1] [tool_use] Bash({"command": "git push"})',
+                "[12:00:01] [T-1] [tool_result ERR] This command requires approval",
+                '[12:00:01] [T-1] [denied] Bash({"command": "git push"}) — blocked by policy',
+                "[12:00:02] [denied] Write({\"file_path\": \"c.py\"})"]
+        self.assertEqual(P.own_logs(P._entries("\n".join(both))), [
+            '[12:00:01] [T-1] [denied] Bash({"command": "git push"}) — blocked by policy',
+            "[12:00:02] [denied] Write({\"file_path\": \"c.py\"})"])
+        self.assertEqual(self.build(both)[0]["denied"], 2)
+        # The summary keeps the record's count only.
+        reader = {"_av_task_summary": lambda data: {"task_id": data.get("task_id")}}
+        summary = P.summarize_task({"task_id": "t", "status": "done", "result": {"permission_denials": [
+            {"tool_name": "Bash", "tool_input": {"command": "x"}, "tool_use_id": "toolu_1"}] * 3}}, "t.json", reader)
+        self.assertEqual(summary["denials"], 3)
+        self.assertNotIn("denials", P.summarize_task({"task_id": "t", "status": "done", "result": {
+            "permission_denials": []}}, "t.json", reader))
 
 
 if __name__ == "__main__":
