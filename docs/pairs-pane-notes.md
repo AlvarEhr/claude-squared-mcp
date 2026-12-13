@@ -532,8 +532,14 @@ send (the task ends `stopped`). Both are refused once delivery has started.
 ## Denied tool calls (0.4.1)
 
 What main.log and the task records carry today (2026-12-13, CLI 2.1.33x):
-- **main.log** has no dedicated line. A denial is `[HH:MM:SS] [T-n]
-  [tool_result ERR] <refusal>` (optionally with `[sub-agent #N]` after the
+- **main.log, server 0.27+ (Claude pairs):** one line per denied call,
+  written just before the turn's `=== TURN … ===` line:
+  `[HH:MM:SS] [T-N] [denied] Tool({input, first 120 chars})[ — reason: <first 160 chars>]`.
+  `[T-N] ` is absent when the call wasn't logged, and ` — reason: …` when the
+  CLI gave no error text. The input is cut as on that call's `[tool_use]`
+  line.
+- **main.log, older servers and Codex:** no dedicated line. A denial is
+  `[HH:MM:SS] [T-n] [tool_result ERR] <refusal>` (optionally with `[sub-agent #N]` after the
   stamp), cut at 120 chars. The common refusals in the last 4 MB of every
   log were "This command requires approval", "… contains multiple
   operations. The following part(s) require(s) approval", "… changes
@@ -550,12 +556,13 @@ What main.log and the task records carry today (2026-12-13, CLI 2.1.33x):
 Recognition lives in one block in `read_pairs.py`, above `TOOL_CALL`:
 `DENIED_LINE` and `DENIED_BODY` (a dedicated line: tag, call, reason),
 `DENIED_RESULT` and `DENIED_REASON` (today's refusal phrases), all read by
-`denial()`. A dedicated server line is meant to need changes to
-`DENIED_LINE`/`DENIED_BODY` only. `[T-n] [denied] Tool(args) — reason`
-already matches. `_mark_denials` rewrites each denied call to that canonical
-line and drops the `tool_use` line it answered, so a call shows once in
-Tool activity. A dedicated line written in addition to the ERR result must
-carry the same `[T-n]` tag, or it is counted twice.
+`denial()`. `DENIED_BODY` strips the server's `reason: ` prefix.
+`_mark_denials` rewrites each denied call as the canonical
+`[T-n] [denied] Tool(args) — reason` and drops the `tool_use` line it
+answered. The server's line comes at turn end, after the call's refused
+result with the same `[T-N]`, so the two merge into one entry at the call's
+own place, counted once. An untagged server line (a call that wasn't logged)
+is its own entry and counts once.
 
 The divider's `denied` is the number of unique tags of the turn's own and
 sub-agent denials, or the record's `permission_denials` count when that is

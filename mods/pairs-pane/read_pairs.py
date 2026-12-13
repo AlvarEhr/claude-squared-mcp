@@ -656,8 +656,11 @@ LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async age
 # activity shows each as the canonical "[T-n] [denied] Tool(args) — reason"
 # (_mark_denials), which the pane parses; a turn's divider counts them by tag.
 # DENIED_LINE (groups: tag, body) and DENIED_BODY (groups: call, reason) read
-# a dedicated per-call line: point them at the server's format once it is
-# fixed. Today a denial is a "[T-n] [tool_result ERR]" whose text is a refusal
+# the server's dedicated per-call line (0.27+, Claude pairs; written just
+# before the turn's "=== TURN" line):
+#   [HH:MM:SS] [T-N] [denied] Tool({input, first 120 chars})[ — reason: <160>]
+# with "[T-N] " absent when the call wasn't logged. Without it (older servers,
+# Codex) a denial is a "[T-n] [tool_result ERR]" whose text is a refusal
 # from the permission system, a safety check or a PreToolUse hook (each
 # phrase shows within the 120 chars of a result the server logs).
 DENIED_LINE = re.compile(r"^(?:\[(T-\d+|toolu_\w+)\] )?\[denied\] ?(.*)$")
@@ -668,8 +671,9 @@ DENIED_REASON = re.compile(
     r"|changes directory before running a version-control command|after a cd in a compound command"
     r"|cannot be statically validated|auto mode classifier", re.IGNORECASE)
 TOOL_CALL = re.compile(r"^\[(T-\d+|toolu_\w+)\] \[tool_use\] ?(.*)$")
-# A DENIED_LINE body: "Tool(args)", then " — reason"; either may be missing.
-DENIED_BODY = re.compile(r"^(?:([\w.-]+\(.*?\))(?: — |$))?(.*)$", re.DOTALL)
+# A DENIED_LINE body: "Tool(args)", then " — reason: why" (the server's
+# form; a bare " — why" is the pane's canonical line); either may be missing.
+DENIED_BODY = re.compile(r"^(?:([\w.-]+\(.*?\))(?: — (?:reason: )?|$))?(.*)$", re.DOTALL)
 TASK_REF =re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]*)?$")  # not "untracked"
 TURN_END_LABELS = ("stopped", "failed", "self-woken turn stopped", "self-woken turn failed")
 
@@ -822,14 +826,18 @@ def _mark_denials(lines):
                 if said is None and out[at] is not None:
                     said = TOOL_CALL.match(_unlabelled(out[at])[1]).group(2)
                 out[at] = None
-            if tag in shown:  # the same call again: one line, with what each said
-                index, before, why = shown[tag]
-                out[index] = None
-                said, reason = said or before, reason or why
-            if tag:
-                shown[tag] = (len(out), said, reason)
+            merged = tag in shown
+            if merged:  # the same call again (the server's line comes at turn end): one
+                index, before, why, first = shown[tag]  # line, where the call was, with what each said
+                said, reason, prefix = said or before, reason or why, first
             line = prefix + (f"[{tag}] " if tag else "") + "[denied] " + " — ".join(
                 part for part in (said, reason) if part)
+            if merged:
+                out[index] = line
+                shown[tag] = (index, said, reason, prefix)
+                continue
+            if tag:
+                shown[tag] = (len(out), said, reason, prefix)
         out.append(line)
     return [line for line in out if line is not None]
 

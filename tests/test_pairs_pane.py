@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sqlite3
@@ -2018,6 +2019,27 @@ class ConversationTests(unittest.TestCase):
             '[12:00:01] [T-1] [denied] Bash({"command": "git push"}) — blocked by policy',
             "[12:00:02] [denied] Write({\"file_path\": \"c.py\"})"])
         self.assertEqual(self.build(both)[0]["denied"], 2)
+        # The server's line (0.27+): written just before the turn's end line, with
+        # " — reason: " when the CLI gave one and no tag when the call wasn't
+        # logged. It merges into the call's own place, its reason without "reason: ".
+        server = ["[12:00:00] [send 11111111-a] Ship it",
+                  '[12:00:01] [T-1] [tool_use] Bash({"command": "git push origin main"})',
+                  "[12:00:01] [T-1] [tool_result ERR] This command requires approval",
+                  '[12:00:02] [T-2] [tool_use] Read({"file_path": "a.py"})',
+                  "[12:00:02] [T-2] [tool_result] ok",
+                  '[12:00:09] [T-1] [denied] Bash({"command": "git push origin main"}) — reason: This command requires approval',
+                  '[12:00:09] [denied] Write({"file_path": "c.py"})',
+                  "[12:00:09] === TURN SUCCESS (9000ms) ==="]
+        forge = re.compile(r"^\[(\d\d:\d\d:\d\d)\] (?:\[(T-\d+)\] )?\[denied\] (\S+)\((.*?)\)(?: — reason: (.*))?$")
+        self.assertTrue(all(forge.match(line) for line in server[5:7]))  # the fixtures are in its exact form
+        self.assertEqual(P.own_logs(P._entries("\n".join(server))), [
+            '[12:00:01] [T-1] [denied] Bash({"command": "git push origin main"}) — This command requires approval',
+            '[12:00:02] [T-2] [tool_use] Read({"file_path": "a.py"})',
+            "[12:00:02] [T-2] [tool_result] ok",
+            '[12:00:09] [denied] Write({"file_path": "c.py"})'])
+        self.assertEqual(P.denial('[T-1] [denied] Bash({"command": "x"}) — reason: blocked'),
+                         ("T-1", 'Bash({"command": "x"})', "blocked"))
+        self.assertEqual(self.build(server)[0]["denied"], 2)
         # The summary keeps the record's count only.
         reader = {"_av_task_summary": lambda data: {"task_id": data.get("task_id")}}
         summary = P.summarize_task({"task_id": "t", "status": "done", "result": {"permission_denials": [
