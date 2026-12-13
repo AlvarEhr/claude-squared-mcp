@@ -68,7 +68,8 @@ export type TranscriptView = { pair: string; end: number | null; history: (numbe
   start?: number; size?: number
   // Latest only: the newest record's time of any kind, and the tool calls
   // since the newest message (the reader counts to 100: shown as 99+).
-  activity?: { at: string | null; tools: number } | null }
+  // `status`: the pair's, as its card has it (busy, stopped, crashed, …; null unknown).
+  activity?: { at: string | null; tools: number; status?: string | null } | null }
 // A pair card's send box and interrupt, by pair.
 export type ControlView = {
   composing?: boolean; draft?: string; sending?: boolean;

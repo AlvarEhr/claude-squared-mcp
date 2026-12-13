@@ -956,7 +956,7 @@ for (const surface of ['desktop', 'terminal'] as const) {
   test(`at Latest a freshness line tells tool calls since the newest message and the last activity (${surface})`, async ($, on) => {
     const clock = base(on)
     const at = '2026-10-26T20:30:00Z'
-    let activity: unknown = { at: '2026-10-26T20:37:00Z', tools: 7 }
+    let activity: unknown = { at: '2026-10-26T20:37:00Z', tools: 7, status: 'busy' }
     reader(on, request => request.transcript ? { transcript: { lines: [{ role: 'assistant', at, text: 'Running the suite' }],
       note: null, start: 50, end: 100, size: 100, older: request.transcript.end === null ? 50 : null, newer: false,
       activity: request.transcript.end === null ? activity : null } } : { rows: [row('scout', 'manager-session')] })
@@ -965,7 +965,7 @@ for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     await ui.press({ key: 'transcript-scout' })
     await clock.advance(1)
-    const FRESH = /^(working · |last activity )/
+    const FRESH = /tool calls? since|^last activity /
     const line = async () => (await ui.find({ type: 'Text', text: FRESH }))?.text
     const later = localTime('2026-10-26T20:37:00Z')
     expect(await line()).toBe(`working · 7 tool calls since · last activity ${later}`)
@@ -973,13 +973,26 @@ for (const surface of ['desktop', 'terminal'] as const) {
     // Above the newest message.
     const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
     expect(texts.indexOf(await line())).toBeLessThan(texts.indexOf('Running the suite'))
-    activity = { at: '2026-10-26T20:38:00Z', tools: 100 }
+    activity = { at: '2026-10-26T20:38:00Z', tools: 100, status: 'busy' }
     await clock.advance(5000)
     expect(await line()).toBe(`working · 99+ tool calls since · last activity ${localTime('2026-10-26T20:38:00Z')}`)
-    activity = { at, tools: 0 }
+    // Stopped or crashed after those calls: never "working".
+    activity = { at: '2026-10-26T20:37:00Z', tools: 7, status: 'stopped' }
+    await clock.advance(5000)
+    expect(await line()).toBe(`stopped · 7 tool calls since · last activity ${later}`)
+    activity = { at: '2026-10-26T20:37:00Z', tools: 7, status: 'crashed' }
+    await clock.advance(5000)
+    expect(await line()).toBe(`crashed · 7 tool calls since · last activity ${later}`)
+    // A status that says neither (idle, unknown, none): no word.
+    for (const status of ['idle', 'unknown', null]) {
+      activity = { at: '2026-10-26T20:37:00Z', tools: 7, status }
+      await clock.advance(5000)
+      expect(await line()).toBe(`7 tool calls since · last activity ${later}`)
+    }
+    activity = { at, tools: 0, status: 'busy' }
     await clock.advance(5000)
     expect(await line()).toBe(`last activity ${localTime(at)}`)
-    activity = { at: null, tools: 1 }
+    activity = { at: null, tools: 1, status: 'busy' }
     await clock.advance(5000)
     expect(await line()).toBe('working · 1 tool call since')
     activity = null

@@ -517,19 +517,24 @@ async function toggleMore($: EngineInterface, name: string, kind: 'reply' | 'log
 
 const PAGE = { loading: true, lines: [], note: null, older: null, newer: false, activity: null } as const
 
+// The Latest page's freshness line: "working · 7 tool calls since · last
+// activity 14:02", the time alone with no calls since; '' when unknown.
+// "working" only while the pair is busy: a stop or crash after those calls
+// says so, and a status that says neither (idle, unknown) gives no word.
+const ENDED = ['stopped', 'failed', 'crashed', 'orphaned']
+export function freshness(activity: { at: string | null; tools: number; status?: string | null }) {
+  const tools = activity.tools > 99 ? '99+ tool calls' : activity.tools === 1 ? '1 tool call' : `${activity.tools} tool calls`
+  const word = activity.status === 'busy' ? 'working · '
+    : activity.status && ENDED.includes(activity.status) ? `${activity.status} · ` : ''
+  const at = activity.at ? `last activity ${localTime(activity.at)}` : ''
+  return [activity.tools > 0 ? `${word}${tools} since` : '', at].filter(Boolean).join(' · ')
+}
+
 // The pane's scroll window is the engine's and outlives a redraw (on the
 // terminal it also follows an end it was at): a page opened from a card list
 // scrolled down kept that window, past the newest messages, which are drawn
 // first. A new page starts at the top; the 5 s follow at Latest leaves the
 // person's own scrolling alone.
-// The Latest page's freshness line: "working · 7 tool calls since · last
-// activity 14:02", the time alone with no calls since; '' when unknown.
-export function freshness(activity: { at: string | null; tools: number }) {
-  const tools = activity.tools > 99 ? '99+ tool calls' : activity.tools === 1 ? '1 tool call' : `${activity.tools} tool calls`
-  const at = activity.at ? `last activity ${localTime(activity.at)}` : ''
-  return [activity.tools > 0 ? `working · ${tools} since` : '', at].filter(Boolean).join(' · ')
-}
-
 async function toTop($: EngineInterface) {
   try { await $.ui.scroll({ in: PANE, to: 'start', block: 'start' }) } catch { /* no surface, or an older engine */ }
 }

@@ -641,25 +641,55 @@ class SnapshotTests(unittest.TestCase):
             {"type": "tool_use", "id": "toolu_6", "name": "Bash", "input": {}}]}}
         tail = self.tool_calls(7) + [blob, copy, {"type": "last-prompt", "lastPrompt": "x"},
                                      {"type": "api-request", "timestamp": "2026-12-13T10:06:30Z"}]
+        def fresh():
+            activity = P.transcript_page(self.home, "scout")["activity"]
+            return {"at": activity["at"], "tools": activity["tools"]}
+
         self.transcript([self.said("user", "Run it"), said] + tail)
         page = P.transcript_page(self.home, "scout")
-        self.assertEqual(page["activity"], {"at": "2026-12-13T10:06:30Z", "tools": 7})
+        self.assertEqual(fresh(), {"at": "2026-12-13T10:06:30Z", "tools": 7})
         # The request's "Tool loaded." row is the harness's, not the manager's, and does not stop the count.
         self.assertEqual([line["role"] for line in page["lines"]], ["user", "assistant", "notification"])
         # Nothing since the newest message: its own time, no calls.
         self.transcript([self.said("user", "Run it"), said])
-        self.assertEqual(P.transcript_page(self.home, "scout")["activity"], {"at": "2026-12-13T10:00:00Z", "tools": 0})
-        # Counted to the cap; an older page carries none.
+        self.assertEqual(fresh(), {"at": "2026-12-13T10:00:00Z", "tools": 0})
+        # Counted to the cap, and records past it are not parsed again; an older page carries none.
         self.transcript([said] + self.tool_calls(150))
-        page = P.transcript_page(self.home, "scout")
+        with patch.object(P, "_activity", wraps=P._activity) as parsed:
+            page = P.transcript_page(self.home, "scout")
         self.assertEqual(page["activity"]["tools"], P.TRANSCRIPT_TOOLS)
+        self.assertLessEqual(parsed.call_count, 2 * P.TRANSCRIPT_TOOLS)  # a call and its result each
         self.assertIsNone(P.transcript_page(self.home, "scout", page["end"])["activity"])
-        # An oversized tool call counts from its head and tail.
-        big = {"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "toolu_big", "name": "Write", "input": {"content": "z" * (100 * 1024)}}]},
-            "timestamp": "2026-12-13T10:09:00Z"}
-        self.transcript([said, big])
-        self.assertEqual(P.transcript_page(self.home, "scout")["activity"], {"at": "2026-12-13T10:09:00Z", "tools": 1})
+
+    def test_transcript_freshness_counts_an_oversized_call_in_the_clis_key_order(self):
+        # The CLI writes message keys as model, id, type, role, content
+        # (2026-12); keys between role and content must not hide the call.
+        said = dict(self.said("assistant", "Writing it."), timestamp="2026-12-13T10:00:00Z")
+        call = {"type": "tool_use", "id": "toolu_big", "name": "Write", "input": {"content": "z" * (100 * 1024)}}
+        orders = [{"model": "m", "id": "msg_1", "type": "message", "role": "assistant", "content": [call]},
+                  {"role": "assistant", "model": "m", "content": [call]},
+                  {"role": "assistant", "content": [call]}]
+        for message in orders:
+            self.transcript([said, {"parentUuid": "p", "isSidechain": False, "message": message, "type": "assistant",
+                                    "timestamp": "2026-12-13T10:09:00Z"}])
+            activity = P.transcript_page(self.home, "scout")["activity"]
+            self.assertEqual((activity["at"], activity["tools"]), ("2026-12-13T10:09:00Z", 1), list(message))
+        # An oversized reply that is text is a message, not a call.
+        self.transcript([said, {"message": {"model": "m", "role": "assistant", "content": [
+            {"type": "text", "text": "t" * (100 * 1024)}]}, "type": "assistant", "timestamp": "2026-12-13T10:09:00Z"}])
+        self.assertEqual(P.transcript_page(self.home, "scout")["activity"]["tools"], 0)
+
+    def test_transcript_freshness_carries_the_pairs_status(self):
+        # "working" is the pane's word only while the pair is busy: the
+        # snapshot's own status for the pair rides with the activity.
+        said = dict(self.said("assistant", "Running the suite now."), timestamp="2026-12-13T10:00:00Z")
+        self.transcript([said] + self.tool_calls(3))
+        self.assertEqual(P.transcript_page(self.home, "scout")["activity"]["status"], "idle")
+        self.activity(backend="claude")
+        self.assertEqual(P.transcript_page(self.home, "scout")["activity"]["status"], "busy")
+        with patch.object(P, "current_turn", side_effect=OSError("unreadable")):
+            activity = P.transcript_page(self.home, "scout")["activity"]
+        self.assertEqual((activity["tools"], activity["status"]), (3, None))
 
     def test_transcript_follows_the_registry_after_a_clear_and_a_cwd_move(self):
         # pair_clear rotates session_id; pair_update cwd moves the JSONL to the
@@ -1519,6 +1549,31 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(sorted(stamps), sorted(ident[:8] for ident in ids[:3]))
         self.assertEqual(P.task_stamps(self.pairs, "", [], P.Reads()), {})
 
+    def test_a_cached_summary_from_an_older_reader_is_read_again_for_its_denials(self):
+        ident = "1a2b3c4d-aaaa-bbbb-cccc-000000000001"
+        path = self.write(f"async/{ident}.json", {"task_id": ident, "pair_name": "scout", "status": "done",
+                                                  "started_at": "2026-12-09T09:59:00", "finished_at": "2026-12-09T10:01:00",
+                                                  "result": {"permission_denials": [{"tool_name": "Bash"}] * 2}})
+        stat = path.stat()
+        old = {"tasks": {path.name: {"mtime": str(stat.st_mtime_ns), "size": stat.st_size,
+                                     "summary": {"task_id": ident, "pair": "scout", "status": "done"}}}}
+        reader = {"_av_task_summary": lambda data: {"task_id": data["task_id"], "pair": data["pair_name"],
+                                                    "status": data["status"], "started_at": data.get("started_at"),
+                                                    "finished_at": data.get("finished_at")}}
+        reads, saved = P.Reads(), {}
+        self.assertEqual(P.task_by_id(self.pairs, ident, reads, reader, old, saved)["denials"], 2)
+        self.assertEqual(reads.files, 1)
+        # Its new summary then comes from the cache.
+        reads = P.Reads()
+        self.assertEqual(P.task_by_id(self.pairs, ident, reads, reader, saved, {})["denials"], 2)
+        self.assertEqual(reads.files, 0)
+        # task_stamps takes a held summary's own times, with no stat.
+        text = f"[10:00:00] [send {ident}] go"
+        reads = P.Reads()
+        stamps = P.task_stamps(self.pairs, text, [], reads, saved, {})
+        self.assertEqual(reads.stats, 0)
+        self.assertEqual(stamps["1a2b3c4d"]["finished_at"], "2026-12-09T10:01:00")
+
     def test_a_finished_compaction_is_no_missing_reply(self):
         self.write("async/compact.json", {"task_id": "compact", "pair_name": "scout", "status": "done",
             "message": "/compact (steering: keep the test notes)", "finished_at": self.started,
@@ -2110,8 +2165,9 @@ class ConversationTests(unittest.TestCase):
         summary = P.summarize_task({"task_id": "t", "status": "done", "result": {"permission_denials": [
             {"tool_name": "Bash", "tool_input": {"command": "x"}, "tool_use_id": "toolu_1"}] * 3}}, "t.json", reader)
         self.assertEqual(summary["denials"], 3)
-        self.assertNotIn("denials", P.summarize_task({"task_id": "t", "status": "done", "result": {
-            "permission_denials": []}}, "t.json", reader))
+        self.assertEqual(P.summarize_task({"task_id": "t", "status": "done", "result": {
+            "permission_denials": []}}, "t.json", reader)["denials"], 0)
+        self.assertEqual(P.summarize_task({"task_id": "t", "status": "failed"}, "t.json", reader)["denials"], 0)
 
 
     def test_send_divider_names_the_self_woken_turns_that_continued_it(self):
@@ -2176,6 +2232,77 @@ class ConversationTests(unittest.TestCase):
         window = dict(self.window(lines, mtime), born=datetime(2026, 12, 10, 0, 5).timestamp())
         conv = P.conversation(dict(window, text="[23:00:00] [text] Early\n[09:00:00] [text] Later\n"), [], None, None, _parse)
         self.assertEqual([item["date"] for item in conv], ["2026-12-10", "2026-12-10"])
+    def test_an_anchor_past_the_first_marker_or_before_the_log_began_dates_nothing(self):
+        # A task file rewritten later (pair_poll's continuation index) has an
+        # mtime days after its send: an anchor after the first DATE line's
+        # date, or after the log's last write with none, is dropped.
+        lines = ["[15:02:11] [send 11111111-a] One", "[15:05:00] [text] Looking.",
+                 '[15:05:01] [T-1] [tool_use] Read({})',
+                 "[02:00:00] === DATE 2026-12-10 ===", "[02:00:01] [send 22222222-b] Two"]
+        rewritten = {"11111111": datetime(2026, 12, 11, 15, 30).timestamp()}
+        conv = P.conversation(self.window(lines, datetime(2026, 12, 10, 2, 5).timestamp()), [], None, None, _parse,
+                              stamps=rewritten)
+        self.assertEqual([item["date"] for item in conv if item["kind"] == "turn"], ["2026-12-09", "2026-12-10"])
+        conv = P.conversation(self.window(lines[:3], datetime(2026, 12, 10, 16, 0).timestamp()), [], None, None, _parse,
+                              stamps=rewritten)
+        self.assertEqual(conv[0]["date"], "2026-12-10")
+        # A record anchor before the log's creation date dates nothing either.
+        utc = lambda day, h, m: datetime(2026, 12, day, h, m).astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+        task = {"task_id": "11111111-a", "started_at": utc(8, 15, 0), "finished_at": utc(8, 15, 10)}
+        window = dict(self.window(lines[:3], datetime(2026, 12, 10, 16, 0).timestamp()),
+                      born=datetime(2026, 12, 9, 0, 5).timestamp())
+        self.assertEqual(P.conversation(window, [task], None, None, _parse)[0]["date"], "2026-12-10")
+        # A summary the reader already holds dates it by its own times, not the file's mtime.
+        held = {"11111111": {"task_id": "11111111-a", "started_at": utc(9, 15, 0), "finished_at": utc(9, 15, 10)}}
+        conv = P.conversation(self.window(lines[:3], datetime(2026, 12, 10, 16, 0).timestamp()), [], None, None, _parse,
+                              stamps=held)
+        self.assertEqual(conv[0]["date"], "2026-12-09")
+
+    def test_refusals_match_the_clis_words_at_the_start_and_an_interrupt_is_no_denial(self):
+        lines = ["[12:00:00] [send 11111111-a] Run it",
+                 '[12:00:01] [T-1] [tool_use] Bash({"command": "pytest"})',
+                 "[12:00:02] [T-1] [tool_result ERR] exit 1 FAILED test_gate: the deploy requires approval from the owner",
+                 '[12:00:03] [T-2] [tool_use] Bash({"command": "gh pr merge"})',
+                 "[12:00:04] [T-2] [tool_result ERR] Exit code 1 / auto mode classifier said no in the fixture",
+                 '[12:00:05] [T-3] [tool_use] Edit({"file_path": "a.py"})',
+                 "[12:00:06] [T-3] [tool_result ERR] The user doesn't want to proceed with this tool use. The tool use was rejected",
+                 "[12:00:07] === TURN ERROR_DURING_EXECUTION (7000ms) ===",
+                 "[12:01:00] [send 22222222-b] Go on",
+                 '[12:01:01] [T-4] [tool_use] Edit({"file_path": "b.py"})',
+                 "[12:01:02] [T-4] [tool_result ERR] The user doesn't want to proceed with this tool use. The tool use was rejected",
+                 '[12:01:03] [T-5] [tool_use] Read({"file_path": "b.py"})',
+                 "[12:01:04] === TURN SUCCESS (4000ms) ==="]
+        logs = P.own_logs(P._entries("\n".join(lines)))
+        self.assertFalse(any("[denied]" in line for line in logs[:6]), logs)
+        self.assertEqual(sum("[denied]" in line for line in logs), 1)
+        self.assertIn("[T-4] [denied] Edit", "".join(logs))
+        conv = self.build(lines)
+        self.assertEqual([item.get("denied") for item in conv if item["kind"] == "turn"], [None, 1])
+        # A record saying the second turn was stopped makes its refusal an interrupt too.
+        conv = self.build(lines, [{"task_id": "22222222-b", "status": "stopped", "outcome": "stopped"}])
+        self.assertEqual([item.get("denied") for item in conv if item["kind"] == "turn"], [None, None])
+        # The CLI's refusal forms, whole or as the start of the result.
+        for text in ("This command requires approval",
+                     "This Bash command contains multiple operations. The following part requires approval: cd x",
+                     "Claude requested permissions to read from x, but you haven't granted it yet.",
+                     "Permission for this action was denied by the Claude Code auto mode classifier.",
+                     "PreToolUse:Bash hook error: guard: refused",
+                     "A variable in this command can't be checked before it runs",
+                     "grep reads a file by a relative path after a cd in a compound command; which"):
+            self.assertIsNotNone(P.denial(f"[T-9] [tool_result ERR] {text}"), text)
+        for text in ("exit 1 This command requires approval", "File does not exist.",
+                     "Get-ChildItem : Access to the path is denied."):
+            self.assertIsNone(P.denial(f"[T-9] [tool_result ERR] {text}"), text)
+
+    def test_latest_reply_drops_an_earlier_folded_reply_holding_its_words(self):
+        # The task's reply was folded at an earlier result; a tool call and a
+        # phantom result followed with no reply: that folded reply is the copy.
+        lines = ["[10:00:00] [send 11111111-a] Go", "[10:00:01] [text] All done here.",
+                 "[10:00:02] === TURN SUCCESS (2000ms) ===", '[10:00:03] [T-1] [tool_use] Read({})',
+                 "[10:00:04] === SESSION INIT (model=m, tools=1) ===", "[10:00:04] === TURN SUCCESS (9ms) ==="]
+        latest = {"task_id": "11111111-a", "finished_at": _utc(10, 0, 5)}
+        conv = self.build(lines, [latest], latest, "All done here.")
+        self.assertEqual([(item["kind"], item.get("latest")) for item in conv], [("turn", None), ("send", None), ("reply", True)])
 
 if __name__ == "__main__":
     unittest.main()

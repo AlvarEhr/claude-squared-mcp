@@ -173,8 +173,14 @@ a peer message (0.4.1; before, the newest reply showed twice, the copy
 undated). A Latest page also returns `activity: {at, tools}`: the newest
 timestamp of any record read for the page, and the tool calls (capped at 100;
 the mod shows 99+) newer than its newest message, with no extra reads. Older
-pages return null. The mod draws `working · N tool calls since · last
-activity HH:MM` above the newest message. The 2026-12-13 "transcript is
+pages return null. `activity.status` comes from `current_turn` (the
+snapshot's own status for one pair), which adds about 0.2 s to a Latest read.
+The mod draws `working · N tool calls since · last activity HH:MM` above the
+newest message only while the pair is busy. A stopped, failed, crashed or
+orphaned pair shows that word instead, and an idle or unknown one shows no
+word. `_activity` stops parsing once the newest message is passed or the
+count is at its cap. A tool call is recognised by the first `"content":`
+after the assistant `role`; real rows put `"model"` and `"id"` before `role`. The 2026-12-13 "transcript is
 stale" report found the paths current (registry read on every request,
 correct after `pair_clear` and a cwd move) and no partial-line loss. What
 looked stale was a busy pair's tool-only stretch past its newest message,
@@ -555,7 +561,9 @@ What main.log and the task records carry today (2026-12-13, CLI 2.1.33x):
 
 Recognition lives in one block in `read_pairs.py`, above `TOOL_CALL`:
 `DENIED_LINE` and `DENIED_BODY` (a dedicated line: tag, call, reason),
-`DENIED_RESULT` and `DENIED_REASON` (today's refusal phrases), all read by
+`DENIED_RESULT` and `DENIED_REASON` (today's refusal forms, matched only at
+the start of the result in the CLI's own words, so a command's own error,
+which starts "exit N", can't match), all read by
 `denial()`. `DENIED_BODY` strips the server's `reason: ` prefix.
 `_mark_denials` rewrites each denied call as the canonical
 `[T-n] [denied] Tool(args) — reason` and drops the `tool_use` line it
@@ -563,6 +571,13 @@ answered. The server's line comes at turn end, after the call's refused
 result with the same `[T-N]`, so the two merge into one entry at the call's
 own place, counted once. An untagged server line (a call that wasn't logged)
 is its own entry and counts once.
+
+"The user doesn't want to proceed with this tool use" is the CLI's interrupt
+text when the turn then ends `TURN ERROR_DURING_EXECUTION` or `STOPPED` (about
+25 of 40 real cases), so there it isn't a denial: Tool activity shows it as a
+plain failed result. A 2026-12-13 scan of 10,118 real `[tool_result ERR]`
+lines found no ordinary-error false positive for the refusal forms, and four
+more CLI forms, which are now included.
 
 The divider's `denied` is the number of unique tags of the turn's own and
 sub-agent denials, or the record's `permission_denials` count when that is
@@ -608,8 +623,11 @@ unconfirmed.
   are inferred backward and carried forward from each anchor, and where the
   two disagree the day changes at the longest pause. The log's creation time
   (`st_birthtime`, or `st_ctime` on Windows, when not later than the mtime)
-  is a lower bound. A turn is still dated a day late only if its file was
-  last rewritten 24–36 h after the send. Checked on a real log: six turns
+  is a lower bound. Any anchor after the first DATE marker's date (or the
+  log mtime's date) or before the log's creation date is dropped. The server
+  now rewrites finished sends' records from pair_poll (`continuation_index`),
+  so a summary already held is dated by its own `started_at`/`finished_at`,
+  and the stat is only the fallback. Checked on a real log: six turns
   from 12-11 shown as 12-13 now read 12-11.
 - **Latest reply outside the recent scan.** The activity file names the
   latest task only through `window_turns`, and the registry not at all. The
