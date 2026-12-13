@@ -947,8 +947,10 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
         # By priority — the latest <summary> reply, the first of the run
         # (the pair's first words once its work was in: the likely report),
         # then the newest — at most OUTCOME_TURNS_CAP, shown oldest first.
+        # The chain's latest ended turn is always a candidate, so a run that
+        # is empty (every turn launched more) still shows where it got to.
         picked = []
-        for t in (reports[-1:] + run[:1] + run[::-1]) or ended[-1:]:
+        for t in reports[-1:] + run[:1] + run[::-1] + ended[-1:]:
             if t not in picked and len(picked) < OUTCOME_TURNS_CAP:
                 picked.append(t)
         final = [t for t in ended if t in picked]
