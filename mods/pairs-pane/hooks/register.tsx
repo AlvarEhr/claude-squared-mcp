@@ -209,6 +209,11 @@ export function dividerLine(item: ConvItem, today = localDay()): string {
     ? ['self-woken', when, item.continues ? `continues send ${item.continues}` : '']
     : item.start === 'compaction' ? ['compaction', when]
     : ['turn', when, item.task ? `send ${item.task}` : '']
+  // The self-woken turns that went on with this send: its report may be there.
+  const continued = Array.isArray(item.continued) ? item.continued.filter(id => typeof id === 'string' && id) : []
+  const more = typeof item.continued_count === 'number' ? Math.max(item.continued_count, continued.length) : continued.length
+  if (more === 1) parts.push(`continued in self-woken ${continued[0]}`)
+  else if (more > 1) parts.push(`continued in ${more} self-woken turns`)
   // Denied tool calls in the turn (reader 0.4.1: logged, or the task record's count).
   if (typeof item.denied === 'number' && item.denied > 0) parts.push(`${item.denied} blocked`)
   return `── ${parts.filter(Boolean).join(' · ')} ──`

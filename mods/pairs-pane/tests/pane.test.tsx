@@ -2256,3 +2256,39 @@ test('mid-turn text shows under All; a turn with denied calls says how many on i
     await ui.unmount()
   }
 })
+
+test('a send continued by self-woken turns says so on its divider, on desktop and terminal', async ($, on) => {
+  const send = { kind: 'turn', turn: 1, at: '12:00:00', date: '2026-12-11', text: null, start: 'send', task: '8288a030' } as const
+  expect(dividerLine({ ...send, continued: ['1a2b3c4d'] }, '2026-12-11'))
+    .toBe('── turn · 12:00 · send 8288a030 · continued in self-woken 1a2b3c4d ──')
+  expect(dividerLine({ ...send, continued: ['1a2b3c4d', '5e6f7a8b'] }, '2026-12-11'))
+    .toBe('── turn · 12:00 · send 8288a030 · continued in 2 self-woken turns ──')
+  expect(dividerLine({ ...send, continued: ['1a2b3c4d', '5e6f7a8b', '9c0d1e2f'], continued_count: 5, denied: 1 }, '2026-12-11'))
+    .toBe('── turn · 12:00 · send 8288a030 · continued in 5 self-woken turns · 1 blocked ──')
+  expect(dividerLine({ ...send, continued: [] }, '2026-12-11')).toBe('── turn · 12:00 · send 8288a030 ──')
+  const clock = base(on)
+  const conversation = [
+    { kind: 'turn', turn: 1, at: '12:00:00', date: TODAY, text: null, start: 'send', task: '8288a030', continued: ['1a2b3c4d'] },
+    { kind: 'send', turn: 1, at: '12:00:00', date: TODAY, text: 'Review the branch' },
+    { kind: 'reply', turn: 1, at: '12:00:30', date: TODAY, text: 'Waiting on the sweeps.', latest: false },
+    { kind: 'turn', turn: 2, at: '12:10:00', date: TODAY, text: null, start: 'self_woken', task: '1a2b3c4d', continues: '8288a030' },
+    { kind: 'reply', turn: 2, at: '12:10:30', date: TODAY, text: null, latest: true },
+  ]
+  reader(on, () => ({ rows: [talker('scout', { conversation, reply: 'The review: ship it.' })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(texts).toContain('── turn · 12:00 · send 8288a030 · continued in self-woken 1a2b3c4d ──')
+    expect(texts).toContain('── self-woken · 12:10 · continues send 8288a030 ──')
+    // Messages keeps the send's turn, and its divider says where it went on.
+    await ui.press({ key: 'conv-messages-scout' })
+    expect(JSON.stringify(await ui.find({ key: 'row-scout' }))).toContain('continued in self-woken 1a2b3c4d')
+    await ui.press({ key: 'conv-all-scout' })
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})

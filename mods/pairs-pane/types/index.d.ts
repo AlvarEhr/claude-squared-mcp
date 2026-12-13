@@ -29,6 +29,9 @@ export type ConvItem = {
   latest?: boolean; truncated?: boolean; compaction?: boolean;
   // On a divider: the turn's denied tool calls (logged, or the task record's count when higher).
   denied?: number;
+  // On a send's divider: the self-woken turns that continued it (8-char task ids, at most 3) and,
+  // past 3, how many in all.
+  continued?: string[]; continued_count?: number;
   to?: string; tag?: string; label?: string;
 }
 export type ConvFilter = 'all' | 'messages'

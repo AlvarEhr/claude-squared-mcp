@@ -20,6 +20,11 @@ All notable changes to this project are documented here. Format follows
     - A Codex thread made since the state database's last checkpoint is
       found.
     - Opening it or paging scrolls to the newest message.
+  - Turns written before the log's first DATE line are dated from their task
+    records or task files, not a day late.
+  - A card whose latest task is older than the reader's recent scan finds it
+    through the log's `[send]` line instead of saying "Latest reply
+    unavailable".
 
 ### Added
 
@@ -27,6 +32,9 @@ All notable changes to this project are documented here. Format follows
   - Tool activity shows denied calls (commands needing approval, auto-mode
     or hook blocks) as red **denied** entries with their command, and the
     turn's divider says **n blocked**.
+  - A send's turn divider says **continued in self-woken X** when
+    self-woken turns carried its work on, so a report that came later isn't
+    missed.
   - The Transcript at Latest says how many tool calls the pair has made
     since its newest message and when it was last active.
 

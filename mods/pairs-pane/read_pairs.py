@@ -50,6 +50,7 @@ class Reads:
         self.task_discovery_limited = False
         self.heads = 0
         self.log_bytes = 0  # main.log windows (log_window), outside BYTE_BUDGET
+        self.stats = 0  # task files stat-ed for a date only (task_stamps), never opened
 
     def json(self, path, limit=JSON_LIMIT):
         path = Path(path)
@@ -230,6 +231,91 @@ def task_summaries(pairs, names, references, reader, reads, now, cache, show_all
         if show_all or summary.get("pair") in names:
             summaries.append(summary)
     return summaries, {"tasks": saved}
+
+
+def task_by_id(pairs, task_id, reads, reader, cache, saved, budget=None):
+    """One task's summary by its full id: the previous refresh's cached
+    summary while the file's size and mtime still match (a stat, no read),
+    else one bounded read, cached for the next refresh. None when the id is
+    unsafe, the file is missing or unreadable, or ``budget`` (a file count)
+    is spent."""
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        return None
+    path = pairs / "async" / (task_id + ".json")
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    previous = cache.get("tasks", {}) if isinstance(cache, dict) else {}
+    old = previous.get(path.name) if isinstance(previous, dict) else None
+    if (isinstance(old, dict) and old.get("mtime") == str(stat.st_mtime_ns) and old.get("size") == stat.st_size
+            and isinstance(old.get("summary"), dict)):
+        summary = old["summary"]
+    else:
+        if budget is not None and reads.files >= budget:
+            reads.budget_limited = True
+            return None
+        data = reads.json(path, TASK_LIMIT)
+        if not isinstance(data, dict):
+            return None
+        summary = summarize_task(data, path.name, reader)
+    item = {"mtime": str(stat.st_mtime_ns), "size": stat.st_size, "summary": summary}
+    if len(json.dumps(saved).encode("utf-8")) + len(json.dumps(item).encode("utf-8")) < 256 * 1024:
+        saved.setdefault("tasks", {})[path.name] = item
+    return summary
+
+
+# The full task id of a [send] line ("[HH:MM:SS] [send <uuid>] …").
+SEND_FULL_ID = re.compile(r"^(?:\[[^\]\n]{0,40}\] )?\[send ([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\]", re.M)
+LOGGED_TASKS = 2  # the newest sends a log window names, looked up when the task scan missed them
+
+
+def logged_tasks(pairs, name, text, known, reads, reader, cache, saved):
+    """The newest LOGGED_TASKS sends that ``text`` (a main.log window) names
+    in full and ``known`` lacks: their task files are older than the recent
+    scan's window (a pair idle for hours, or busy after a long gap), yet the
+    newest finished one is the card's latest reply. At most LOGGED_TASKS
+    bounded reads per row, none while the cached summaries still match."""
+    have = {task.get("task_id") for task in known}
+    ids = []
+    for ident in reversed(SEND_FULL_ID.findall(text or "")):
+        if ident not in ids:
+            ids.append(ident)
+        if len(ids) >= LOGGED_TASKS:
+            break
+    found = []
+    for ident in ids:
+        if ident in have:
+            continue
+        summary = task_by_id(pairs, ident, reads, reader, cache, saved, FILE_BUDGET - 32)
+        if summary is not None and summary.get("pair") == name and summary.get("task_id") == ident:
+            found.append(summary)
+    return found
+
+
+DATE_LINE = re.compile(r"^(?:\[[^\]\n]*\] ?)?=== DATE \d{4}-\d\d-\d\d ===", re.M)
+STAMPED_TASKS = 8  # task files stat-ed per expanded row to date the turns before a log's first DATE line
+
+
+def task_stamps(pairs, text, known, reads):
+    """{task id[:8]: the task file's mtime} for the newest STAMPED_TASKS
+    sends named in full before the window's first DATE line (where dates are
+    inferred) whose task the summaries lack: one stat each, no open. The
+    mtime is the task's last write, at or after its finish (_stamp_anchor)."""
+    marker = DATE_LINE.search(text or "")
+    have = {task["task_id"][:8] for task in known if isinstance(task.get("task_id"), str)}
+    stamps = {}
+    for ident in reversed(SEND_FULL_ID.findall((text or "")[:marker.start() if marker else None])):
+        if ident[:8] in have or ident[:8] in stamps:
+            continue
+        if len(stamps) >= STAMPED_TASKS:
+            break
+        reads.stats += 1
+        try:
+            stamps[ident[:8]] = (pairs / "async" / (ident + ".json")).stat().st_mtime
+        except OSError:
+            stamps[ident[:8]] = None
+    return {key: value for key, value in stamps.items() if value is not None}
 
 
 def summarize_task(data, filename, reader):
@@ -591,6 +677,7 @@ LOG_TURNS = 6
 # 30 ms per 256 KiB, so a capped refresh stays well inside the reader timeout.
 LOG_TOTAL = 3 * 1024 * 1024
 CONV_ITEMS = 80
+CONTINUED_LIST = 3  # a send divider's self-woken continuations listed; a count beyond
 CONV_TEXT = 2000
 LOG_LINES = 60
 LOG_LINE_CHARS = 4000
@@ -689,7 +776,11 @@ def log_window(path, reads=None, limit=None):
     try:
         with path.open("rb") as stream:
             size = position = stream.seek(0, 2)
-            mtime = os.fstat(stream.fileno()).st_mtime
+            stat = os.fstat(stream.fileno())
+            mtime = stat.st_mtime
+            # Its creation time: st_birthtime where the platform has it, else
+            # st_ctime on Windows (elsewhere st_ctime is the last change).
+            born = getattr(stat, "st_birthtime", None) or (stat.st_ctime if os.name == "nt" else None)
             while position > 0 and size - position < most:
                 at = max(0, position - LOG_CHUNK, size - most)
                 stream.seek(at)
@@ -707,8 +798,8 @@ def log_window(path, reads=None, limit=None):
     if position > 0:
         cut = text.find("\n")
         text = text[cut + 1:] if cut >= 0 else ""
-    return {"text": text, "mtime": mtime, "start": position, "size": size, "read": len(data), "chunks": chunks,
-            "capped": capped}
+    return {"text": text, "mtime": mtime, "born": born, "start": position, "size": size, "read": len(data),
+            "chunks": chunks, "capped": capped}
 
 
 def _clean(line):
@@ -849,11 +940,14 @@ def _valid_date(text):
         return None
 
 
-def _assign_dates(rows, mtime):
+def _assign_dates(rows, mtime, born=None):
     """Each row's local date: set by a DATE marker (or a dated stamp/marker),
     carried forward with a day added on a > 12 h backward clock jump; rows
     before the first one are inferred backward from it, or from the log's
-    mtime when there is none (a > 12 h forward jump = the day before)."""
+    mtime when there is none (a > 12 h forward jump = the day before).
+    Before the first marker (_anchored_dates) a row's ``anchor``, its turn's
+    date from the task record, is a reference too, and ``born`` (the log's
+    creation date, when known) is the earliest date inferred."""
     first = next((index for index, row in enumerate(rows) if row["set"]), None)
     if first is not None:
         current, previous, marker = None, None, False
@@ -879,12 +973,46 @@ def _assign_dates(rows, mtime):
     else:
         local = datetime.fromtimestamp(mtime)
         date, following, end = local.date(), local.hour * 3600 + local.minute * 60 + local.second, len(rows)
-    for row in reversed(rows[:end]):
-        if row["secs"] is not None:
+    _anchored_dates(rows[:end], date, following, born)
+
+
+def _anchored_dates(rows, date, following, born):
+    """Dates for the rows before the first marker, which have no written date:
+    inferred backward from the marker (``date``, ``following``: its date and
+    the time of the first row on it) or the log's mtime, restarting at each
+    anchored row. After an anchor the date is also carried forward from it;
+    where the two disagree a day went by unlogged in between, and it is
+    placed at the longest pause between rows there."""
+    back = []
+    for row in reversed(rows):
+        if row.get("anchor"):
+            date, following = row["anchor"], row["secs"]
+        elif row["secs"] is not None:
             if following is not None and row["secs"] > following + HALF_DAY:
                 date -= timedelta(days=1)
             following = row["secs"]
-        row["date"] = date
+        back.append(date)
+    back.reverse()
+    current, previous, segment = None, None, []
+    for index, row in enumerate(rows + [None]):
+        if row is None or row.get("anchor"):
+            if segment and any(forward != back[at] for at, forward, _ in segment):
+                # Before the longest pause: carried forward; from it on: inferred backward.
+                pause = max(range(len(segment)), key=lambda n: segment[n][2])
+                for n, (at, forward, _) in enumerate(segment):
+                    back[at] = forward if n < pause else back[at]
+            if row is None:
+                break
+            current, previous, segment = row["anchor"], row["secs"], []
+        elif current is not None:
+            gap = (row["secs"] - previous) % 86400 if row["secs"] is not None and previous is not None else 0
+            if row["secs"] is not None and previous is not None and row["secs"] < previous - HALF_DAY:
+                current += timedelta(days=1)
+            segment.append((index, current, gap))
+            if row["secs"] is not None:
+                previous = row["secs"]
+    for row, date in zip(rows, back):
+        row["date"] = max(date, born) if born is not None and not row.get("anchor") else date
 
 
 def _norm(text):
@@ -920,18 +1048,60 @@ def _local_stamp(value, parse):
     return at.strftime("%H:%M:%S"), at.date()
 
 
+def _anchor(task, secs, parse):
+    """The local date on which a divider stamped ``secs`` (seconds into its
+    day) falls inside its task's run (started_at to finished_at, or now when
+    still running, a minute's slack each side), or None when no single date
+    fits or the record lacks the times."""
+    start = parse(task.get("started_at")) if task and secs is not None else None
+    if start is None:
+        return None
+    end = parse(task.get("finished_at")) if task.get("finished_at") else datetime.now(timezone.utc)
+    if end is None or end < start:
+        return None
+    start, end = start.astimezone() - timedelta(minutes=1), end.astimezone() + timedelta(minutes=1)
+    fits, day = [], start.date()
+    while day <= end.date() and len(fits) < 2:
+        at = (datetime.combine(day, datetime.min.time()) + timedelta(seconds=secs)).astimezone()
+        if start <= at <= end:
+            fits.append(day)
+        day += timedelta(days=1)
+    return fits[0] if len(fits) == 1 else None
+
+
+def _stamp_anchor(secs, mtime):
+    """The local date of a [send] divider stamped ``secs`` into its day whose
+    task file was last written at ``mtime`` (epoch). The send was written
+    before its task's last write and, for a turn, within 12 h of it: of the
+    mtime's date and the day before, the one date that puts the stamp in
+    [mtime - 12 h, mtime + 1 min] (the two candidates are 24 h apart, so at
+    most one fits). None when neither fits (a file rewritten long after)."""
+    if secs is None or mtime is None:
+        return None
+    last = datetime.fromtimestamp(mtime)
+    for day in (last.date(), last.date() - timedelta(days=1)):
+        at = datetime.combine(day, datetime.min.time()) + timedelta(seconds=secs)
+        if last - timedelta(seconds=HALF_DAY) <= at <= last + timedelta(minutes=1):
+            return day
+    return None
+
+
 def _divider_task(raw):
     """A divider's task: the id's first 8 chars, None for "untracked" etc."""
     return raw[:8] if TASK_REF.match(raw or "") else None
 
 
-def conversation(window, tasks, latest, reply, parse, entries=None):
+def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None):
     """The 0.4.0 Details conversation (oldest first, ≤ CONV_ITEMS) from one
     log window (``entries``: its _entries, when already split) plus the
     latest finished task (``latest``, its ``reply``). An unreadable log
     still yields the latest reply item."""
     if entries is None:
         entries = _entries(window["text"]) if window else []
+    by_prefix = {}
+    for task in tasks:
+        if isinstance(task.get("task_id"), str) and task["task_id"]:
+            by_prefix.setdefault(task["task_id"][:8], task)
     rows = []
     for parts in entries:
         stamp = STAMP.match(parts[0])
@@ -940,15 +1110,20 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
         dated = _valid_date(marker.group(1)) if marker else _valid_date(stamp.group(1)) if stamp else None
         if dated is None and DATED_MARK.match(rest):
             dated = _valid_date(DATED_MARK.match(rest).group(1))
+        # A divider naming a task the reader has: that task's run dates it.
+        named = CONV_SEND.match(rest) or CONV_WOKE.match(rest)
+        key = _divider_task(named.group(1)) if named and not dated else None
+        task = by_prefix.get(key) if key else None
+        anchor = _anchor(task, _secs(stamp), parse) if task else None
+        if anchor is None and key and not task and (stamps or {}).get(key) and CONV_SEND.match(rest):
+            anchor = _stamp_anchor(_secs(stamp), stamps[key])  # its task file's mtime (task_stamps)
         rows.append({"parts": parts, "rest": rest, "set": dated, "date": None,
                      "at": "{}:{}:{}".format(*stamp.groups()[1:]) if stamp else None,
-                     "secs": _secs(stamp)})
+                     "secs": _secs(stamp), "anchor": anchor})
     if rows:
-        _assign_dates(rows, window["mtime"])
-    by_prefix = {}
-    for task in tasks:
-        if isinstance(task.get("task_id"), str) and task["task_id"]:
-            by_prefix.setdefault(task["task_id"][:8], task)
+        born = window.get("born")  # a creation time after the last write is no bound (a copied file)
+        _assign_dates(rows, window["mtime"], datetime.fromtimestamp(born).date()
+                      if born and born <= window["mtime"] else None)
     groups = [[]]  # groups[n]: turn n's items; groups[n][0] is its divider for n > 0
     events = [[]]  # each turn's turn-end event items
     last_text, tool_after = None, False
@@ -1164,6 +1339,27 @@ def conversation(window, tasks, latest, reply, parse, entries=None):
                            and groups[n][0]["at"] and (groups[n][0]["date"], groups[n][0]["at"]) > finished),
                           len(groups))
             groups.insert(number, [divider, latest_item])
+    # A send's divider names the self-woken turns that continued it (its
+    # report may be there): self-woken dividers in the window, and self-woken
+    # task summaries the reader has, whose divider may be out of the window.
+    woken = {}
+    for group in groups[1:]:
+        head = group[0]
+        if head.get("start") == "self_woken" and head.get("continues") and head.get("task"):
+            woken.setdefault(head["continues"], {})[head["task"]] = f"{head['date'] or ''}T{head['at'] or ''}"
+    for task in tasks:
+        continues, ident = task.get("continues_task"), task.get("task_id")
+        if task.get("self_woken") and isinstance(continues, str) and continues and isinstance(ident, str) and ident:
+            at, day = _local_stamp(task.get("started_at"), parse)
+            woken.setdefault(continues[:8], {}).setdefault(ident[:8], f"{day.isoformat() if day else ''}T{at or ''}")
+    for group in groups[1:]:
+        head = group[0]
+        later = woken.get(head.get("task")) if head.get("start") == "send" and head.get("task") else None
+        if later:
+            ordered = sorted(later, key=lambda ident: (later[ident], ident))
+            head["continued"] = ordered[:CONTINUED_LIST]
+            if len(ordered) > CONTINUED_LIST:
+                head["continued_count"] = len(ordered)
     items, pinned = [], set()
     for number, group in enumerate(groups):
         holds_latest = any(entry is latest_item for entry in group)
@@ -1626,22 +1822,12 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
                     references.add(max(finished_turns, key=lambda item: str(item["ended_at"]))["task_id"])
         known_ids = {task.get("task_id") for task in tasks}
         for task_id in sorted(references - known_ids):
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
-                continue
             if len(tasks) >= TASK_BUDGET:
                 reads.budget_limited = True
                 break
-            data = reads.json(pairs / "async" / (task_id + ".json"), TASK_LIMIT)
-            if isinstance(data, dict):
-                summary = summarize_task(data, task_id + ".json", reader)
+            summary = task_by_id(pairs, task_id, reads, reader, cache, saved)
+            if summary is not None:
                 tasks.append(summary)
-                try:
-                    stat = (pairs / "async" / (task_id + ".json")).stat()
-                    item = {"mtime": str(stat.st_mtime_ns), "size": stat.st_size, "summary": summary}
-                    if len(json.dumps(saved).encode("utf-8")) + len(json.dumps(item).encode("utf-8")) < 256 * 1024:
-                        saved.setdefault("tasks", {})[task_id + ".json"] = item
-                except OSError:
-                    pass
         if any(reads.memo.get(path) is None and str(path) in reads.issues for path in paths + [meta]):
             if name in specs or nonregistry_work:
                 rows.append(compact_row(name, spec, waiting, skipped=True, busy=name in busy, undecided=True))
@@ -1698,25 +1884,33 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         detail = name in expanded and (not show_all or waiting or attention or view["verdict"] == "busy"
                                       or status in ("orphaned", "crashed")
                                       or (finished and (now - finished).total_seconds() <= RECENT_SECONDS))
-        details = task_detail(pairs, pair_tasks, reads, parse, view["window_turns"]) if detail else None
-        if details is not None:
-            if orphaned:
-                details.update(reply=None, outcome="orphaned", note=None)
+        window, capped = None, False
+        if detail:
             # 0.4.0: one bounded log read feeds the conversation, the pair's
             # own tool activity and the sub-agent list.
-            latest = latest_task(pair_tasks, parse)
-            if details.pop("_compaction", False) and latest is not None:
-                latest = dict(latest, compaction=True)
             window = log_window(pairs / "logs" / name / "main.log", reads, LOG_TOTAL - reads.log_bytes)
             capped = window is not None and window["capped"]
             if capped:
                 # This refresh's LOG_TOTAL is spent: no log, but the latest
                 # reply stays (a turn of its own, as for an unreadable log).
                 window = None
+            # 0.4.1: sends the window names whose task files the recent scan missed.
+            logged = logged_tasks(pairs, name, window["text"] if window else "", pair_tasks, reads, reader, cache, saved)
+            tasks.extend(logged)
+            pair_tasks += logged
+        details = task_detail(pairs, pair_tasks, reads, parse, view["window_turns"]) if detail else None
+        if details is not None:
+            if orphaned:
+                details.update(reply=None, outcome="orphaned", note=None)
+            latest = latest_task(pair_tasks, parse)
+            if details.pop("_compaction", False) and latest is not None:
+                latest = dict(latest, compaction=True)
             sends = [task["task_id"][:8] for task in pair_tasks if isinstance(task.get("task_id"), str)]
             entries = _entries(window["text"], sends) if window else []
             details["logs"] = own_logs(entries)
-            details["conversation"] = conversation(window, pair_tasks, latest, details.get("reply"), parse, entries)
+            stamps = task_stamps(pairs, window["text"], pair_tasks, reads) if window else {}
+            details["conversation"] = conversation(window, pair_tasks, latest, details.get("reply"), parse, entries,
+                                                   stamps)
             if capped:
                 details["note"] = "Collapse another expanded row to load these details."
             elif (spec.get("backend") or "claude") == "claude":
@@ -1760,7 +1954,8 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
             "budget_limited": reads.budget_limited,
             "notice": "Details skipped (budget); all known registry pairs are still listed." if reads.budget_limited else
                       "Some working/recent pair details are unavailable within the read limits." if any(r["partial"] for r in rows) else None,
-            "io": {"bytes": reads.bytes, "files": reads.files, "heads": reads.heads, "log_bytes": reads.log_bytes}}
+            "io": {"bytes": reads.bytes, "files": reads.files, "heads": reads.heads, "log_bytes": reads.log_bytes,
+                   "stats": reads.stats}}
 
 
 def current_turn(home, name, cache=None):

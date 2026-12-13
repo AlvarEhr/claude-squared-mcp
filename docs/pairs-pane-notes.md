@@ -583,3 +583,43 @@ causes found are fixed above (folded replies in multi-result turns,
 dividers cut by the trim). The rest of the symptom matches the **Messages**
 filter word for word: it is kept per pair until session end. That is
 unconfirmed.
+
+## Follow-ups (0.4.1)
+
+- **Continued sends.** A send divider gets `continued` (up to 3 self-woken
+  task prefixes, earliest first, plus `continued_count` beyond that). The
+  sources are self-woken dividers in the window whose `continues` matches,
+  and the self-woken summaries the reader already has whose `continues_task`
+  names the send, even when their divider is outside the window. No extra
+  reads. The mod adds `· continued in self-woken 1a2b3c4d`, or `· continued
+  in N self-woken turns`, so a manager sees that the send's report came
+  later. A self-woken divider counts only when its own summary is loaded:
+  its log line doesn't say what it continues.
+- **Dates before the first DATE line.** Backward inference from the marker
+  or mtime can't see a day change of under 12 h. A send or self-woken divider
+  whose task is in the summaries is anchored on the one local date where its
+  stamp fits between the record's `started_at` and `finished_at` (or now),
+  with a minute of slack. For up to 8 `[send <full id>]` dividers whose task
+  isn't summarized, newest first, one `stat` of `async/<id>.json` (no open;
+  counted as `io.stats`) gives the file's mtime. The send line is written
+  before the file's last write and within 12 h of it, so of the mtime's local
+  date and the day before, the anchor is the one that puts the stamp within
+  [mtime − 12 h, mtime + 1 min]; if neither fits, there is no anchor. Dates
+  are inferred backward and carried forward from each anchor, and where the
+  two disagree the day changes at the longest pause. The log's creation time
+  (`st_birthtime`, or `st_ctime` on Windows, when not later than the mtime)
+  is a lower bound. A turn is still dated a day late only if its file was
+  last rewritten 24–36 h after the send. Checked on a real log: six turns
+  from 12-11 shown as 12-13 now read 12-11.
+- **Latest reply outside the recent scan.** The activity file names the
+  latest task only through `window_turns`, and the registry not at all. The
+  main.log window names every send in full. `logged_tasks` takes the newest
+  2 full `[send]` ids that the summaries lack and opens each with
+  `task_by_id`: a stat, then the previous refresh's cached summary when size
+  and mtime match, else one bounded 64 KiB read. The task must name the same
+  pair, and the file budget applies. That is at most 2 reads per expanded row
+  on the first refresh and only stats after. Self-woken lines give an 8-char
+  prefix only, so a self-woken turn newer than the latest send can't be
+  found this way: the card then shows the send's reply, which can be one turn
+  behind, and the self-woken turn's text still shows as an older reply from
+  the log.

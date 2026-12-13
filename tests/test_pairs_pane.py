@@ -1454,6 +1454,71 @@ class SnapshotTests(unittest.TestCase):
             '[10:03:02] [T-7] [tool_use] Read({"file_path": "b.py"})'])
         self.assertEqual([(row["id"], row["status"]) for row in detail["subagents"]], [(2, "running")])
 
+    def test_latest_reply_from_a_send_the_log_names_when_its_task_file_is_old(self):
+        # A busy pair after a long gap: the previous send's task file is older
+        # than the recent-task scan's window, but the log names it in full.
+        self.write("registry.json", {"pairs": {"builder": {"backend": "claude", "model": "opus"}}})
+        old, new = "1a2b3c4d-aaaa-bbbb-cccc-000000000001", "5e6f7a8b-aaaa-bbbb-cccc-000000000002"
+        path = self.write(f"async/{old}.json", {
+            "task_id": old, "pair_name": "builder", "status": "done", "owner_pid": DEAD_PID_BASE,
+            "started_at": self.ago(3 * 86400 + 60, naive=True), "finished_at": self.ago(3 * 86400, naive=True),
+            "message": "Build it", "result": {"response": "Built and committed."}})
+        stale = (self.now - timedelta(days=3)).timestamp()
+        os.utime(path, (stale, stale))
+        self.write(f"async/{new}.json", {"task_id": new, "pair_name": "builder", "status": "running",
+                                         "owner_pid": os.getpid(), "started_at": self.ago(0, naive=True),
+                                         "message": "Now the docs"})
+        self.write(f"activity/builder/{os.getpid()}.json", {
+            "version": 1, "pair": "builder", "owner_pid": os.getpid(), "state": "live", "backend": "claude",
+            "window_started_at": self.ago(60), "updated_at": self.now.isoformat(), "published_seq": 1,
+            "turn": {"task_id": new, "kind": "send", "started_at": self.ago(60)}})
+        log = self.pairs / "logs/builder/main.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("\n".join([f"[10:00:00] [send {old}] Build it", "[10:00:05] [text] Built and committed.",
+                                   "[10:00:06] === TURN SUCCESS (6000ms) ===",
+                                   f"[10:05:00] [send {new}] Now the docs", "[10:05:01] [text] Reading."]) + "\n",
+                       encoding="utf-8")
+        reads = []
+        original = P.summarize_task
+
+        def counted(data, filename, reader):
+            reads.append(filename)
+            return original(data, filename, reader)
+
+        with patch.object(P, "summarize_task", counted):
+            first = P.snapshot(self.home, expanded=["builder"])
+            row = first["rows"][0]
+            self.assertEqual((row["status"], row["detail"]["reply"], row["detail"]["note"]),
+                             ("busy", "Built and committed.", None))
+            self.assertEqual(reads.count(f"{old}.json"), 1)
+            latest = [item for item in row["detail"]["conversation"] if item.get("latest")]
+            self.assertEqual(len(latest), 1)
+            # The next refresh takes it from the cache while the file is unchanged: a stat, no read.
+            reads.clear()
+            again = P.snapshot(self.home, expanded=["builder"], cache=first["cache"])
+            self.assertEqual(again["rows"][0]["detail"]["reply"], "Built and committed.")
+            self.assertNotIn(f"{old}.json", reads)
+        # Another pair's task, or one the log names only by an 8-char prefix, is not taken.
+        self.assertEqual(P.logged_tasks(self.pairs, "other", f"[10:00:00] [send {old}] x", [], P.Reads(),
+                                        {"_av_task_summary": lambda data: {"task_id": data["task_id"],
+                                                                           "pair": data["pair_name"]}}, {}, {}), [])
+        self.assertEqual(P.SEND_FULL_ID.findall("[10:00:00] [send 1a2b3c4d] x\n[10:00:01] [send untracked] y"), [])
+
+    def test_turns_before_the_first_date_line_are_dated_by_their_task_files_mtime(self):
+        # Sends named in full before the first DATE line whose tasks the scan
+        # missed: one stat each (counted), newest first, at most STAMPED_TASKS, no open.
+        ids = [f"{n}{n}{n}{n}{n}{n}{n}{n}-aaaa-bbbb-cccc-00000000000{n}" for n in "123456789"]
+        lines = [f"[0{n}:00:00] [send {ident}] go" for n, ident in enumerate(ids)]
+        text = "\n".join(lines + ["[10:00:00] === DATE 2026-12-10 ===", "[10:00:01] [send aaaaaaaa-aaaa-bbbb-cccc-000000000000] x"])
+        for ident in ids[:3]:
+            self.write(f"async/{ident}.json", {"task_id": ident})
+        reads = P.Reads()
+        with patch.object(P.Reads, "json", side_effect=AssertionError("opened")):
+            stamps = P.task_stamps(self.pairs, text, [{"task_id": ids[8]}], reads)
+        self.assertEqual(reads.stats, P.STAMPED_TASKS)  # 8 newest (the summary's one skipped), none after the DATE line
+        self.assertEqual(sorted(stamps), sorted(ident[:8] for ident in ids[:3]))
+        self.assertEqual(P.task_stamps(self.pairs, "", [], P.Reads()), {})
+
     def test_a_finished_compaction_is_no_missing_reply(self):
         self.write("async/compact.json", {"task_id": "compact", "pair_name": "scout", "status": "done",
             "message": "/compact (steering: keep the test notes)", "finished_at": self.started,
@@ -2048,6 +2113,69 @@ class ConversationTests(unittest.TestCase):
         self.assertNotIn("denials", P.summarize_task({"task_id": "t", "status": "done", "result": {
             "permission_denials": []}}, "t.json", reader))
 
+
+    def test_send_divider_names_the_self_woken_turns_that_continued_it(self):
+        send = "11111111-aaaa-bbbb-cccc-000000000001"
+        lines = [f"[10:00:00] [send {send}] Review it", "[10:00:05] === TURN SUCCESS (5000ms) ===",
+                 "[10:10:00] === SELF-WOKEN TURN (task 22222222) — the pair resumed on its own ===",
+                 "[10:10:05] === TURN SUCCESS (5000ms) ==="]
+        woken = [{"task_id": f"{n * 8}-x", "self_woken": True, "continues_task": send,
+                  "started_at": _utc(10, 10 * int(n), 0)} for n in "2345"]
+        # In the window, from its task summary.
+        conv = self.build(lines, woken[:1])
+        self.assertEqual(conv[0]["continued"], ["22222222"])
+        self.assertNotIn("continued_count", conv[0])
+        # Summaries of self-woken turns outside the window count too: three listed, then the count.
+        conv = self.build(lines, woken)
+        self.assertEqual((conv[0]["continued"], conv[0]["continued_count"]), (["22222222", "33333333", "44444444"], 4))
+        # A send nothing continued says nothing.
+        self.assertNotIn("continued", self.build(lines[:2])[0])
+
+    def test_dates_before_any_marker_anchor_on_the_turns_task_records(self):
+        # No DATE line; yesterday's turns in the afternoon, today's before that
+        # time of day (a gap under 12 h of clock); the log written today.
+        # Without anchors every line is dated today.
+        lines = ["[15:02:11] [send 11111111-a] One", "[15:05:00] [text] Looking.",
+                 '[15:05:01] [T-1] [tool_use] Read({})', "[15:10:00] === TURN SUCCESS (1ms) ===",
+                 "[15:32:31] [send 22222222-b] Two", "[15:40:00] [text] Still on it.",
+                 '[15:40:01] [T-2] [tool_use] Read({})', "[15:50:00] === TURN SUCCESS (1ms) ===",
+                 "[14:10:36] [send 33333333-c] Three", "[14:12:00] [text] Today's words.",
+                 '[14:12:01] [T-3] [tool_use] Read({})']
+        mtime = datetime(2026, 12, 10, 14, 30).timestamp()
+
+        def dates(tasks):
+            return [(item["kind"], item["at"], item["date"]) for item in self.build(lines, tasks, mtime=mtime)
+                    if item["kind"] in ("turn", "text")]
+        self.assertEqual({date for _, _, date in dates([])}, {"2026-12-10"})
+        utc = lambda day, h, m, s: datetime(2026, 12, day, h, m, s).astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+        tasks = [{"task_id": "11111111-a", "started_at": utc(9, 15, 2, 0), "finished_at": utc(9, 15, 10, 1)},
+                 {"task_id": "22222222-b", "started_at": utc(9, 15, 30, 0), "finished_at": utc(9, 15, 50, 1)}]
+        self.assertEqual(dates(tasks), [
+            ("turn", "15:02:11", "2026-12-09"), ("text", "15:05:00", "2026-12-09"),
+            ("turn", "15:32:31", "2026-12-09"), ("text", "15:40:00", "2026-12-09"),
+            ("turn", "14:10:36", "2026-12-10"), ("text", "14:12:00", "2026-12-10")])
+        # One anchor is enough: the day changes at the longest pause after it.
+        self.assertEqual([date for _, _, date in dates(tasks[:1])],
+                         ["2026-12-09", "2026-12-09", "2026-12-09", "2026-12-09", "2026-12-10", "2026-12-10"])
+        # A record whose run the stamp does not fall in anchors nothing.
+        wrong = [{"task_id": "22222222-b", "started_at": utc(9, 9, 0, 0), "finished_at": utc(9, 9, 5, 0)}]
+        self.assertEqual({date for _, _, date in dates(wrong)}, {"2026-12-10"})
+        # With no record in the summaries, a send's task file mtime anchors it
+        # (task_stamps: a stat): the one date of the mtime's day and the day
+        # before that puts the stamp within 12 h before the mtime.
+        stamps = {"11111111": datetime(2026, 12, 9, 15, 10, 30).timestamp(),
+                  "22222222": datetime(2026, 12, 9, 15, 51).timestamp()}
+        conv = P.conversation(self.window(lines, mtime), [], None, None, _parse, stamps=stamps)
+        self.assertEqual([item["date"] for item in conv if item["kind"] == "turn"],
+                         ["2026-12-09", "2026-12-09", "2026-12-10"])
+        self.assertEqual(P._stamp_anchor(23 * 3600, datetime(2026, 12, 10, 8, 0).timestamp()), datetime(2026, 12, 9).date())
+        self.assertEqual(P._stamp_anchor(7 * 3600, datetime(2026, 12, 10, 8, 0).timestamp()), datetime(2026, 12, 10).date())
+        # A file last written long after its send (here 18 h) anchors nothing.
+        self.assertIsNone(P._stamp_anchor(15 * 3600, datetime(2026, 12, 10, 9, 0).timestamp()))
+        # The log's creation date bounds the inference from below.
+        window = dict(self.window(lines, mtime), born=datetime(2026, 12, 10, 0, 5).timestamp())
+        conv = P.conversation(dict(window, text="[23:00:00] [text] Early\n[09:00:00] [text] Later\n"), [], None, None, _parse)
+        self.assertEqual([item["date"] for item in conv], ["2026-12-10", "2026-12-10"])
 
 if __name__ == "__main__":
     unittest.main()
