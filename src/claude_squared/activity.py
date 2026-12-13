@@ -784,6 +784,19 @@ _AV_CHAIN_SLACK_S = 120.0
 _AV_SUMMARY_RE = None
 
 
+def task_recency(data):
+    """Sort key for "a pair's newest task" (a task dict): started_at, then
+    a running or queued task over a finished one, then the later
+    finished_at, then the id. started_at alone ties on a coarse clock —
+    Python < 3.13 on Windows ticks utcnow() every ~15.6 ms — and max() then
+    took whichever file the directory listed first (CI 2026-12-13: the
+    hook named a compaction registered in the same tick as the self-woken
+    turn after it). ISO strings sort chronologically."""
+    status = data.get("status")
+    return (str(data.get("started_at") or ""), 1 if status in ("running", "queued") else 0,
+            str(data.get("finished_at") or ""), str(data.get("task_id") or ""))
+
+
 def continuation_root(task):
     """The task id a self-woken task continues (its chain's root send), or
     None for a send or a self-woken task with no known cause."""

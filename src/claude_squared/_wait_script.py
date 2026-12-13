@@ -127,18 +127,18 @@ def _read(path: Path):
 
 def _latest_task_for_pair(pair_name: str) -> str | None:
     """Most-recently-STARTED task id of a pair (mirrors
-    async_tasks.latest_task_id_for_pair). ISO started_at sorts lexically."""
+    async_tasks.latest_task_id_for_pair; ties broken by task_recency)."""
     d = _async_dir()
     if not d.is_dir():
         return None
-    best_id, best_started = None, ""
+    best_id, best_key = None, None
     for p in d.glob("*.json"):
         data = _read(p)
         if not isinstance(data, dict) or data.get("pair_name") != pair_name:
             continue
-        started = data.get("started_at") or ""
-        if best_id is None or started > best_started:
-            best_id, best_started = data.get("task_id"), started
+        key = task_recency(data)
+        if best_id is None or key > best_key:
+            best_id, best_key = data.get("task_id"), key
     return best_id
 
 

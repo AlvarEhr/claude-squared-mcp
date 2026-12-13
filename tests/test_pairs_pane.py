@@ -2232,6 +2232,16 @@ class ConversationTests(unittest.TestCase):
         window = dict(self.window(lines, mtime), born=datetime(2026, 12, 10, 0, 5).timestamp())
         conv = P.conversation(dict(window, text="[23:00:00] [text] Early\n[09:00:00] [text] Later\n"), [], None, None, _parse)
         self.assertEqual([item["date"] for item in conv], ["2026-12-10", "2026-12-10"])
+        # ...but not a creation time equal to the last write: macOS lowers
+        # st_birthtime to an mtime set before it (a restore, `cp -p`, a test's
+        # os.utime; CI 2026-12-13), so it says nothing about when lines began.
+        later = datetime(2026, 12, 10, 9, 30).timestamp()
+        for born in (later, later - 1):
+            conv = P.conversation(dict(window, mtime=later, born=born,
+                                       text="[23:00:00] [text] Early\n[09:00:00] [text] Later\n"),
+                                  [], None, None, _parse)
+            self.assertEqual([item["date"] for item in conv], ["2026-12-09", "2026-12-10"])
+
     def test_an_anchor_past_the_first_marker_or_before_the_log_began_dates_nothing(self):
         # A task file rewritten later (pair_poll's continuation index) has an
         # mtime days after its send: an anchor after the first DATE line's

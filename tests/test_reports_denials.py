@@ -235,6 +235,21 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(self.outcome(tasks, root=root, view={"background": [{"task_id": "L1"}]})
                          ["report_in_send"])
 
+    def test_newest_task_ties_on_started_at_break_by_state_then_finish(self):
+        # One utcnow() tick for two tasks (Windows, Python < 3.13): a
+        # compaction that finished, then the self-woken turn after it.
+        at = "2026-12-13T16:07:00.123000"
+        compact = {"task_id": "ffff", "status": "done", "started_at": at,
+                   "finished_at": "2026-12-13T16:07:00.130000"}
+        woken = {"task_id": "0000", "status": "done", "started_at": at,
+                 "finished_at": "2026-12-13T16:07:09.000000"}
+        self.assertEqual(max([compact, woken], key=A.task_recency)["task_id"], "0000")
+        self.assertEqual(max([woken, compact], key=A.task_recency)["task_id"], "0000")
+        running = dict(compact, status="running", finished_at=None)
+        self.assertEqual(max([woken, running], key=A.task_recency)["task_id"], "ffff")
+        self.assertEqual(max([dict(woken, started_at="2026-12-13T16:07:00.200000"), running],
+                             key=A.task_recency)["task_id"], "0000", "started_at still comes first")
+
     def test_report_in_the_send_itself(self):
         root = dict(self.ROOT, result={"response": "<summary>all fixed</summary>",
                                        "background_launch_ids": ["L0"]})
@@ -329,14 +344,38 @@ class ReviewRoundTests(ChainCase):
         self.poll(sid)
         self.assertGreater(self.raw(sid)["continuation_index"]["scanned_until"], old + 7000)
 
-    def test_hook_labels_compactions_and_continued_sends_meanwhile(self):
-        sid = self.send(started("n1"), result("interim A"))
-        other = self.send(started("n2"), result("interim B"))
-        self.wake(notified("n2"), text="B's report")
+    def test_hook_picks_the_newest_task_on_a_started_at_tie(self):
+        sid, (_, _, tail) = self.chain()
         compact = AT.register_external_task(self.pair, "/compact")
         AT.finalize_external_task(compact, status="done", result=S.CompactResult(
             name=self.pair, session_id="s", pre_tokens=900, post_tokens=100, duration_ms=1,
             trigger="manual"))
+        # The compaction started in the same clock tick as the last turn and
+        # finished before it; ids that sort either way must not matter.
+        last = self.raw(tail.task_id)
+        raw = self.raw(compact.task_id)
+        raw.update(started_at=last["started_at"], finished_at="2000-01-01T00:00:00")
+        (R.async_dir() / f"{compact.task_id}.json").write_text(json.dumps(raw), encoding="utf-8")
+        reader = runpy.run_path(str(W.install_wait_script(Path(HOME.name) / f"w-{uuid.uuid4().hex[:8]}.py")))
+        self.assertIn(f"task {sid};", H._notice(R.pairs_dir(), self.pair, 0, "", reader).splitlines()[0])
+        self.assertEqual(AT.latest_task_id_for_pair(self.pair), tail.task_id)
+
+    def test_hook_labels_compactions_and_continued_sends_meanwhile(self):
+        # Steps a clock tick apart: on Python < 3.13 Windows, utcnow() ticks
+        # every ~15.6 ms, and "finished meanwhile" and "newest" compare
+        # started_at (CI 2026-12-13).
+        tick = lambda: time.sleep(0.05)
+        sid = self.send(started("n1"), result("interim A"))
+        tick()
+        other = self.send(started("n2"), result("interim B"))
+        tick()
+        self.wake(notified("n2"), text="B's report")
+        tick()
+        compact = AT.register_external_task(self.pair, "/compact")
+        AT.finalize_external_task(compact, status="done", result=S.CompactResult(
+            name=self.pair, session_id="s", pre_tokens=900, post_tokens=100, duration_ms=1,
+            trigger="manual"))
+        tick()
         self.wake(notified("n1"), text=REPORT)
         reader = runpy.run_path(str(W.install_wait_script(Path(HOME.name) / f"w-{uuid.uuid4().hex[:8]}.py")))
         notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader)

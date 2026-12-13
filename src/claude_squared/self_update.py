@@ -570,6 +570,13 @@ def check_once() -> str:
     if not on:
         _set_status(f"update pending ({change}): auto_update is off; restart this session to use it")
         return "off"
+    if st.import_checked.get(disk_content) is False:
+        # Known not to import: say so whatever is busy. Checked before the
+        # busy reasons, or a round during any request (pair_runtimes asking
+        # for this very status) reported "waiting for idle" for code that
+        # will never load (CI 2026-12-13, Ubuntu).
+        _set_status(f"update pending ({change}): the new code does not import; staying up")
+        return "import-failed"
     reasons = busy_reasons()
     if reasons:
         _set_status(f"update pending ({change}): waiting for idle — {reasons[0]}"

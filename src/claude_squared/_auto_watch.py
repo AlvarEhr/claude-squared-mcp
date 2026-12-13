@@ -511,8 +511,9 @@ def context_advisory(used, window, threshold=None):
 def _notice(pairs, name, code, message, reader):
     """Keep the wake small; task files retain the complete reply and errors."""
     tasks = [_read(p) for p in (pairs / "async").glob("*.json")]
+    recency = reader.get("task_recency") or (lambda t: t.get("started_at") or "")
     task = max((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name),
-               key=lambda t: t.get("started_at") or "", default={})
+               key=recency, default={})
     tid = task.get("task_id") or name
     result = task.get("result") or {}
     view = reader["pair_activity_view"](pairs, name) if "pair_activity_view" in reader else {}

@@ -1154,8 +1154,9 @@ def latest_task_id_for_pair(pair_name: str, *, solicited_only: bool = False) -> 
     d = async_dir()
     if not d.exists():
         return None
+    from claude_squared.activity import task_recency  # its tie-break, shared with wait.py and the hook
     best_id: str | None = None
-    best_started = ""
+    best_key: tuple = ()
     for p in d.glob("*.json"):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -1165,11 +1166,11 @@ def latest_task_id_for_pair(pair_name: str, *, solicited_only: bool = False) -> 
             continue
         if solicited_only and is_self_woken_task(str(data.get("message") or "")):
             continue
-        started = data.get("started_at") or ""
         # ISO-8601 strings sort lexicographically in chronological order, so a
         # plain string max gives the latest without datetime parsing.
-        if best_id is None or started > best_started:
-            best_id, best_started = data.get("task_id"), started
+        key = task_recency(data)
+        if best_id is None or key > best_key:
+            best_id, best_key = data.get("task_id"), key
     return best_id
 
 
