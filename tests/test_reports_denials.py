@@ -1,0 +1,263 @@
+"""v0.28: a send's report that lands in a self-woken turn reaches whoever
+watches the send, and denied tool calls are named wherever the count was.
+Offline, no model calls; the package state lives in the fresh home that
+test_self_woken_link sets up before importing it (its harness drives the
+real reader with synthetic CLI events)."""
+import json
+from pathlib import Path
+import runpy
+import sys
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_self_woken_link import (  # noqa: E402  (sets CLAUDE_HOME before the package import)
+    HOME, INIT, LinkCase, assistant, notified, result, started, tool)
+from claude_squared import _auto_watch as H  # noqa: E402
+from claude_squared import _wait_script as W  # noqa: E402
+from claude_squared import activity as A  # noqa: E402
+from claude_squared import async_tasks as AT  # noqa: E402
+from claude_squared import completion as N  # noqa: E402
+from claude_squared import registry as R  # noqa: E402
+from claude_squared import server as S  # noqa: E402
+
+REPORT = "<summary>\nStage 4 is built on branch-x; tip abc123.\n</summary>\nDetails follow."
+
+
+def tool_use(use_id, name="Bash", **inp):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": use_id, "name": name, "input": inp}]}}
+
+
+def tool_error(use_id, text):
+    return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": use_id, "is_error": True, "content": text}]}}
+
+
+def denied_result(text, *denials):
+    ev = result(text)
+    ev["permission_denials"] = [
+        {"tool_name": name, "tool_input": inp, "tool_use_id": use_id} for name, inp, use_id in denials]
+    return ev
+
+
+class ChainCase(LinkCase):
+    def chain(self):
+        """A send that ends on an interim, then three self-woken turns: one
+        that launches more work, the report, and an "old timer" afterthought
+        (the 2026-12-12 shape). Returns (send id, [woken states])."""
+        sid = self.send(started("b1"), started("b2"), result("The scouts are out; I'll report."))
+        first = self.wake(notified("b1"), text="Still waiting on b2.", launches=[started("b3")])
+        report = self.wake(notified("b2"), text=REPORT)
+        tail = self.wake(notified("b3"), text="That was an old timer finishing; nothing changed.")
+        return sid, [first, report, tail]
+
+
+class ContinuationOutcomeTests(ChainCase):
+    def test_final_replies_are_the_trailing_turns_that_launched_nothing(self):
+        sid, (first, report, tail) = self.chain()
+        root = self.raw(sid)
+        out = A.continuation_outcome(R.pairs_dir(), root)
+        self.assertEqual([t["task_id"] for t in out["turns"]], [first.task_id, report.task_id, tail.task_id])
+        self.assertEqual([t["task_id"] for t in out["final"]], [report.task_id, tail.task_id])
+        self.assertFalse(out["open"])
+        self.assertEqual(A.continuation_root(self.raw(tail.task_id)), sid)
+        self.assertIsNone(A.continuation_root(root))
+        # A continuation is never a root of its own; a send that launched
+        # nothing is never looked up.
+        self.assertIsNone(A.continuation_outcome(R.pairs_dir(), self.raw(tail.task_id)))
+        plain = self.send(result("done at once"))
+        self.assertIsNone(A.continuation_outcome(R.pairs_dir(), self.raw(plain)))
+
+    def test_every_turn_launching_more_leaves_the_last_one(self):
+        sid = self.send(started("c1"), result("interim"))
+        last = self.wake(notified("c1"), text="launched again", launches=[started("c2")])
+        out = A.continuation_outcome(R.pairs_dir(), self.raw(sid))
+        self.assertEqual([t["task_id"] for t in out["final"]], [last.task_id])
+
+    def test_reply_headline_skips_the_summary_tag(self):
+        self.assertEqual(A.reply_headline(REPORT), "Stage 4 is built on branch-x; tip abc123.")
+        self.assertEqual(A.reply_headline("\n\nplain first\nsecond"), "plain first")
+        self.assertEqual(A.reply_headline("x" * 200, 10), "x" * 10)
+
+
+class PollTests(ChainCase):
+    def test_poll_of_the_send_leads_with_the_chain_final_replies(self):
+        sid, (first, report, tail) = self.chain()
+        out = self.poll(sid)
+        self.assertTrue(out.startswith("⏩ CONTINUED: this send's turn ended on an interim reply; the "
+                                       "pair finished in 3 self-woken turns"), out[:200])
+        self.assertIn(f"━━━ continued in self-woken task {report.task_id[:8]}", out)
+        self.assertNotIn(f"━━━ continued in self-woken task {first.task_id[:8]}", out)
+        # The report, then the afterthought, then the interim (secondary).
+        self.assertLess(out.index("Details follow."), out.index("That was an old timer"))
+        self.assertLess(out.index("That was an old timer"), out.index("━━━ the send's own reply (interim) ━━━"))
+        self.assertLess(out.index("(interim) ━━━"), out.index("The scouts are out"))
+
+        summary = tool(S.pair_poll)(sid, summary=True)
+        self.assertIn("Stage 4 is built on branch-x; tip abc123.", summary)
+        self.assertNotIn("Details follow.", summary)
+        report_file = R.pairs_dir() / "reports" / self.pair / f"{sid}.md"
+        text = report_file.read_text(encoding="utf-8")
+        self.assertIn("Details follow.", text)
+        self.assertLess(text.index("Details follow."), text.index("The scouts are out"))
+        self.assertIn("Full replies (the send and its continuation)", summary)
+
+        verbose = json.loads(tool(S.pair_poll)(sid, verbose=True))
+        self.assertEqual([t["task_id"] for t in verbose["continuation"]["final"]],
+                         [report.task_id, tail.task_id])
+        self.assertIn("⏩ CONTINUED", verbose["formatted_reply"])
+
+        # The continuation's own record and render keep their meaning, plus
+        # a pointer back to the send.
+        own = self.poll(tail.task_id)
+        self.assertTrue(own.startswith("(SELF-WOKEN turn"))
+        self.assertNotIn("⏩", own)
+        self.assertIn(f"  pair_poll('{sid}') shows that send with the final replies", own)
+
+    def test_poll_while_the_chain_runs_says_so_so_far(self):
+        sid = self.send(started("d1"), started("d2"), result("interim"))
+        self.wake(notified("d1"), text="progress one")
+        out = self.poll(sid)  # d2 is still out
+        self.assertTrue(out.startswith("⏩ CONTINUING:"), out[:120])
+        self.assertIn("is not done", out)
+        self.assertIn("progress one", out)
+
+    def test_send_without_a_continuation_renders_as_before(self):
+        sid = self.send(result("all done"))
+        out = self.poll(sid)
+        self.assertNotIn("⏩", out)
+        self.assertTrue(out.startswith(f"━━━ pair '{self.pair}' replied ━━━"), out[:80])
+
+
+class WatcherTests(ChainCase):
+    def reader(self):
+        script = W.install_wait_script(Path(HOME.name) / f"wait-{uuid.uuid4().hex[:8]}.py")
+        return script, runpy.run_path(str(script))
+
+    def test_hook_notice_names_the_send_and_the_report(self):
+        sid, (first, report, tail) = self.chain()
+        _, reader = self.reader()
+        notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader)
+        first_line = notice.splitlines()[0]
+        self.assertTrue(first_line.startswith(f"{self.pair}: idle (wait.py exit 0); task {sid};"), first_line)
+        self.assertIn(f"continued in self-woken task {report.task_id[:8]}: "
+                      f"Stage 4 is built on branch-x; tip abc123.", notice)
+        self.assertIn(f"continued in self-woken task {tail.task_id[:8]}: That was an old timer", notice)
+        self.assertIn("(the send's own reply was interim: The scouts are out; I'll report.)", notice)
+        self.assertTrue(notice.endswith(f"pair_poll('{sid}') for the full report (the send and its "
+                                        f"self-woken turns)."), notice)
+        # Without the reader's helpers (an old wait.py) the notice is as before.
+        old = H._notice(R.pairs_dir(), self.pair, 0, "", {})
+        self.assertIn(f"task {tail.task_id};", old)
+
+    def test_hook_notice_previews_a_summary_not_its_tag(self):
+        self.send(result(REPORT))
+        _, reader = self.reader()
+        notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader)
+        self.assertIn("\nStage 4 is built on branch-x; tip abc123.\n", notice)
+        self.assertNotIn("<summary>", notice)
+
+    def test_wait_summary_points_at_the_send(self):
+        sid, (first, report, tail) = self.chain()
+        _, ns = self.reader()
+        view = {"window_turns": [
+            {"task_id": t, "kind": k, "status": "done", "ended_at": f"2026-12-12T00:00:0{i}Z"}
+            for i, (t, k) in enumerate([(sid, "send"), (first.task_id, "self_woken"),
+                                        (report.task_id, "self_woken"), (tail.task_id, "self_woken")])]}
+        out = ns["_summary"](self.pair, view, [], time.time(), "2026-12-12T00:00:00Z", "idle")
+        self.assertIn(f"final reply: send {sid[:8]} continued in 3 self-woken turn(s); its final replies:", out)
+        self.assertIn(f"  task {report.task_id[:8]} [done]: Stage 4 is built on branch-x; tip abc123.", out)
+        self.assertIn(f"  pair_poll('{sid}') shows the send with them in full", out)
+
+    def test_codex_callback_counts_the_continuation(self):
+        sid, _ = self.chain()
+        text = N._notice({"id": "n1", "pair": self.pair, "tasks": [sid]}, [AT.load_task(sid)], {}, "")
+        self.assertIn(f"{sid}=done (continued in 3 self-woken turn(s); pair_poll(\"{sid}\") shows their "
+                      f"final replies first)", text)
+        self.assertNotIn("Stage 4", text)  # the callback never carries pair output
+
+
+class DenialTests(ChainCase):
+    def denied_send(self):
+        return self.send(
+            tool_use("toolu_a", command="git push origin main"),
+            tool_error("toolu_a", "Permission for this action was denied by the Claude Code auto mode "
+                                  "classifier. Reason: [Irreversible]."),
+            tool_use("toolu_b", name="Write", file_path="/repo/x.py", content="..."),
+            tool_error("toolu_b", "PreToolUse:Write hook error: guard: read-only"),
+            tool_use("toolu_c", command="echo hi"),
+            tool_error("toolu_c", "exit code 1"),  # an error that is no denial
+            denied_result("worked around it",
+                          ("Bash", {"command": "git push origin main"}, "toolu_a"),
+                          ("Write", {"file_path": "/repo/x.py", "content": "..."}, "toolu_b")))
+
+    def test_main_log_line_and_task_record(self):
+        sid = self.denied_send()
+        lines = self.rt.main_log_path.read_text(encoding="utf-8").splitlines()
+        denied = [l for l in lines if "[denied]" in l]
+        tag_a = self.rt._main_tool_counter.id_for("toolu_a")
+        self.assertEqual(len(denied), 2)
+        self.assertRegex(denied[0], r"^\[\d\d:\d\d:\d\d\] \[" + tag_a + r"\] \[denied\] Bash\(\{\"command\": "
+                         r"\"git push origin main\"\}\) — reason: Permission for this action was denied")
+        self.assertIn("[denied] Write({\"file_path\": \"/repo/x.py\"", denied[1])
+        self.assertIn(" — reason: PreToolUse:Write hook error: guard: read-only", denied[1])
+        # Inside the turn's range, ahead of its TURN marker.
+        rec = self.raw(sid)["result"]
+        turn = lines[rec["log_line_start"] - 1:rec["log_line_end"]]
+        self.assertIn(denied[1], turn)
+        self.assertLess(turn.index(denied[1]), next(i for i, l in enumerate(turn) if "=== TURN " in l))
+        first = rec["permission_denials"][0]
+        self.assertEqual(first["tag"], tag_a)
+        self.assertTrue(first["reason"].startswith("Permission for this action was denied"))
+        # Claimed errors leave the map; an error that was no denial stays
+        # unclaimed (bounded) and is never reported.
+        self.assertNotIn("toolu_a", self.rt._error_texts)
+        self.assertIn("toolu_c", self.rt._error_texts)
+        self.assertNotIn("exit code 1", "\n".join(denied))
+
+    def test_listed_in_poll_summary_status_and_notice(self):
+        sid = self.denied_send()
+        tag_a = self.rt._main_tool_counter.id_for("toolu_a")
+        want = f"   • [{tag_a}] Bash: git push origin main — Permission for this action was denied"
+        out = self.poll(sid)
+        self.assertIn("⛔ PAIR HANDOFF: 2 blocked action(s); retry needs the USER's explicit "
+                      "authorization; pair_poll", out)
+        self.assertIn(want, out)
+        self.assertIn("Write: /repo/x.py — PreToolUse:Write hook error: guard: read-only", out)
+        self.assertIn(want, tool(S.pair_poll)(sid, summary=True))
+        verbose = json.loads(tool(S.pair_poll)(sid, verbose=True))["formatted_reply"]
+        self.assertIn("Write: /repo/x.py — PreToolUse:Write hook error: guard: read-only", verbose)
+        status = tool(S.pair_status)(self.pair)
+        self.assertIn(f"  ⛔ 2 blocked action(s) in the latest task {sid[:8]} [done]", status)
+        self.assertIn("     • [", status)
+        script = W.install_wait_script(Path(HOME.name) / f"wait-{uuid.uuid4().hex[:8]}.py")
+        notice = H._notice(R.pairs_dir(), self.pair, 0, "", runpy.run_path(str(script)))
+        self.assertIn(f"⛔ 2 blocked action(s); retry needs the USER's explicit authorization: "
+                      f"[{tag_a}] Bash: git push origin main — Permission for this action", notice)
+
+    def test_brief_caps_at_five(self):
+        many = [{"tool_name": "Bash", "tool_input": {"command": f"rm f{i}\nsecond line"}} for i in range(8)]
+        lines = A.denial_lines(many)
+        self.assertEqual(lines[0], "Bash: rm f0 second line")
+        self.assertEqual(lines[-1], "+3 more")
+        self.assertEqual(len(lines), 6)
+        self.assertEqual(A.denial_lines([{"tool_name": "AskUserQuestion", "tool_input": {}}]),
+                         ["AskUserQuestion"])
+
+    def test_chain_denials_reach_the_send(self):
+        sid = self.send(started("e1"), result("interim"))
+        self.feed(notified("e1"), INIT, assistant("on it"),
+                  tool_use("toolu_z", command="git reset --hard"),
+                  tool_error("toolu_z", "Permission for this command was denied by a safety check"),
+                  denied_result("REPORT DONE", ("Bash", {"command": "git reset --hard"}, "toolu_z")))
+        out = self.poll(sid)
+        self.assertIn("⛔ PAIR HANDOFF: 1 blocked action(s) in the self-woken turns", out)
+        self.assertIn("Bash: git reset --hard — Permission for this command was denied", out)
+        status = tool(S.pair_status)(self.pair)
+        self.assertIn(f"⛔ 1 blocked action(s) in the send {sid[:8]} and its 1 self-woken turn(s)", status)
+
+
+if __name__ == "__main__":
+    unittest.main()

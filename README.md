@@ -373,7 +373,10 @@ keep following the work. The CLI takes the message at its next input boundary.
 If the pair is already writing its final answer, there is no boundary left: the
 CLI ends the original turn and runs the follow-up as a turn of its own. The same
 task waits for that result, and its reply becomes the task's response. The first
-reply is kept on the task (`result.earlier_responses`). `pair_poll` shows it
+reply is kept on the task (`result.earlier_responses`). That list is oldest
+first and the final reply is always `result.response`; each entry's
+`finished_at` and `log_line_start` increase down the list, and each entry's
+`followups` previews the follow-ups that ran after it. `pair_poll` shows it
 first ("This task ran 2 turns: the follow-up "…" arrived after the pair had
 finished, so it ran as its own turn. Its first reply (main.log:a-b) was:"),
 then the follow-up's reply. Summary mode's report file holds both in full. The
@@ -654,6 +657,27 @@ Self-woken, background-work and permission-handoff notices default to one line
 each. `pair_poll(..., verbose=True)` and `pair_send(..., verbose=True)` include
 the full blocks in `formatted_reply` alongside structured data. A blocked
 action still needs the USER's explicit authorization before retrying.
+
+**Blocked actions are named (0.28).** Under the `⛔ PAIR HANDOFF` line,
+`pair_poll` (normal and summary mode) lists up to five denied calls, then
+"+N more"; the verbose block lists all of them. Each is shown as
+`[T-N] Tool: <command, path or input> — <reason>`. On Claude pairs the
+reason is the error text the CLI returned for the call (the auto-mode
+classifier, a built-in safety check or a hook), and `[T-N]` is the tag that
+`pair_tool_detail` resolves. `pair_status` lists those of the pair's latest
+task, or of a send and every self-woken turn continuing it. The auto-watch
+notice and `wait.py <pair>`'s summary list them too. Each
+`result.permission_denials` entry holds `tool_name`, `tool_input`,
+`tool_use_id`, and on Claude `tag` and `reason`. In `main.log`, each denied
+call gets one line just before the turn's `=== TURN … ===` marker (Claude):
+
+```
+[HH:MM:SS] [T-N] [denied] Tool({json input, first 120 chars}) — reason: <first 160 chars>
+```
+
+The `[T-N] ` part is missing when the call was never logged, and the
+` — reason: …` part when the CLI gave no error text. The input is cut
+exactly as on the call's `[T-N] [tool_use]` line.
 `pair_update` lists changed fields only; premium warnings appear once per
 server process per pair/model.
 
@@ -759,7 +783,7 @@ Fast completions still notify even if the task finished before the hook
 started. A pair forgotten before the hook starts also wakes the manager with
 an explanation. Completion outcomes wake the manager with a compact notice: pair, outcome,
 `wait.py` exit code, task ID, context percentage (and `over alert` when above
-its threshold), and the first reply line, limited to 120 characters. Use its
+its threshold), and the first reply line (of its `<summary>` block when it has one), limited to 120 characters. Use its
 `pair_poll('<task>')` hint for the full reply. The completion watch passes
 `--ignore-alert` and keeps following through context alerts. A timeout still
 needs a manual re-arm; work continues.
@@ -1084,7 +1108,21 @@ its own async task, so nothing about it is hidden:
   A turn woken by anything else, such as a message from another session, has
   neither field. Each send's and self-woken turn's `result.background_launch_ids`
   lists the background task ids its turn launched. `pair_poll` on a self-woken
-  task shows `continues send <id> (woken by …)`.
+  task shows `continues send <id> (woken by …)` and points back to the send;
+- **the send's watcher gets the report** (0.28). `pair_poll(<send>)` leads
+  with `⏩ CONTINUED`: the final replies of the self-woken turns that continue
+  it, each headed `continued in self-woken task <id>`, then the send's own
+  reply, marked interim. The final replies are the trailing turns that
+  launched no more background work (the report, and perhaps an "old timer
+  finished" afterthought), at most three; if every turn launched more, the
+  last one. While the work is still out it says `⏩ CONTINUING` and shows the
+  latest reply so far. Summary mode shows each final reply's `<summary>` and
+  saves every reply in full; verbose output adds a `continuation` object.
+  The auto-watch notice names the send rather than the chain's last task,
+  with each final reply's first line. `wait.py <pair>` ends its summary with
+  `final reply: send <id> continued in N self-woken turn(s)`. The Codex
+  completion callback counts the turns. All of them point at
+  `pair_poll(<send>)`, so the report never has to be asked for again.
 
 **Background protection (0.16.0).** Killing a runtime kills its background work,
 and the pair never wakes for it. So:

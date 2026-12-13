@@ -392,6 +392,17 @@ def _context_advisory_for_pair(name: str) -> str:
         return ""  # diagnostics must not turn a successfully queued send into an error
 
 
+def _denial_brief(denials: list, *, limit: int = 5, width: int = 80,
+                  reason_width: int = 70) -> list[str]:
+    """Indented one-liners naming each denied call (activity.denial_lines):
+    tool, a short form of its command or input, the [T-N] tag and the
+    reason when known. v0.28: the count alone sent managers to the
+    transcript, or to ask the pair, for every blocked command."""
+    items = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in denials or []]
+    return [f"   • {line}" for line in
+            activity_mod.denial_lines(items, limit=limit, width=width, reason_width=reason_width)]
+
+
 def _earlier_reply_lines(r: SendResult) -> list[str]:
     """The replies a task gave before its final one (SendResult.earlier_responses),
     shown ahead of it: a follow-up that reached the pair after it had finished
@@ -552,7 +563,11 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
     if _woken:
         _n = len(_woken)
         if not verbose:
-            lines.append(f"⏮ {_n} SELF-WOKEN TURN(S) since last send; pair_info('{r.name}') for detail.")
+            # Turns BEFORE this send (between the previous send and this one),
+            # not this send's continuation. pair_info never listed them; the
+            # verbose form does (v0.28).
+            lines.append(f"⏮ {_n} SELF-WOKEN TURN(S) ran before this send, since the previous one; "
+                         f"verbose=True lists them.")
             _woken = []
     if _woken:
         lines.append(
@@ -581,7 +596,8 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
         lines.append(f"⚠ {ctx.warning}")
     if r.permission_denials and not verbose:
         lines.append(f"⛔ PAIR HANDOFF: {len(r.permission_denials)} blocked action(s); retry needs the USER's "
-                     f"explicit authorization; pair_poll('{r.name}', verbose=True) for detail.")
+                     f"explicit authorization; pair_poll('{r.name}', verbose=True) for detail:")
+        lines.extend(_denial_brief(r.permission_denials))
     if r.permission_denials and verbose:
         from collections import Counter
         counts = Counter(d.tool_name for d in r.permission_denials)
@@ -613,8 +629,9 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
 
         lines.append(
             f"\n⛔ PAIR HANDOFF: pair '{r.name}' (permission level '{mode}'{native}) had "
-            f"{len(r.permission_denials)} blocked action(s) — {denied_summary}."
+            f"{len(r.permission_denials)} blocked action(s) — {denied_summary}:"
         )
+        lines.extend(_denial_brief(r.permission_denials, limit=50, width=200, reason_width=200))
         if interactive:
             lines.append(
                 f"\n   • {', '.join(interactive)}: cannot run in headless mode — there is no "
@@ -3439,7 +3456,76 @@ def _self_woken_link_line(state: AsyncTaskState) -> str | None:
     except Exception:
         root = None
     what = "self-woken turn" if async_tasks.is_self_woken_task(root) else "send"
-    return f"  continues {what} {_short(state.continues_task)}" + (f" ({woken})" if woken else "")
+    return (f"  continues {what} {_short(state.continues_task)}" + (f" ({woken})" if woken else "")
+            + f"\n  pair_poll('{state.continues_task}') shows that {what} with the final replies of "
+              f"every self-woken turn continuing it")
+
+
+def _continuation(state: AsyncTaskState) -> tuple[dict | None, bool]:
+    """(outcome, more_expected) for a task the pair continued in self-woken
+    turns (activity.continuation_outcome), else (None, False). More is
+    expected while a continuation runs or the pair still has background
+    work or a wake-up pending. Never raises."""
+    if state.status not in ("done", "stopped") or not isinstance(state.result, SendResult):
+        return None, False
+    try:
+        outcome = activity_mod.continuation_outcome(
+            reg_mod.pairs_dir(), state.model_dump(mode="json"))
+    except Exception:
+        return None, False
+    if not outcome:
+        return None, False
+    more = bool(outcome.get("open"))
+    if not more:
+        try:
+            v = activity_mod.view(state.pair_name, grace_seconds=0)
+            more = bool(v.get("background") or v.get("wake_pending"))
+        except Exception:
+            pass
+    return outcome, more
+
+
+def _turn_range(t: dict) -> str:
+    a, b = t.get("log_line_start"), t.get("log_line_end")
+    return f" (main.log:{a}-{b})" if a is not None and b is not None else ""
+
+
+def _continuation_lines(state: AsyncTaskState, outcome: dict, more: bool,
+                        excerpt: Callable[[str], str] | None = None) -> list[str]:
+    """The replies the pair gave in the self-woken turns that continue this
+    send, ahead of its own reply: the chain's final ones once it is done,
+    the latest so far while it runs (2026-12-12: managers read the send's
+    interim and asked the pair to repeat a report it had already given)."""
+    turns = outcome["turns"]
+    n = len(turns)
+    first = next((t.get("log_line_start") for t in turns if t.get("log_line_start")), None)
+    last = next((t.get("log_line_end") for t in reversed(turns) if t.get("log_line_end")), None)
+    span = f" (main.log:{first}-{last})" if first and last else ""
+    ended = [t for t in turns if t.get("status") not in ("running", "queued")]
+    shown = outcome["final"] if not more else ended[-1:]
+    if more:
+        out = [f"⏩ CONTINUING: this send's turn ended on an interim reply; the pair carries on in "
+               f"self-woken turns ({n} so far{span}) and is not done — background work or a "
+               f"turn is still pending; wait.py {state.pair_name} follows it."
+               + (" Latest reply so far:" if shown else "")]
+    else:
+        out = [f"⏩ CONTINUED: this send's turn ended on an interim reply; the pair finished in "
+               f"{n} self-woken turn{'s' if n != 1 else ''}{span}. "
+               f"{'Its final reply' if len(shown) == 1 else 'Its final replies'}:"]
+    for t in shown:
+        text = (t.get("error") if t.get("status") != "done" and t.get("error") else None) \
+            or t.get("response") or "(empty)"
+        status = "" if t.get("status") == "done" else f" [{t.get('status')}]"
+        out.append(f"━━━ continued in self-woken task {_short(str(t.get('task_id')))}{status}"
+                   f"{_turn_range(t)} ━━━")
+        out.append(excerpt(text) if excerpt else text)
+    denied = [d for t in turns for d in t.get("denials") or []]
+    if denied:
+        out.append(f"⛔ PAIR HANDOFF: {len(denied)} blocked action(s) in the self-woken turns; retry "
+                   f"needs the USER's explicit authorization:")
+        out.extend(_denial_brief(denied))
+    out.append("━━━ the send's own reply (interim) ━━━")
+    return out
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True})
@@ -3621,6 +3707,11 @@ def pair_poll(
         data = _drop_absent_link_fields(state.model_dump(mode="json"))
         if isinstance(state.result, SendResult):
             data["formatted_reply"] = _fmt_send_result(state.result, verbose=True)
+            outcome, more = _continuation(state)
+            if outcome:
+                data["continuation"] = {**outcome, "more_expected": more}
+                data["formatted_reply"] = ("\n".join(_continuation_lines(state, outcome, more))
+                                           + "\n" + data["formatted_reply"])
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     # Build the headline status
@@ -3689,6 +3780,9 @@ def pair_poll(
                     "(SELF-WOKEN turn — the pair resumed on its own after background "
                     "work completed; no pair_send behind it)\n" + headline
                 )
+            outcome, more = _continuation(state)
+            if outcome:
+                headline = "\n".join(_continuation_lines(state, outcome, more)) + "\n" + headline
     else:
         headline = f"unknown status: {state.status}"
 
@@ -3796,9 +3890,12 @@ def _reply_excerpt(reply: str) -> str:
 
 def _poll_summary(state: AsyncTaskState) -> str:
     result = state.result
-    # The file keeps every reply in full: earlier ones (a follow-up that ran
-    # as its own turn) lead, under the same headings pair_poll shows.
-    reply = "\n".join([*_earlier_reply_lines(result), result.response])
+    # The file keeps every reply in full: the chain's final replies when
+    # self-woken turns continued the send (v0.28), then earlier ones (a
+    # follow-up that ran as its own turn), under the headings pair_poll shows.
+    outcome, more = _continuation(state)
+    chain = _continuation_lines(state, outcome, more) if outcome else []
+    reply = "\n".join([*chain, *_earlier_reply_lines(result), result.response])
     root = reg_mod.pairs_dir() / "reports"
     target = root / state.pair_name / (state.task_id + ".md")
     if not target.resolve().is_relative_to(root.resolve()):
@@ -3816,7 +3913,16 @@ def _poll_summary(state: AsyncTaskState) -> str:
         "response": _reply_excerpt(result.response),
         "earlier_responses": [{**e, "response": _reply_excerpt(str(e.get("response") or ""))}
                               for e in earlier] or None}))
+    if outcome:
+        # The interim keeps its footer but only its first line: the outcome
+        # is the chain's reply above it.
+        rendered = "\n".join(_continuation_lines(state, outcome, more, _reply_excerpt)) + "\n" + \
+            _fmt_send_result(result.model_copy(update={
+                "response": activity_mod.reply_headline(result.response) or "(empty)",
+                "earlier_responses": None}))
     what = f"Full replies (all {len(earlier) + 1} turns)" if earlier else "Full reply"
+    if outcome:
+        what = "Full replies (the send and its continuation)"
     return (f"{state.pair_name}: {state.status}, task {state.task_id}\n{rendered}\n"
             f"{what}: {target.resolve()} ({len(content):,} bytes)")
 
@@ -6691,11 +6797,48 @@ def pair_status(name: str, last_n_log: int = 5, verbose: bool = False) -> str:
         )
     else:
         lines.append("  in-flight async tasks: none")
+    lines.extend(_denied_status_lines(name))
     if recent_lines:
         lines.append(f"  last {len(recent_lines)} log line(s):")
         for l in recent_lines:
             lines.append(f"    {l}")
     return "\n".join(lines)
+
+
+def _latest_denials(name: str) -> tuple[str | None, list[dict]]:
+    """(label, denials) for pair_status: the calls denied in the pair's latest
+    task — or, when that task continues a send in self-woken turns, in the
+    send and its whole chain (v0.28). (None, []) when there are none."""
+    try:
+        latest = async_tasks.latest_task_id_for_pair(name)
+        state = async_tasks.load_task(latest) if latest else None
+        if state is None:
+            return None, []
+        label = f"latest task {_short(state.task_id)} [{state.status}]"
+        result = state.result if isinstance(state.result, SendResult) else None
+        denials = [d.model_dump(mode="json") for d in (result.permission_denials if result else [])]
+        if async_tasks.is_self_woken_task(state) and state.continues_task:
+            root = async_tasks.load_task(state.continues_task)
+            outcome = (activity_mod.continuation_outcome(reg_mod.pairs_dir(), root.model_dump(mode="json"))
+                       if root is not None else None)
+            if outcome:
+                label = f"send {_short(root.task_id)} and its {len(outcome['turns'])} self-woken turn(s)"
+                own = root.result.permission_denials if isinstance(root.result, SendResult) else []
+                denials = [d.model_dump(mode="json") for d in own] + [
+                    d for t in outcome["turns"] for d in t.get("denials") or []]
+        return (label, denials) if denials else (None, [])
+    except Exception:
+        return None, []
+
+
+def _denied_status_lines(name: str) -> list[str]:
+    """pair_status's lines naming the latest task's denied calls (v0.28)."""
+    label, denials = _latest_denials(name)
+    if not denials:
+        return []
+    return ([f"  ⛔ {len(denials)} blocked action(s) in the {label}; retry needs the USER's "
+             f"explicit authorization:"]
+            + ["  " + line for line in _denial_brief(denials)])
 
 
 def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
@@ -6776,6 +6919,7 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
         lines.append(f"  -> pair_poll('{inflight_tasks[0]}', with_turn_log=True) for its content")
     else:
         lines.append("  in-flight async tasks: none")
+    lines.extend(_denied_status_lines(name))
     if recent_lines:
         lines.append(f"  last {len(recent_lines)} log line(s):")
         for l in recent_lines:

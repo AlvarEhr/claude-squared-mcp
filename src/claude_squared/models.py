@@ -734,6 +734,12 @@ class PermissionDenial(BaseModel):
     tool_name: str
     tool_input: dict[str, Any] | None = None
     tool_use_id: str | None = None
+    # v0.28: the denied call's main.log tag ("T-12") when its tool_use was
+    # logged (Claude); pair_tool_detail resolves it. ``reason``: the error
+    # text the CLI returned to the pair for that call (classifier, safety
+    # check or hook message), up to 400 characters.
+    tag: str | None = None
+    reason: str | None = None
 
 
 class CreateResult(BaseModel):

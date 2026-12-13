@@ -695,6 +695,25 @@ def format_event(ev: dict, *, label_prefix: str = "",
                     else:
                         out.append(f"[{ts}] [{label_prefix}tool_result{err_tag}] {preview}")
     elif t == "result":
+        # One line per denied call, ahead of the TURN marker so it falls in
+        # the turn's log range. The CLI reports denials only in the result
+        # (sub-agents' and PreToolUse hook refusals included); the tool's own
+        # "[tool_result ERR]" text differs by source (classifier, safety
+        # check, hook), so the Pairs pane matches this line instead. The tag
+        # is the denied call's [T-N] when the tool_use was logged.
+        for d in ev.get("permission_denials") or []:
+            if not isinstance(d, dict):
+                continue
+            tag = d.get("tag")
+            if not tag and tool_counter is not None and d.get("tool_use_id"):
+                tag = tool_counter.id_for(str(d.get("tool_use_id")))
+            tag_s = f"[{tag}] " if tag and tag != "T-?" else ""
+            # Input as the tool_use line shows it (same json.dumps, same cut).
+            inp = json.dumps(d.get("tool_input") or {}, default=str)[:120]
+            tool = " ".join(str(d.get("tool_name") or "?").split())
+            reason = " ".join(str(d.get("reason") or "").split())[:160]
+            out.append(f"[{ts}] {tag_s}[denied] {tool}({inp})"
+                       + (f" — reason: {reason}" if reason else ""))
         sub = ev.get("subtype")
         if sub:
             dur = ev.get("duration_ms", 0)
@@ -939,6 +958,9 @@ class PairRuntime:
             pass
         # tool_use_id -> {"n": int, "type": str, "started_ts": float, "description": str}
         self._pending_subagents: dict[str, dict] = {}
+        # tool_use_id -> its error result's text, until the turn's result
+        # claims it for a permission denial (v0.28; bounded at 200).
+        self._error_texts: dict[str, str] = {}
         # Agent tool_use_id -> sub-agent number, kept after the launch's
         # tool_result (a background agent's arrives at once) so its streamed
         # events can be labelled in main.log.
@@ -2066,9 +2088,34 @@ class PairRuntime:
                     log_line(
                         f"[{ts}] [{tag}] [tool_result{err_tag}] {preview}"
                     )
+                    if is_err and use_id:
+                        # v0.28: the only place a denial's reason appears (the
+                        # result's permission_denials carry none); stamped on
+                        # the denial at the result. Bounded: errors that are
+                        # not denials are never claimed.
+                        self._error_texts[use_id] = " ".join(
+                            (str(res) if not isinstance(res, list)
+                             else json.dumps(res, default=str, ensure_ascii=False))[:400].split())
+                        while len(self._error_texts) > 200:
+                            self._error_texts.pop(next(iter(self._error_texts)))
                     self._note_background_launch(res, tag, "" if top_level else sub_label)
                 return
 
+        if ev_type == "result":
+            # Stamp each denial with its [T-N] tag: the result's dicts travel
+            # on to the task record (send snapshot / self-woken close), so
+            # pair_poll can name the call pair_tool_detail resolves.
+            for d in ev.get("permission_denials") or []:
+                if not (isinstance(d, dict) and d.get("tool_use_id")):
+                    continue
+                use_id = str(d["tool_use_id"])
+                if not d.get("tag"):
+                    tag = self._main_tool_counter.id_for(use_id)
+                    if tag != "T-?":
+                        d["tag"] = tag
+                reason = self._error_texts.pop(use_id, None)
+                if reason and not d.get("reason"):
+                    d["reason"] = reason
         # Default formatting for everything else (Agent tool_uses + their tool_results
         # are handled above; tell format_event to skip them so we don't double-log).
         for line_out in format_event(
@@ -3561,6 +3608,10 @@ class PairRuntime:
                             if scope.steer_count:
                                 ev["duration_ms"] = snap.get("duration_ms")
                                 ev["permission_denials"] = snap.get("permission_denials")
+                            elif snap.get("permission_denials"):
+                                # The reader's copy: the same entries as this
+                                # line's, stamped with tag and reason (v0.28).
+                                ev["permission_denials"] = snap["permission_denials"]
                             ev["_log_scope"] = {
                                 "log_path": str(scope.main_log_path),
                                 "start_line": scope.start_line,

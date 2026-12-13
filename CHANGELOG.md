@@ -4,6 +4,55 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A report given in a self-woken turn reaches whoever watches the send.**
+  When a send's turn launched background work and ended on an interim reply,
+  the real report came in a self-woken turn, but managers were shown the
+  interim, or the chain's last turn, and asked the pair to repeat itself.
+  - `pair_poll(<send>)` (normal, `summary=True` and `verbose=True`) now
+    leads with `⏩ CONTINUED`: the final replies of the self-woken turns
+    that continue the send, each headed "continued in self-woken task X",
+    then the send's own reply marked interim. The final replies are the
+    trailing turns that launched no more background work, at most three
+    (the last turn alone if every turn launched more). While the chain
+    still runs, `⏩ CONTINUING` shows the latest reply so far. Verbose
+    output adds a `continuation` object, and summary mode's report file
+    holds every reply in full.
+  - The auto-watch notice names the send, not the chain's last task, with
+    each final reply's first line and the interim's. `wait.py <pair>` says
+    `final reply: send X continued in N self-woken turn(s)` and lists them.
+    The Codex completion callback counts the continuation. Each of these
+    points at `pair_poll(<send>)`.
+  - A self-woken task's record and render are unchanged; its poll adds a
+    line pointing back to the send.
+  - Notice previews show a reply's `<summary>` text instead of a bare
+    `<summary>` tag.
+  - The short `⏮ N SELF-WOKEN TURN(S)` footer line now says these turns ran
+    before this send, and points at `verbose=True`. It used to point at
+    `pair_info`, which never listed them.
+- **Denied tool calls are named, not just counted.** Up to five (then
+  "+N more"), as `[T-N] Tool: <command or input> — <reason>`, in
+  `pair_poll` (normal and summary), its verbose block (all of them),
+  `pair_status` (the latest task, or the send and its whole self-woken
+  chain), the auto-watch notice, `wait.py <pair>`'s summary, and as a count
+  in the Codex callback. `result.permission_denials` entries gain `tag` (the
+  call's main.log tag) and `reason` (the error text the CLI returned for
+  it) on Claude pairs.
+- **main.log marks each denied call.** One line per denial, just before the
+  turn's `=== TURN … ===` marker, so it falls inside the turn's log range
+  (Claude): `[HH:MM:SS] [T-N] [denied] Tool({json input, ≤120 chars})`,
+  plus ` — reason: <≤160 chars>` when known. The `[T-N] ` part is omitted
+  when the call's tool_use was not logged.
+
+### Documentation
+
+- `result.earlier_responses` is oldest first, with the final reply in
+  `response`; `finished_at` and `log_line_start` increase (README and a
+  test).
+
 ## [0.27.0] — 2026-12-11
 
 ### Added
