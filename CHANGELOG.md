@@ -4,6 +4,95 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A report given in a self-woken turn reaches whoever watches the send.**
+  When a send's turn launched background work and ended on an interim reply,
+  the real report came in a self-woken turn, but managers were shown the
+  interim, or the chain's last turn, and asked the pair to repeat itself.
+  - `pair_poll(<send>)` (normal, `summary=True`, `verbose=True`, and a
+    stopped send) now leads with `⏩ CONTINUED`: the final replies of the
+    self-woken turns that continue the send, each headed "continued in
+    self-woken task X", then the send's own reply, headed "it ended while
+    background work was still out". At most three final replies, oldest
+    first, chosen in this order: the latest `<summary>` reply, the first of
+    the trailing turns that launched no more background work (the likely
+    report), then the newest of those. While
+    this chain still has a turn, background work or a wake-up of its own
+    out, `⏩ CONTINUING` labels them "so far". When the send's own reply
+    holds the `<summary>` and no turn does (once the chain is closed),
+    the send's reply leads and
+    the turns follow it. Verbose output adds a `continuation` object;
+    summary mode's report file holds every reply in full.
+  - The auto-watch notice names the send, not the chain's last task, with
+    each final reply's first line and the send's own, and up to two other
+    tasks that finished meanwhile (compactions named, continued sends marked). `wait.py <pair>` says `final reply:
+    send X continued in N self-woken turn(s)` and lists them. The Codex
+    completion callback counts the continuation. Each of these points at
+    `pair_poll(<send>)`.
+  - A closed chain's turn ids are saved on the send's record
+    (`continuation_index`, only after every file was read, refreshed
+    hourly, written as that one key), so later lookups read only those
+    files and newer ones.
+  - A self-woken task's record and render are unchanged; its poll adds a
+    line pointing back to the send.
+  - Notice previews show a reply's `<summary>` text instead of a bare
+    `<summary>` tag.
+  - The short `⏮ N SELF-WOKEN TURN(S)` footer line now says these turns ran
+    before this send, and points at `verbose=True`. It used to point at
+    `pair_info`, which never listed them.
+- **Denied tool calls are named, not just counted.** Up to five (then
+  "+N more"), as `[T-N] Tool: <command or input> — <reason>`, in
+  `pair_poll` (normal and summary), its verbose block (up to 50),
+  `pair_status` (the latest task, or the send and its whole self-woken
+  chain), the auto-watch notice, `wait.py <pair>`'s summary, and as a count
+  in the Codex callback. `result.permission_denials` entries gain `tag` (the
+  call's main.log tag) and `reason` (the error text the CLI returned for
+  it) on Claude pairs.
+- **main.log marks each denied call.** One line per denial, just before the
+  turn's `=== TURN … ===` marker, so it falls inside the turn's log range
+  (Claude): `[HH:MM:SS] [T-N] [denied] Tool({json input, ≤120 chars})`,
+  plus ` — reason: <≤160 chars>` when known. The `[T-N] ` part is omitted
+  when the call's tool_use was not logged.
+
+- **Pairs pane 0.4.1.**
+  - Conversation:
+    - A turn that logs more than one result no longer loses the pair's
+      earlier mid-turn text.
+    - The 80-item trim keeps each kept turn's divider, so a running turn's
+      text is no longer drawn under the previous turn.
+  - Transcript:
+    - The newest reply no longer appears twice (the CLI's request-copy
+      rows are skipped).
+    - A Codex thread made since the state database's last checkpoint is
+      found.
+    - Opening it or paging scrolls to the newest message.
+  - Turns written before the log's first DATE line are dated from their task
+    records or task files, not a day late.
+  - A card whose latest task is older than the reader's recent scan finds it
+    through the log's `[send]` line instead of saying "Latest reply
+    unavailable".
+
+### Added
+
+- **Pairs pane 0.4.1.**
+  - Tool activity shows denied calls (commands needing approval, auto-mode
+    or hook blocks) as red **denied** entries with their command, and the
+    turn's divider says **n blocked**.
+  - A send's turn divider says **continued in self-woken X** when
+    self-woken turns carried its work on, so a report that came later isn't
+    missed.
+  - The Transcript at Latest says how many tool calls the pair has made
+    since its newest message and when it was last active.
+
+### Documentation
+
+- `result.earlier_responses` is oldest first, with the final reply in
+  `response`; `finished_at` and `log_line_start` increase (README and a
+  test).
+
 ## [0.27.0] — 2026-12-11
 
 ### Added

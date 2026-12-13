@@ -373,7 +373,10 @@ keep following the work. The CLI takes the message at its next input boundary.
 If the pair is already writing its final answer, there is no boundary left: the
 CLI ends the original turn and runs the follow-up as a turn of its own. The same
 task waits for that result, and its reply becomes the task's response. The first
-reply is kept on the task (`result.earlier_responses`). `pair_poll` shows it
+reply is kept on the task (`result.earlier_responses`). That list is oldest
+first and the final reply is always `result.response`; each entry's
+`finished_at` and `log_line_start` increase down the list, and each entry's
+`followups` previews the follow-ups that ran after it. `pair_poll` shows it
 first ("This task ran 2 turns: the follow-up "…" arrived after the pair had
 finished, so it ran as its own turn. Its first reply (main.log:a-b) was:"),
 then the follow-up's reply. Summary mode's report file holds both in full. The
@@ -654,6 +657,27 @@ Self-woken, background-work and permission-handoff notices default to one line
 each. `pair_poll(..., verbose=True)` and `pair_send(..., verbose=True)` include
 the full blocks in `formatted_reply` alongside structured data. A blocked
 action still needs the USER's explicit authorization before retrying.
+
+**Blocked actions are named (0.28).** Under the `⛔ PAIR HANDOFF` line,
+`pair_poll` (normal and summary mode) lists up to five denied calls, then
+"+N more"; the verbose block lists up to 50. Each is shown as
+`[T-N] Tool: <command, path or input> — <reason>`. On Claude pairs the
+reason is the error text the CLI returned for the call (the auto-mode
+classifier, a built-in safety check or a hook), and `[T-N]` is the tag that
+`pair_tool_detail` resolves. `pair_status` lists those of the pair's latest
+task, or of a send and every self-woken turn continuing it. The auto-watch
+notice and `wait.py <pair>`'s summary list them too. Each
+`result.permission_denials` entry holds `tool_name`, `tool_input`,
+`tool_use_id`, and on Claude `tag` and `reason`. In `main.log`, each denied
+call gets one line just before the turn's `=== TURN … ===` marker (Claude):
+
+```
+[HH:MM:SS] [T-N] [denied] Tool({json input, first 120 chars}) — reason: <first 160 chars>
+```
+
+The `[T-N] ` part is missing when the call was never logged, and the
+` — reason: …` part when the CLI gave no error text. The input is cut
+exactly as on the call's `[T-N] [tool_use]` line.
 `pair_update` lists changed fields only; premium warnings appear once per
 server process per pair/model.
 
@@ -759,7 +783,7 @@ Fast completions still notify even if the task finished before the hook
 started. A pair forgotten before the hook starts also wakes the manager with
 an explanation. Completion outcomes wake the manager with a compact notice: pair, outcome,
 `wait.py` exit code, task ID, context percentage (and `over alert` when above
-its threshold), and the first reply line, limited to 120 characters. Use its
+its threshold), and the first reply line (of its `<summary>` block when it has one), limited to 120 characters. Use its
 `pair_poll('<task>')` hint for the full reply. The completion watch passes
 `--ignore-alert` and keeps following through context alerts. A timeout still
 needs a manual re-arm; work continues.
@@ -902,7 +926,9 @@ runs; other items show a few lines and expand on click. **All | Messages**
 from other sessions *to* the pair are not in its log; the Transcript shows
 them. **Tool activity (N)** (collapsed) lists the pair's own tool calls and
 system events, never its sub-agents' lines; clicking a call opens its full
-input and output. **Sub-agents** opens by itself while one runs; picking one
+input and output. A denied call (a command that needed approval, or was
+blocked by the auto-mode classifier or a hook) shows as a red **denied**
+entry with its command, and the turn's divider says **n blocked**. **Sub-agents** opens by itself while one runs; picking one
 shows its calls in Tool activity. Replies initially show 12 lines; dates
 appear only for items not from today. Timestamps use the local time zone for each
 date, including DST; naive task timestamps are interpreted as UTC. Interrupted
@@ -912,7 +938,9 @@ order across days. **Transcript** shows the newest messages first (the
 latest on top). **Older** continues further back, and **Newer** / **Latest**
 return toward the newest. Tool-only stretches are skipped,
 oversized records are previewed, and injected notifications are labelled. At
-**Latest** it keeps refreshing. Compressed/unavailable transcripts are
+**Latest** it keeps refreshing, and a line above the newest message says how
+many tool calls the pair has made since and when it was last active
+(`working · 7 tool calls since · last activity 14:02`). Compressed/unavailable transcripts are
 reported, never restored.
 Background tasks and pending self-wakes count as active. Unresolved activity
 is labelled `unknown`; orphaned tasks needing recovery stay visible as
@@ -1084,7 +1112,37 @@ its own async task, so nothing about it is hidden:
   A turn woken by anything else, such as a message from another session, has
   neither field. Each send's and self-woken turn's `result.background_launch_ids`
   lists the background task ids its turn launched. `pair_poll` on a self-woken
-  task shows `continues send <id> (woken by …)`.
+  task shows `continues send <id> (woken by …)` and points back to the send;
+- **the send's watcher gets the report** (0.28). `pair_poll(<send>)` leads
+  with `⏩ CONTINUED`: the final replies of the self-woken turns that continue
+  it, each headed `continued in self-woken task <id>`, then the send's own
+  reply, headed "it ended while background work was still out". At most
+  three final replies are shown, oldest first, chosen in this order: the
+  latest reply with a `<summary>` block (even from a turn that launched more
+  work), the first of the trailing turns that launched no more background
+  work (the pair's first words once its work was in: the likely report),
+  then the newest of those (an "old timer finished" afterthought). If every
+  turn launched more and none has a `<summary>`, the last one. While this
+  chain still has a turn running, or background work or a wake-up of its
+  own launches (stale entries aside), it says `⏩ CONTINUING` and labels
+  them "so far"; other work on the pair doesn't count. Once the chain is
+  closed, if the send's own reply has a `<summary>` and no continuing turn
+  does, the report came first: the send's reply
+  leads and the turns follow it under `⏩ CONTINUED AFTER THIS REPLY`. A
+  root that was itself a self-woken turn with no known cause is called
+  "this self-woken turn". The same layout appears for a stopped send and in
+  summary mode (each reply's `<summary>`; the report file holds every reply
+  in full, the send's earlier replies included) and verbose mode (plus a
+  `continuation` object). The auto-watch notice names the send rather than
+  the chain's last task, with each final reply's first line, and adds up to
+  two other tasks of the pair that finished meanwhile (a compaction named as
+  such, a send continued in its own self-woken turns marked so). `wait.py <pair>`
+  ends its summary with `final reply: send <id> continued in N self-woken
+  turn(s)`. The Codex completion callback counts the turns. All of them
+  point at `pair_poll(<send>)`, so the report never has to be asked for
+  again. Once the chain is closed and every file was read, its turn ids are
+  saved on the send's record (`continuation_index`, refreshed hourly), so
+  later lookups read only those files and newer ones.
 
 **Background protection (0.16.0).** Killing a runtime kills its background work,
 and the pair never wakes for it. So:

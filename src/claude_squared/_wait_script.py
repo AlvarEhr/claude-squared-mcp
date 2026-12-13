@@ -522,7 +522,39 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
         out.append(f"context now: {ctx['used']:,}" + (f" / {window:,}" if window else "") + pct)
     for n in view.get("notes") or []:
         out.append(f"note: {n}")
-    if turns and turns[-1].get("task_id"):
+    # v0.28: every call denied in the window, named (tool, command, why).
+    denials = []
+    for tid in dict.fromkeys(t.get("task_id") for t in turns if t.get("task_id")):
+        data = _read(_state_path(tid))
+        result = data.get("result") if isinstance(data, dict) else None
+        if isinstance(result, dict):
+            denials.extend(d for d in result.get("permission_denials") or [] if isinstance(d, dict))
+    if denials:
+        out.append(f"blocked actions: {len(denials)} — retry needs the USER's explicit authorization:")
+        out.extend("  " + line for line in denial_lines(denials))
+    # v0.28: the last turn may be the tail of the self-woken turns that
+    # continue a send, its report one turn earlier (2026-12-12: "That was an
+    # old wait timer finishing"). Point at the send, which shows them all.
+    last = _read(_state_path(turns[-1]["task_id"])) if turns and turns[-1].get("task_id") else None
+    root_id = continuation_root(last)
+    root = _read(_state_path(root_id)) if root_id else None
+    chain = continuation_outcome(_pairs_dir(), root, view=view) if isinstance(root, dict) else None
+    if chain and chain.get("final"):
+        kind = chain.get("root_kind") or "send"
+        root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
+        if chain.get("report_in_send"):
+            out.append(f"final reply: the {kind} {root_id[:8]} itself: "
+                       f"{reply_headline(str(root_result.get('response') or '')) or '(empty)'}")
+            out.append(f"  then {len(chain['turns'])} self-woken turn(s) followed:")
+        else:
+            out.append(f"final reply: {kind} {root_id[:8]} continued in {len(chain['turns'])} self-woken "
+                       f"turn(s); its final repl{'y' if len(chain['final']) == 1 else 'ies'}:")
+        for t in chain["final"]:
+            text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
+            out.append(f"  task {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
+                       f"{reply_headline(text) or '(empty)'}")
+        out.append(f"  pair_poll('{root_id}') shows the {kind} with them in full")
+    elif turns and turns[-1].get("task_id"):
         out.append(f"final reply: pair_poll('{turns[-1]['task_id']}', with_turn_log=True)")
     else:
         out.append(f"final reply: pair_poll('{pair}', with_turn_log=True)")

@@ -74,15 +74,17 @@ print('HOLDER_RELEASED', flush=True)
         stderr=subprocess.STDOUT,
         text=True,
     )
-    # Wait for the holder to actually have the lock
-    deadline = time.monotonic() + 5
+    # Wait for the holder to actually have the lock. The window covers the
+    # child's import of the whole server (over 7 s on a loaded machine), not
+    # the lock: the hold itself is a fixed 4 s after HOLDER_HELD.
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         line = proc.stdout.readline()
         if "HOLDER_HELD" in line:
             break
     else:
         proc.kill()
-        return _check(False, "holder failed to acquire within 5s")
+        return _check(False, "holder failed to acquire within 60s")
 
     # Now main process attempts to acquire with a SHORT timeout — should fail
     t0 = time.monotonic()

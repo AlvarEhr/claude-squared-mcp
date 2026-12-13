@@ -924,6 +924,90 @@ test('the transcript opens at the newest messages, follows them, and pages Older
   await ui.unmount()
 })
 
+// Opened from a card list scrolled down, the page asks the pane back to its
+// top, where the newest message is (the kit has no scroll window, so the ask
+// is refused here and must not cost the page); each 5 s read lands on top.
+for (const surface of ['desktop', 'terminal'] as const) {
+  test(`at Latest the newest message is drawn first and replaced by each newer read (${surface})`, async ($, on) => {
+    const clock = base(on)
+    let written = 1
+    const at = '2026-10-26T20:30:00Z'
+    reader(on, request => request.transcript ? { transcript: { lines: Array.from({ length: written },
+      (_, i) => ({ role: 'assistant', at, text: `message ${i + 1}` })), note: null, start: 0, end: written * 100,
+      size: written * 100, older: null, newer: false } } : { rows: [row('scout', 'manager-session')] })
+    await $.session.start({ cwd: '/project', surface, isInteractive: false })
+    await clock.advance(1)
+    const ui = await $.ui.mount({ ...PANE, surface, props: { ...PANE.props, scroll: { offset: 40, bodyRows: 30 } } })
+    await ui.press({ key: 'transcript-scout' })
+    await clock.advance(1)
+    const messages = async () => (await ui.findAll({ type: 'Text', text: /^message \d+$/ })).map(item => item.text)
+    expect(await messages()).toEqual(['message 1'])
+    written = 3
+    await clock.advance(5000)
+    expect(await messages()).toEqual(['message 3', 'message 2', 'message 1'])
+    expect(await ui.find({ type: 'Text', text: /Loading transcript/ })).toBeUndefined()
+    await ui.unmount()
+  })
+}
+
+// A tool-only stretch adds no message: at Latest a dim line above the newest
+// one says the pair works past it, and follows on the 5 s read.
+for (const surface of ['desktop', 'terminal'] as const) {
+  test(`at Latest a freshness line tells tool calls since the newest message and the last activity (${surface})`, async ($, on) => {
+    const clock = base(on)
+    const at = '2026-10-26T20:30:00Z'
+    let activity: unknown = { at: '2026-10-26T20:37:00Z', tools: 7, status: 'busy' }
+    reader(on, request => request.transcript ? { transcript: { lines: [{ role: 'assistant', at, text: 'Running the suite' }],
+      note: null, start: 50, end: 100, size: 100, older: request.transcript.end === null ? 50 : null, newer: false,
+      activity: request.transcript.end === null ? activity : null } } : { rows: [row('scout', 'manager-session')] })
+    await $.session.start({ cwd: '/project', surface, isInteractive: false })
+    await clock.advance(1)
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'transcript-scout' })
+    await clock.advance(1)
+    const FRESH = /tool calls? since|^last activity /
+    const line = async () => (await ui.find({ type: 'Text', text: FRESH }))?.text
+    const later = localTime('2026-10-26T20:37:00Z')
+    expect(await line()).toBe(`working · 7 tool calls since · last activity ${later}`)
+    expect((await ui.find({ type: 'Text', text: FRESH }))?.props.dimColor).toBe(true)
+    // Above the newest message.
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(texts.indexOf(await line())).toBeLessThan(texts.indexOf('Running the suite'))
+    activity = { at: '2026-10-26T20:38:00Z', tools: 100, status: 'busy' }
+    await clock.advance(5000)
+    expect(await line()).toBe(`working · 99+ tool calls since · last activity ${localTime('2026-10-26T20:38:00Z')}`)
+    // Stopped or crashed after those calls: never "working".
+    activity = { at: '2026-10-26T20:37:00Z', tools: 7, status: 'stopped' }
+    await clock.advance(5000)
+    expect(await line()).toBe(`stopped · 7 tool calls since · last activity ${later}`)
+    activity = { at: '2026-10-26T20:37:00Z', tools: 7, status: 'crashed' }
+    await clock.advance(5000)
+    expect(await line()).toBe(`crashed · 7 tool calls since · last activity ${later}`)
+    // A status that says neither (idle, unknown, none): no word.
+    for (const status of ['idle', 'unknown', null]) {
+      activity = { at: '2026-10-26T20:37:00Z', tools: 7, status }
+      await clock.advance(5000)
+      expect(await line()).toBe(`7 tool calls since · last activity ${later}`)
+    }
+    activity = { at, tools: 0, status: 'busy' }
+    await clock.advance(5000)
+    expect(await line()).toBe(`last activity ${localTime(at)}`)
+    activity = { at: null, tools: 1, status: 'busy' }
+    await clock.advance(5000)
+    expect(await line()).toBe('working · 1 tool call since')
+    activity = null
+    await clock.advance(5000)
+    expect(await ui.find({ type: 'Text', text: FRESH })).toBeUndefined()
+    // An older page has none, and the last Latest line does not carry over.
+    activity = { at, tools: 3 }
+    await clock.advance(5000)
+    await ui.press({ key: 'transcript-older' })
+    await clock.advance(1)
+    expect(await ui.find({ type: 'Text', text: FRESH })).toBeUndefined()
+    await ui.unmount()
+  })
+}
+
 test('the send box prefixes, refuses empty, ignores a second Enter in flight, shows the reply and tells the manager', async ($, on) => {
   const clock = base(on)
   const session = mock.session(on)
@@ -2126,4 +2210,98 @@ test('a compaction reads as one: its divider, a neutral latest item, and a quiet
   await ui.unmount()
   expect(dividerLine({ kind: 'turn', turn: 1, at: '09:15:00', date: EARLIER, text: null, start: 'compaction', task: 'c0ffee12' }, TODAY))
     .toBe(`── compaction · ${EARLIER_LABEL} 09:15 ──`)
+})
+
+test('a denied call reads as a red "denied" entry with its command; other failures stay failures', async () => {
+  expect(parseLog('[12:00:01] [T-1] [denied] Bash({"command": "git push origin main", "description": "Push"}) — This command requires approval'))
+    .toMatchObject({ at: '12:00', kind: 'denied', text: 'Bash: git push origin main — This command requires approval', color: 'error', tag: 'T-1' })
+  expect(parseLog('[12:00:02] [sub-agent #2] [toolu_01] [denied] mcp__pair__pair_send({"name": "a"}) — denied by a hook'))
+    .toMatchObject({ kind: 'denied', text: 'pair_send: {"name": "a"} — denied by a hook', color: 'error' })
+  expect(parseLog('[12:00:03] [T-3] [denied] Permission for this action was denied'))
+    .toMatchObject({ kind: 'denied', text: 'Permission for this action was denied', color: 'error' })
+  expect(parseLog('[12:00:04] [T-4] [tool_result ERR] exit 1 boom')).toMatchObject({ kind: '↳ failed', color: 'error' })
+  const divider = { kind: 'turn', turn: 1, at: '12:00:00', date: '2026-12-11', text: null, start: 'send', task: '8288a030' } as const
+  expect(dividerLine({ ...divider, denied: 2 }, '2026-12-11')).toBe('── turn · 12:00 · send 8288a030 · 2 blocked ──')
+  expect(dividerLine({ ...divider, denied: 0 }, '2026-12-11')).toBe('── turn · 12:00 · send 8288a030 ──')
+})
+
+test('mid-turn text shows under All; a turn with denied calls says how many on its divider, in red, on desktop and terminal', async ($, on) => {
+  const clock = base(on)
+  const conversation = [
+    { kind: 'turn', turn: 1, at: '12:15:00', date: TODAY, text: null, start: 'send', task: '11111111', denied: 2 },
+    { kind: 'send', turn: 1, at: '12:15:00', date: TODAY, text: 'Build the contract' },
+    { kind: 'text', turn: 1, at: '12:15:03', date: TODAY, text: 'Reading the spec first.' },
+    { kind: 'text', turn: 1, at: '12:15:20', date: TODAY, text: 'Now writing the contract: / - one entry per call' },
+    { kind: 'reply', turn: 1, at: '12:15:32', date: TODAY, text: null, latest: true },
+    { kind: 'turn', turn: 2, at: '12:20:00', date: TODAY, text: null, start: 'send', task: '22222222' },
+    { kind: 'send', turn: 2, at: '12:20:00', date: TODAY, text: 'Now the tests' },
+    { kind: 'text', turn: 2, at: '12:20:05', date: TODAY, text: 'Writing the first test.' },
+  ]
+  reader(on, () => ({ rows: [talker('scout', { conversation, reply: 'The contract is written.',
+    logs: ['[12:15:21] [T-4] [denied] Bash({"command": "git push origin main"}) — This command requires approval',
+      '[12:15:22] [T-5] [tool_use] Read({"file_path": "a.py"})'] })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    expect((await ui.find({ key: 'conv-all-scout' }))?.props.dimColor).toBe(false)
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    const order = ['── turn · 12:20 · send 22222222 ──', 'pair · 12:20', 'Writing the first test.', 'manager · 12:20',
+      '── turn · 12:15 · send 11111111 · 2 blocked ──', 'Latest reply', 'pair · 12:15', 'Now writing the contract: / - one entry per call',
+      'Reading the spec first.', 'manager · 12:15']
+    for (const label of order) expect(texts).toContain(label)
+    expect(order.map(label => texts.indexOf(label))).toEqual(order.map(label => texts.indexOf(label)).slice().sort((a, b) => a - b))
+    // The running turn's text reads plainly; the count is red, a plain divider stays dim.
+    expect((await ui.find({ type: 'Text', text: /^Writing the first test\.$/ }))?.props.dimColor).toBe(false)
+    const blocked = await ui.find({ type: 'Text', text: /2 blocked/ })
+    expect(blocked?.props.color).toBe('error')
+    expect(blocked?.props.dimColor).toBeFalsy()
+    expect((await ui.find({ type: 'Text', text: /^── turn · 12:20/ }))?.props.dimColor).toBe(true)
+    // Tool activity: the denied call in red, with its command.
+    await ui.press({ key: 'tools-toggle-scout' })
+    const kind = await ui.find({ type: 'Text', text: /^denied$/ })
+    expect(kind?.props.color).toBe('error')
+    expect((await ui.find({ type: 'Text', text: /^Bash: git push/ }))?.text).toBe('Bash: git push origin main — This command requires approval')
+    await ui.press({ key: 'tools-toggle-scout' })
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
+})
+
+test('a send continued by self-woken turns says so on its divider, on desktop and terminal', async ($, on) => {
+  const send = { kind: 'turn', turn: 1, at: '12:00:00', date: '2026-12-11', text: null, start: 'send', task: '8288a030' } as const
+  expect(dividerLine({ ...send, continued: ['1a2b3c4d'] }, '2026-12-11'))
+    .toBe('── turn · 12:00 · send 8288a030 · continued in self-woken 1a2b3c4d ──')
+  expect(dividerLine({ ...send, continued: ['1a2b3c4d', '5e6f7a8b'] }, '2026-12-11'))
+    .toBe('── turn · 12:00 · send 8288a030 · continued in 2 self-woken turns ──')
+  expect(dividerLine({ ...send, continued: ['1a2b3c4d', '5e6f7a8b', '9c0d1e2f'], continued_count: 5, denied: 1 }, '2026-12-11'))
+    .toBe('── turn · 12:00 · send 8288a030 · continued in 5 self-woken turns · 1 blocked ──')
+  expect(dividerLine({ ...send, continued: [] }, '2026-12-11')).toBe('── turn · 12:00 · send 8288a030 ──')
+  const clock = base(on)
+  const conversation = [
+    { kind: 'turn', turn: 1, at: '12:00:00', date: TODAY, text: null, start: 'send', task: '8288a030', continued: ['1a2b3c4d'] },
+    { kind: 'send', turn: 1, at: '12:00:00', date: TODAY, text: 'Review the branch' },
+    { kind: 'reply', turn: 1, at: '12:00:30', date: TODAY, text: 'Waiting on the sweeps.', latest: false },
+    { kind: 'turn', turn: 2, at: '12:10:00', date: TODAY, text: null, start: 'self_woken', task: '1a2b3c4d', continues: '8288a030' },
+    { kind: 'reply', turn: 2, at: '12:10:30', date: TODAY, text: null, latest: true },
+  ]
+  reader(on, () => ({ rows: [talker('scout', { conversation, reply: 'The review: ship it.' })] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'detail-scout' })
+    await clock.advance(1)
+    const texts = (await ui.findAll({ type: 'Text' })).map(item => item.text)
+    expect(texts).toContain('── turn · 12:00 · send 8288a030 · continued in self-woken 1a2b3c4d ──')
+    expect(texts).toContain('── self-woken · 12:10 · continues send 8288a030 ──')
+    // Messages keeps the send's turn, and its divider says where it went on.
+    await ui.press({ key: 'conv-messages-scout' })
+    expect(JSON.stringify(await ui.find({ key: 'row-scout' }))).toContain('continued in self-woken 1a2b3c4d')
+    await ui.press({ key: 'conv-all-scout' })
+    await ui.press({ key: 'detail-scout' })
+    await ui.unmount()
+  }
 })
