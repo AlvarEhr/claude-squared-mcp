@@ -734,6 +734,12 @@ class PermissionDenial(BaseModel):
     tool_name: str
     tool_input: dict[str, Any] | None = None
     tool_use_id: str | None = None
+    # v0.28: the denied call's main.log tag ("T-12") when its tool_use was
+    # logged (Claude); pair_tool_detail resolves it. ``reason``: the error
+    # text the CLI returned to the pair for that call (classifier, safety
+    # check or hook message), up to 400 characters.
+    tag: str | None = None
+    reason: str | None = None
 
 
 class CreateResult(BaseModel):
@@ -925,6 +931,12 @@ class AsyncTaskState(BaseModel):
     # resolves to that one root (runtime._open_implicit_turn_locked).
     woken_by: list[str] | None = None
     continues_task: str | None = None
+    # v0.28, a send (or cause-less self-woken task) that self-woken turns
+    # continue, once that chain is closed: {"scanned_until": epoch seconds,
+    # "turn_ids": [...]}. A later lookup (activity.continuation_outcome)
+    # reads those files and files written since, not every file since the
+    # send started.
+    continuation_index: dict[str, Any] | None = None
     # pair_queue. ``queue_editable``: a send whose text may be replaced or
     # cancelled while it waits (pair_create's initial message, pair_send,
     # pair_send_async, the handoff briefing); absent on compactions,

@@ -980,6 +980,60 @@ class SteerTests(unittest.TestCase):
         self.assertIn(f"  task {tid[:8]} ran 2 turns", ns["_summary"](self.spec.name, view, [], time.time(),
                                                                          "2026-12-11T00:00:00Z", "idle"))
 
+    def test_earlier_responses_are_oldest_first(self):
+        # Documented order (README "Steering a running pair"): oldest first,
+        # the final reply in ``response``; finished_at and log_line_start
+        # increase. Three turns: two follow-ups each reached the pair after
+        # the turn before had finished.
+        self.rt._current_scope = None
+        self.rt._activity.turn_closed("existing-task")
+        task = AT.register_external_task(self.spec.name, "review the branch")
+        finished = queue.Queue()
+
+        def run():
+            try:
+                finished.put(self.rt.send("review the branch", timeout_seconds=5, task_id=task.task_id))
+            except Exception as exc:
+                finished.put(exc)
+        with patch.object(AT, "mark_task_executing"):
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 3
+            while not (self.rt._current_scope and self.rt._current_scope.input_sent) and time.monotonic() < deadline:
+                time.sleep(.01)
+            scope = self.rt._current_scope
+            self.rt.steer("first follow-up")
+            first_mid = self.frame()["uuid"]
+            self.rt.steer("second follow-up")
+            second_mid = self.frame()["uuid"]
+            self._turn_result([scope.payload_uuid], "REPLY ONE")
+            self.rt._append_main_log_line("[10:00:00] [text] between turns")
+            time.sleep(0.02)  # distinct finished_at stamps on a coarse clock
+            self._turn_result([first_mid], "REPLY TWO")
+            self.rt._append_main_log_line("[10:00:01] [text] between turns")
+            time.sleep(0.02)
+            self._turn_result([second_mid], "REPLY THREE")
+            thread.join(3)
+        out = finished.get_nowait()
+        self.assertIsInstance(out, dict)
+        AT.finalize_external_task(task, status="done",
+                                  result=ClaudeAdapter()._build_send_result(self.spec, out))
+        raw = json.loads((R.async_dir() / f"{task.task_id}.json").read_text(encoding="utf-8"))["result"]
+        earlier = raw["earlier_responses"]
+        self.assertEqual([e["response"] for e in earlier], ["REPLY ONE", "REPLY TWO"])
+        self.assertEqual(raw["response"], "REPLY THREE")
+        self.assertEqual([e["followups"] for e in earlier],
+                         [["first follow-up", "second follow-up"], ["second follow-up"]])
+        starts = [e["log_line_start"] for e in earlier]
+        stamps = [e["finished_at"] for e in earlier]
+        self.assertLess(starts[0], starts[1])
+        self.assertEqual(starts[1], earlier[0]["log_line_end"] + 1)
+        self.assertLess(earlier[1]["log_line_end"], raw["log_line_end"])
+        self.assertLess(stamps[0], stamps[1])
+        polled = tool(S.pair_poll)(task.task_id)
+        self.assertLess(polled.index("REPLY ONE"), polled.index("REPLY TWO"))
+        self.assertLess(polled.index("REPLY TWO"), polled.index("REPLY THREE"))
+
     def test_a_task_without_a_late_follow_up_has_no_earlier_replies(self):
         self.scope.task_id = str(uuid.uuid4())
         self.rt.steer("folded in")

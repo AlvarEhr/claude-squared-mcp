@@ -424,9 +424,28 @@ def _turns_note(state):
     result = getattr(state, "result", None)
     earlier = (result.get("earlier_responses") if isinstance(result, dict)
                else getattr(result, "earlier_responses", None))
-    if not isinstance(earlier, list) or not earlier:
-        return ""
-    return " (%d turns: a follow-up ran as its own turn; pair_poll shows every reply)" % (len(earlier) + 1)
+    note = ""
+    if isinstance(earlier, list) and earlier:
+        note = " (%d turns: a follow-up ran as its own turn; pair_poll shows every reply)" % (len(earlier) + 1)
+    # v0.28: a send continued in self-woken turns has its report there;
+    # pair_poll(<this task>) now shows their final replies first. Counts
+    # only, as above.
+    try:
+        from claude_squared import activity
+        from claude_squared.registry import pairs_dir
+        chain = activity.continuation_outcome(pairs_dir(), state.model_dump(mode="json"))
+    except Exception:
+        chain = None
+    if chain:
+        note += (" (continued in %d self-woken turn(s); pair_poll(%s) shows their final replies %s)"
+                 % (len(chain["turns"]), json.dumps(state.task_id),
+                    "after its own" if chain.get("report_in_send") else "first"))
+    denials = (result.get("permission_denials") if isinstance(result, dict)
+               else getattr(result, "permission_denials", None))
+    n = len(denials or []) + sum(len(t.get("denials") or []) for t in (chain or {}).get("turns", []))
+    if n:
+        note += " (%d blocked action(s); pair_poll lists them)" % n
+    return note
 
 
 def _notice(r, states, view, attention):

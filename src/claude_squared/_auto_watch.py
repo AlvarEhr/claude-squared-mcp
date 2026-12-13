@@ -539,7 +539,69 @@ def _notice(pairs, name, code, message, reader):
                 5: "stopped", 6: "crashed", 7: "detached", 8: "alert", 9: "background-lost", 10: "unknown"}
     reply = (task.get("error") if task.get("status") in ("failed", "stopped") else None)
     reply = reply or result.get("response") or ""
-    preview = reply.splitlines()[0][:120] if reply else ""
+    headline = reader.get("reply_headline")
+    preview = (headline(reply) if headline else reply.splitlines()[0][:120]) if reply else ""
+    denials = list(result.get("permission_denials") or [])
+    # v0.28: the newest task may be the last of the self-woken turns that
+    # continue a send — on 2026-12-12 a trivial "that was an old timer"
+    # turn, one turn after the real report. Name the send instead, with the
+    # chain's final replies, so pair_poll(<send>) shows the whole outcome.
+    # The chain comes from the task files read above: no further reads
+    # while the hook holds its coordination lock.
+    chain = None
+    also = []
+    root_of, outcome_of = reader.get("continuation_root"), reader.get("continuation_outcome")
+    root_id = root_of(task) if root_of else None
+    root = next((t for t in tasks if isinstance(t, dict) and t.get("task_id") == root_id), None) \
+        if root_id and outcome_of else None
+    chain = outcome_of(pairs, root, tasks, view) if isinstance(root, dict) else None
+    if chain and chain.get("final"):
+        tid = root_id
+        kind = chain.get("root_kind") or "send"
+        cut = headline or (lambda text, width=120: text.strip().splitlines()[0][:width] if text.strip() else "")
+        root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
+        own = str(root_result.get("response") or "")
+        lines = []
+        for t in chain["final"]:
+            text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
+            state = "" if t.get("status") == "done" else f" [{t.get('status')}]"
+            lines.append(f"continued in self-woken task {str(t.get('task_id'))[:8]}{state}: "
+                         f"{cut(text) or '(empty)'}")
+        if chain.get("report_in_send"):
+            # The task's own reply holds the report; the turns came after.
+            lines.insert(0, cut(own) or "(empty)")
+        elif own:
+            lines.append(f"(the {kind}'s own reply, which ended while background work was still "
+                         f"out: {cut(own, 100)})")
+        preview = "\n".join(lines)
+        denials = list(root_result.get("permission_denials") or []) + [
+            d for t in chain["turns"] for d in t.get("denials") or []]
+        result = root_result  # its earlier replies, if any, are the root's
+        # Sends that finished while this chain ran: the notice names one
+        # task, and their replies would otherwise go unmentioned.
+        prefix = reader.get("_AV_SELF_WOKEN_PREFIX", "<self-woken turn>")
+        for t in sorted((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name
+                         and t.get("task_id") != root_id
+                         and not str(t.get("message") or "").startswith(prefix)
+                         and t.get("status") not in ("running", "queued")
+                         and str(t.get("started_at") or "") > str(root.get("started_at") or "")),
+                        key=lambda t: str(t.get("started_at") or "")):
+            res = t.get("result") if isinstance(t.get("result"), dict) else {}
+            what = "task"
+            text = (t.get("error") if t.get("status") in ("failed", "stopped") else None) \
+                or res.get("response") or ""
+            if "pre_tokens" in res or str(t.get("message") or "").startswith("/compact"):
+                what = "compaction"  # a CompactResult has no reply
+                text = text or (f"{res.get('pre_tokens', '?')} → {res.get('post_tokens', '?')} tokens"
+                                if "pre_tokens" in res else "")
+            continued = any(isinstance(o, dict) and o.get("continues_task") == t.get("task_id")
+                            for o in tasks)
+            also.append(f"also finished meanwhile: {what} {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
+                        f"{cut(str(text), 80) or '(empty)'}"
+                        + (" (continued; pair_poll shows the report)" if continued else "")
+                        + f" — pair_poll('{t.get('task_id')}')")
+    else:
+        chain = None
     notice = f"{name}: {outcomes.get(code, 'error')} (wait.py exit {code}); task {tid}; ctx {percent}{over}"
     if (view.get("claude_handoff") or {}).get("detached"):
         notice += "; finishing after a host restart"
@@ -555,7 +617,17 @@ def _notice(pairs, name, code, message, reader):
         notice += (f"\nEarlier repl{'y' if len(earlier) == 1 else 'ies'} in this task: {len(earlier)} "
                    f"(a follow-up ran as its own turn after the pair had finished; pair_poll shows "
                    f"{'it' if len(earlier) == 1 else 'them'})")
-    notice += f"\npair_poll('{tid}') for full reply."
+    brief = reader.get("denial_lines")
+    if denials and brief:
+        # v0.28: name the blocked calls (tool, command, why), not just a count.
+        notice += (f"\n⛔ {len(denials)} blocked action(s); retry needs the USER's explicit "
+                   f"authorization: " + "; ".join(brief(denials, 5, 60, 50)))
+    for line in also[-2:]:
+        notice += "\n" + line
+    if len(also) > 2:
+        notice += f"\n(+{len(also) - 2} more finished meanwhile)"
+    notice += (f"\npair_poll('{tid}') for the full report (the {chain.get('root_kind') or 'send'} "
+               f"and its self-woken turns)." if chain else f"\npair_poll('{tid}') for full reply.")
     if code == 3:
         notice += (f" Work continues. Re-arm: CLAUDE_HOME={shlex.quote(pairs.parent.as_posix())} "
                    f"python {shlex.quote((pairs / 'wait.py').as_posix())} {shlex.quote(name)} --ignore-alert")

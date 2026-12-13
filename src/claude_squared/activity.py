@@ -768,6 +768,266 @@ def pair_activity_view(pairs_dir, pair, now=None, grace_seconds=5.0,
         view["verdict"] = "settling" if settling else "idle"
     view["reasons"] = busy + unknown
     return view
+
+
+# A send whose turn launched background work often ends on an interim reply
+# ("the scouts are out") and its real report lands in a self-woken turn that
+# continues it (``continues_task``, v0.26). Seen 2026-12-12: a manager's
+# completion notice named the chain's LAST turn ("That was an old wait timer
+# finishing") and pair_poll(<send>) showed the interim, so the report one turn
+# earlier went unread until the manager asked the pair to repeat it. Shared by
+# wait.py, the auto-watch hook, pair_poll and the Codex completion callback.
+OUTCOME_TURNS_CAP = 3
+# Continuations start after their send; a little slack covers a file whose
+# mtime and started_at come from different clocks.
+_AV_CHAIN_SLACK_S = 120.0
+_AV_SUMMARY_RE = None
+
+
+def continuation_root(task):
+    """The task id a self-woken task continues (its chain's root send), or
+    None for a send or a self-woken task with no known cause."""
+    if not isinstance(task, dict):
+        return None
+    msg = task.get("message")
+    if not (isinstance(msg, str) and msg.startswith(_AV_SELF_WOKEN_PREFIX)):
+        return None
+    root = task.get("continues_task")
+    return root if isinstance(root, str) and root else None
+
+
+def _av_launched(result):
+    if not isinstance(result, dict):
+        return False
+    return bool(result.get("background_launch_ids") or result.get("background_launches"))
+
+
+def _av_summary_re():
+    global _AV_SUMMARY_RE
+    if _AV_SUMMARY_RE is None:
+        import re
+        _AV_SUMMARY_RE = re.compile(r"<summary>(.*?)(?:</summary>|$)", re.S | re.I)
+    return _AV_SUMMARY_RE
+
+
+def _av_has_summary(text):
+    m = _av_summary_re().search(text) if isinstance(text, str) else None
+    return bool(m and m.group(1).strip())
+
+
+def _av_chain_turn(data):
+    res = data.get("result") if isinstance(data.get("result"), dict) else {}
+    ids = res.get("background_launch_ids")
+    return {
+        "task_id": data.get("task_id"), "status": data.get("status"),
+        "started_at": data.get("started_at"), "finished_at": data.get("finished_at"),
+        "response": res.get("response") if isinstance(res.get("response"), str) else "",
+        "error": data.get("error") if isinstance(data.get("error"), str) else None,
+        "launched": _av_launched(res),
+        "launch_ids": [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else [],
+        "denials": [d for d in (res.get("permission_denials") or []) if isinstance(d, dict)],
+        "log_line_start": res.get("log_line_start"), "log_line_end": res.get("log_line_end"),
+    }
+
+
+def _av_chain_member(data, rid, pair):
+    return (isinstance(data, dict) and continuation_root(data) == rid
+            and (not pair or data.get("pair_name") == pair))
+
+
+def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=20000):
+    """The self-woken turns that continue ``root`` (a task dict), or None.
+
+    None when ``root`` is itself a continuation, launched no background work,
+    or nothing continues it. Otherwise a dict:
+
+    - ``turns``: oldest first, each {task_id, status, started_at,
+      finished_at, response, error, launched, launch_ids, denials,
+      log_line_start, log_line_end}.
+    - ``final``: the replies to show, at most OUTCOME_TURNS_CAP, oldest
+      first, chosen by priority: the latest reply with a <summary> block
+      (even from a turn that launched more, a report that started a test
+      run), the first turn of the trailing run of turns that launched no
+      background work (the pair's first words once its work was in: the
+      likely report), then that run's newest turns ("that was an old
+      timer"). The last turn alone when every turn launched more and none
+      has a <summary>.
+    - ``report_in_send``: the chain is closed, the root's own reply has a
+      <summary> block and no turn's does: the report came first and the
+      turns are afterthoughts (2026-12-13: a leftover timer woke one
+      "nothing changed" turn).
+    - ``open``: a turn is still running or queued. ``more``: ``open``, or
+      ``view`` (pair_activity_view) holds a background task or a live
+      wake-up of THIS chain (by launch id; stale entries don't count) —
+      more turns may follow, so the caller says "so far".
+    - ``root_kind``: "send", or "self-woken turn" for a root that was itself
+      woken by something unknown.
+    - ``index``: {"scanned_until", "turn_ids", "complete"} — saved on the
+      root's record (``continuation_index``) when the chain is closed and
+      ``complete`` (every file read, none skipped), it limits the next
+      lookup to those files and files written since.
+
+    ``tasks``: task dicts the caller already read (the hook's notice): no
+    file is read then. Otherwise only files written since the root started
+    (or since its index) are read, and only those naming it parsed. Never
+    raises."""
+    try:
+        if not isinstance(root, dict) or continuation_root(root):
+            return None
+        # Only a turn that launched background work can be continued: the
+        # cheap gate before reading any other file.
+        root_res = root.get("result") if isinstance(root.get("result"), dict) else {}
+        if not _av_launched(root_res):
+            return None
+        rid, pair = root.get("task_id"), root.get("pair_name")
+        if not (isinstance(rid, str) and rid):
+            return None
+        found = {}
+        scanned_until = time.time()
+        # A lookup that skipped a file (unreadable, a torn write, the scan
+        # limit) may have missed a turn: its index is never saved, or that
+        # turn would be left out of every later lookup.
+        complete = tasks is None
+        if tasks is not None:
+            for data in tasks:
+                if _av_chain_member(data, rid, pair):
+                    found[data.get("task_id")] = _av_chain_turn(data)
+        else:
+            adir = Path(pairs_dir) / "async"
+            index = root.get("continuation_index")
+            cutoff = None
+            if isinstance(index, dict) and isinstance(index.get("scanned_until"), (int, float)):
+                cutoff = float(index["scanned_until"]) - _AV_CHAIN_SLACK_S
+                for tid in index.get("turn_ids") or []:
+                    data, err = _av_read_json(adir / ("%s.json" % tid), attempts=2)
+                    if _av_chain_member(data, rid, pair):
+                        found[data.get("task_id")] = _av_chain_turn(data)
+                    elif err and err != "missing":  # a pruned turn is gone for good
+                        complete = False
+            if cutoff is None:
+                started = _av_parse(root.get("started_at"))
+                cutoff = started.timestamp() - _AV_CHAIN_SLACK_S if started else 0.0
+            read = 0
+            for e in os.scandir(str(adir)):
+                if not e.name.endswith(".json") or e.name.startswith(".") or e.name[:-5] == rid:
+                    continue
+                try:
+                    if e.stat().st_mtime < cutoff:
+                        continue
+                    with open(e.path, "r", encoding="utf-8") as f:
+                        text = f.read()
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError):
+                    complete = False
+                    continue
+                read += 1
+                if read > scan_limit:
+                    complete = False
+                    break
+                if rid not in text:
+                    continue
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    complete = False
+                    continue
+                if _av_chain_member(data, rid, pair):
+                    found[data.get("task_id")] = _av_chain_turn(data)
+        turns = sorted(found.values(), key=lambda t: str(t.get("started_at") or ""))
+        if not turns:
+            return None
+        ended = [t for t in turns if t.get("status") not in ("running", "queued")]
+        run = []
+        for t in reversed(ended):
+            if t["launched"]:
+                break
+            run.insert(0, t)
+        reports = [t for t in ended if _av_has_summary(t.get("response"))]
+        # By priority — the latest <summary> reply, the first of the run
+        # (the pair's first words once its work was in: the likely report),
+        # then the newest — at most OUTCOME_TURNS_CAP, shown oldest first.
+        # The chain's latest ended turn is always a candidate, so a run that
+        # is empty (every turn launched more) still shows where it got to.
+        picked = []
+        for t in reports[-1:] + run[:1] + run[::-1] + ended[-1:]:
+            if t not in picked and len(picked) < OUTCOME_TURNS_CAP:
+                picked.append(t)
+        final = [t for t in ended if t in picked]
+        is_open = len(ended) < len(turns)
+        more = is_open
+        if not more and isinstance(view, dict):
+            ids = set(i for i in root_res.get("background_launch_ids") or [] if isinstance(i, str))
+            for t in turns:
+                ids.update(t["launch_ids"])
+            more = any(isinstance(b, dict) and b.get("task_id") in ids and not b.get("stale")
+                       for b in view.get("background") or []) or any(
+                isinstance(w, dict) and w.get("task_id") in ids for w in view.get("wake_pending") or [])
+        msg = root.get("message")
+        return {"root": rid, "turns": turns, "final": final, "open": is_open, "more": bool(more),
+                # Only once the chain is closed: a pair told to end every
+                # reply with <summary> puts one in its interim too.
+                "report_in_send": (_av_has_summary(root_res.get("response")) and not reports
+                                   and not more),
+                "root_kind": ("self-woken turn" if isinstance(msg, str)
+                              and msg.startswith(_AV_SELF_WOKEN_PREFIX) else "send"),
+                "index": {"scanned_until": scanned_until, "complete": complete,
+                          "turn_ids": [t["task_id"] for t in turns if t.get("task_id")]}}
+    except Exception:
+        return None
+
+
+def reply_headline(text, width=120):
+    """A reply's most telling line: the first line of its <summary> block
+    when it has one (a reply that opens with the tag otherwise previews as a
+    bare "<summary>"), else its first non-blank line; cut to ``width``."""
+    if not isinstance(text, str):
+        return ""
+    m = _av_summary_re().search(text)
+    body = m.group(1) if m and m.group(1).strip() else text
+    for line in body.splitlines():
+        line = line.strip()
+        if line:
+            return line[:width]
+    return ""
+
+
+def _av_denial_input(tool_input):
+    if not isinstance(tool_input, dict):
+        return str(tool_input or "")
+    for key in ("command", "file_path", "notebook_path", "path", "url", "pattern",
+                "query", "description", "prompt", "detail", "rationale"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    try:
+        return json.dumps(tool_input, ensure_ascii=False, default=str) if tool_input else ""
+    except (TypeError, ValueError):
+        return str(tool_input)
+
+
+def _av_cut(text, width):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def denial_lines(denials, limit=5, width=80, reason_width=70):
+    """One short line per denied tool call — "[T-12] Bash: git push origin
+    main — <why>" — for at most ``limit``, then "+N more". ``denials``: task
+    results' ``permission_denials`` (dicts: tool_name, tool_input, and from
+    v0.28 the main.log ``tag`` and the CLI's ``reason`` when known)."""
+    items = [d for d in (denials or []) if isinstance(d, dict)]
+    out = []
+    for d in items[:limit]:
+        text = _av_cut(_av_denial_input(d.get("tool_input")), width)
+        tag = d.get("tag")
+        reason = _av_cut(d.get("reason"), reason_width) if d.get("reason") else ""
+        out.append("%s%s%s%s" % ("[%s] " % tag if isinstance(tag, str) and tag else "",
+                                 d.get("tool_name") or "?", ": " + text if text else "",
+                                 " — " + reason if reason else ""))
+    if len(items) > limit:
+        out.append("+%d more" % (len(items) - limit))
+    return out
 # ---- END STDLIB ACTIVITY VIEW ----
 
 
