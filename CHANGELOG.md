@@ -16,24 +16,26 @@ All notable changes to this project are documented here. Format follows
     stopped send) now leads with `⏩ CONTINUED`: the final replies of the
     self-woken turns that continue the send, each headed "continued in
     self-woken task X", then the send's own reply, headed "it ended while
-    background work was still out". The final replies are the trailing
-    turns that launched no more background work, led by the latest
-    `<summary>` reply if that turn launched something itself; at most
-    three, keeping the oldest (the likely report) and the newest. While
+    background work was still out". At most three final replies, oldest
+    first, chosen in this order: the latest `<summary>` reply, the first of
+    the trailing turns that launched no more background work (the likely
+    report), then the newest of those. While
     this chain still has a turn, background work or a wake-up of its own
     out, `⏩ CONTINUING` labels them "so far". When the send's own reply
-    holds the `<summary>` and no turn does, the send's reply leads and
+    holds the `<summary>` and no turn does (once the chain is closed),
+    the send's reply leads and
     the turns follow it. Verbose output adds a `continuation` object;
     summary mode's report file holds every reply in full.
   - The auto-watch notice names the send, not the chain's last task, with
     each final reply's first line and the send's own, and up to two other
-    sends that finished meanwhile. `wait.py <pair>` says `final reply:
+    tasks that finished meanwhile (compactions named, continued sends marked). `wait.py <pair>` says `final reply:
     send X continued in N self-woken turn(s)` and lists them. The Codex
     completion callback counts the continuation. Each of these points at
     `pair_poll(<send>)`.
   - A closed chain's turn ids are saved on the send's record
-    (`continuation_index`), so later lookups read only those files and
-    newer ones.
+    (`continuation_index`, only after every file was read, refreshed
+    hourly, written as that one key), so later lookups read only those
+    files and newer ones.
   - A self-woken task's record and render are unchanged; its poll adds a
     line pointing back to the send.
   - Notice previews show a reply's `<summary>` text instead of a bare

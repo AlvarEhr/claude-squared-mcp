@@ -1112,16 +1112,18 @@ its own async task, so nothing about it is hidden:
 - **the send's watcher gets the report** (0.28). `pair_poll(<send>)` leads
   with `⏩ CONTINUED`: the final replies of the self-woken turns that continue
   it, each headed `continued in self-woken task <id>`, then the send's own
-  reply, headed "it ended while background work was still out". The final
-  replies are the trailing turns that launched no more background work (the
-  report, and perhaps an "old timer finished" afterthought), led by the
-  latest reply with a `<summary>` block if that turn launched something
-  itself; if every turn launched more, the last one. At most three: the
-  oldest (the likely report) and the newest. While this chain still has a
-  turn running, or background work or a wake-up of its own launches (stale
-  entries aside), it says `⏩ CONTINUING` and labels them "so far"; other
-  work on the pair doesn't count. If the send's own reply has a `<summary>`
-  and no continuing turn does, the report came first: the send's reply
+  reply, headed "it ended while background work was still out". At most
+  three final replies are shown, oldest first, chosen in this order: the
+  latest reply with a `<summary>` block (even from a turn that launched more
+  work), the first of the trailing turns that launched no more background
+  work (the pair's first words once its work was in: the likely report),
+  then the newest of those (an "old timer finished" afterthought). If every
+  turn launched more and none has a `<summary>`, the last one. While this
+  chain still has a turn running, or background work or a wake-up of its
+  own launches (stale entries aside), it says `⏩ CONTINUING` and labels
+  them "so far"; other work on the pair doesn't count. Once the chain is
+  closed, if the send's own reply has a `<summary>` and no continuing turn
+  does, the report came first: the send's reply
   leads and the turns follow it under `⏩ CONTINUED AFTER THIS REPLY`. A
   root that was itself a self-woken turn with no known cause is called
   "this self-woken turn". The same layout appears for a stopped send and in
@@ -1129,13 +1131,14 @@ its own async task, so nothing about it is hidden:
   in full, the send's earlier replies included) and verbose mode (plus a
   `continuation` object). The auto-watch notice names the send rather than
   the chain's last task, with each final reply's first line, and adds up to
-  two other sends of the pair that finished meanwhile. `wait.py <pair>`
+  two other tasks of the pair that finished meanwhile (a compaction named as
+  such, a send continued in its own self-woken turns marked so). `wait.py <pair>`
   ends its summary with `final reply: send <id> continued in N self-woken
   turn(s)`. The Codex completion callback counts the turns. All of them
   point at `pair_poll(<send>)`, so the report never has to be asked for
-  again. Once the chain is closed, its turn ids are saved on the send's
-  record (`continuation_index`), so later lookups read only those files and
-  newer ones.
+  again. Once the chain is closed and every file was read, its turn ids are
+  saved on the send's record (`continuation_index`, refreshed hourly), so
+  later lookups read only those files and newer ones.
 
 **Background protection (0.16.0).** Killing a runtime kills its background work,
 and the pair never wakes for it. So:
