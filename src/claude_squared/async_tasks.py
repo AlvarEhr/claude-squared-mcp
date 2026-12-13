@@ -289,28 +289,47 @@ def note_continuation_index(task_id: str, index: dict) -> bool:
     """Save a closed chain's index on its root's record (v0.28,
     AsyncTaskState.continuation_index). Best-effort and non-blocking: a
     poll never waits for the control lock, and only a finished record is
-    rewritten. True when saved."""
+    rewritten. Only that key changes, in the record's raw JSON: a round
+    trip through this version's model would drop fields a newer server
+    wrote. True when saved."""
+    with _states_guard:
+        if task_id in _unsaved_results:
+            return False  # the record on disk is not this task's latest
+    path = _task_path(task_id)
     lock = None
     try:
-        state = load_task(task_id)
-        if state is None or state.status not in ("done", "stopped", "failed"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("status") not in ("done", "stopped", "failed"):
             return False
-        if state.continuation_index == index:
+        if data.get("continuation_index") == index:
             return True
-        lock = control_lock(state.pair_name)
+        lock = control_lock(str(data.get("pair_name")))
         lock.acquire(timeout=0)
     except Exception:
         return False
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        state = load_task(task_id)  # re-read under the lock
-        if state is None or state.status not in ("done", "stopped", "failed"):
+        data = json.loads(path.read_text(encoding="utf-8"))  # re-read under the lock
+        if not isinstance(data, dict) or data.get("status") not in ("done", "stopped", "failed"):
             return False
-        state.continuation_index = index
-        _save(state)
-        return True
+        data["continuation_index"] = index
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(4):
+            try:
+                tmp.replace(path)
+                return True
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.02 * (attempt + 1))  # a Windows reader holds the file
+        return False
     except Exception:
         return False
     finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         lock.release()
 
 

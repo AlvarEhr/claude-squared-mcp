@@ -587,10 +587,19 @@ def _notice(pairs, name, code, message, reader):
                          and str(t.get("started_at") or "") > str(root.get("started_at") or "")),
                         key=lambda t: str(t.get("started_at") or "")):
             res = t.get("result") if isinstance(t.get("result"), dict) else {}
+            what = "task"
             text = (t.get("error") if t.get("status") in ("failed", "stopped") else None) \
                 or res.get("response") or ""
-            also.append(f"also finished meanwhile: task {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
-                        f"{cut(str(text), 80) or '(empty)'} — pair_poll('{t.get('task_id')}')")
+            if "pre_tokens" in res or str(t.get("message") or "").startswith("/compact"):
+                what = "compaction"  # a CompactResult has no reply
+                text = text or (f"{res.get('pre_tokens', '?')} → {res.get('post_tokens', '?')} tokens"
+                                if "pre_tokens" in res else "")
+            continued = any(isinstance(o, dict) and o.get("continues_task") == t.get("task_id")
+                            for o in tasks)
+            also.append(f"also finished meanwhile: {what} {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
+                        f"{cut(str(text), 80) or '(empty)'}"
+                        + (" (continued; pair_poll shows the report)" if continued else "")
+                        + f" — pair_poll('{t.get('task_id')}')")
     else:
         chain = None
     notice = f"{name}: {outcomes.get(code, 'error')} (wait.py exit {code}); task {tid}; ctx {percent}{over}"

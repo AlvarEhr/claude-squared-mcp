@@ -214,6 +214,27 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual([t["response"] for t in out["final"]], ["<summary>done</summary>", "old timer"])
         self.assertFalse(out["report_in_send"])
 
+    def test_a_summary_report_inside_the_run_is_kept(self):
+        # [P1, R(summary), a1, a2] after the last launch: R survives the cap.
+        out = self.outcome(self.turns(("waiting", ["L1"]), ("A done, B still out", []),
+                                      ("<summary>R</summary>", []), ("timer 1", []), ("timer 2", [])))
+        self.assertEqual([t["response"] for t in out["final"]],
+                         ["A done, B still out", "<summary>R</summary>", "timer 2"])
+
+    def test_a_summary_progress_turn_does_not_push_out_the_run_start(self):
+        # [T1 summary+launch | R, a1, a2]: R (no summary) is still kept.
+        out = self.outcome(self.turns(("<summary>progress</summary>", ["L1"]), ("REPORT", []),
+                                      ("timer 1", []), ("timer 2", [])))
+        self.assertEqual([t["response"] for t in out["final"]],
+                         ["<summary>progress</summary>", "REPORT", "timer 2"])
+
+    def test_report_in_send_waits_for_the_chain_to_close(self):
+        root = dict(self.ROOT, result={"response": "<summary>interim</summary>",
+                                       "background_launch_ids": ["L0"]})
+        tasks = self.turns(("still going", ["L1"]))
+        self.assertFalse(self.outcome(tasks, root=root, view={"background": [{"task_id": "L1"}]})
+                         ["report_in_send"])
+
     def test_report_in_the_send_itself(self):
         root = dict(self.ROOT, result={"response": "<summary>all fixed</summary>",
                                        "background_launch_ids": ["L0"]})
@@ -284,6 +305,46 @@ class ReviewRoundTests(ChainCase):
         # would find nothing: the index is what was used.
         self.assertIsNone(A.continuation_outcome(R.pairs_dir(), dict(
             root, continuation_index={"scanned_until": time.time() + 3600, "turn_ids": []})))
+
+    def test_the_index_is_saved_only_after_a_complete_read(self):
+        sid, turns = self.chain()
+        bad = R.async_dir() / f"{uuid.uuid4()}.json"
+        bad.write_text('{"torn": "' + sid, encoding="utf-8")  # names the send, unparsable
+        self.poll(sid)
+        self.assertNotIn("continuation_index", self.raw(sid))
+        bad.unlink()
+        # A newer server's field survives the index write (raw JSON update).
+        raw = self.raw(sid)
+        raw["future_field"] = {"kept": True}
+        (R.async_dir() / f"{sid}.json").write_text(json.dumps(raw), encoding="utf-8")
+        self.poll(sid)
+        raw = self.raw(sid)
+        self.assertEqual(raw["future_field"], {"kept": True})
+        self.assertEqual(raw["continuation_index"]["turn_ids"], [t.task_id for t in turns])
+        self.assertNotIn("complete", raw["continuation_index"])
+        # Nothing new for over an hour: scanned_until moves on.
+        raw["continuation_index"]["scanned_until"] -= 7200
+        old = raw["continuation_index"]["scanned_until"]
+        (R.async_dir() / f"{sid}.json").write_text(json.dumps(raw), encoding="utf-8")
+        self.poll(sid)
+        self.assertGreater(self.raw(sid)["continuation_index"]["scanned_until"], old + 7000)
+
+    def test_hook_labels_compactions_and_continued_sends_meanwhile(self):
+        sid = self.send(started("n1"), result("interim A"))
+        other = self.send(started("n2"), result("interim B"))
+        self.wake(notified("n2"), text="B's report")
+        compact = AT.register_external_task(self.pair, "/compact")
+        AT.finalize_external_task(compact, status="done", result=S.CompactResult(
+            name=self.pair, session_id="s", pre_tokens=900, post_tokens=100, duration_ms=1,
+            trigger="manual"))
+        self.wake(notified("n1"), text=REPORT)
+        reader = runpy.run_path(str(W.install_wait_script(Path(HOME.name) / f"w-{uuid.uuid4().hex[:8]}.py")))
+        notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader)
+        self.assertIn(f"task {sid};", notice.splitlines()[0])
+        self.assertIn(f"also finished meanwhile: task {other[:8]} [done]: interim B (continued; pair_poll "
+                      f"shows the report) — pair_poll('{other}')", notice)
+        self.assertIn(f"also finished meanwhile: compaction {compact.task_id[:8]} [done]: 900 → 100 tokens",
+                      notice)
 
     def test_hook_mentions_a_send_that_finished_meanwhile(self):
         sid = self.send(started("m1"), result("interim A"))

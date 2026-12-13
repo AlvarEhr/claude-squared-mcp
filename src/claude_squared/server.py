@@ -3461,6 +3461,9 @@ def _self_woken_link_line(state: AsyncTaskState) -> str | None:
               f"(up to three) of the self-woken turns continuing it")
 
 
+_CONTINUATION_INDEX_REFRESH_S = 3600.0
+
+
 def _continuation(state: AsyncTaskState) -> dict | None:
     """activity.continuation_outcome for a task the pair continued in
     self-woken turns, judged against this process's activity view (only
@@ -3478,10 +3481,15 @@ def _continuation(state: AsyncTaskState) -> dict | None:
             reg_mod.pairs_dir(), state.model_dump(mode="json"), view=view)
     except Exception:
         return None
-    if outcome and not outcome["more"]:
+    if outcome and not outcome["more"] and outcome["index"].get("complete"):
+        # Saved on a new turn list, and at most hourly otherwise so that
+        # scanned_until moves on and an old send's lookup stays short.
         saved = state.continuation_index or {}
-        if saved.get("turn_ids") != outcome["index"]["turn_ids"]:
-            async_tasks.note_continuation_index(state.task_id, outcome["index"])
+        index = {k: outcome["index"][k] for k in ("scanned_until", "turn_ids")}
+        stamp = saved.get("scanned_until")
+        if (saved.get("turn_ids") != index["turn_ids"] or not isinstance(stamp, (int, float))
+                or index["scanned_until"] - stamp > _CONTINUATION_INDEX_REFRESH_S):
+            async_tasks.note_continuation_index(state.task_id, index)
     return outcome
 
 

@@ -844,24 +844,27 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
     - ``turns``: oldest first, each {task_id, status, started_at,
       finished_at, response, error, launched, launch_ids, denials,
       log_line_start, log_line_end}.
-    - ``final``: the replies to show. The trailing run of turns that
-      launched no background work (the pair's closing words once its work
-      was in: a report, then perhaps "that was an old timer"), led by the
-      latest reply with a <summary> block when that turn launched something
-      itself (a report that started a test run). The last turn alone when
-      every turn launched more. At most OUTCOME_TURNS_CAP: the oldest (the
-      likely report) and the newest.
-    - ``report_in_send``: the root's own reply has a <summary> block and no
-      turn's does: the report came first and the turns are afterthoughts
-      (2026-12-13: a leftover timer woke one "nothing changed" turn).
+    - ``final``: the replies to show, at most OUTCOME_TURNS_CAP, oldest
+      first, chosen by priority: the latest reply with a <summary> block
+      (even from a turn that launched more, a report that started a test
+      run), the first turn of the trailing run of turns that launched no
+      background work (the pair's first words once its work was in: the
+      likely report), then that run's newest turns ("that was an old
+      timer"). The last turn alone when every turn launched more and none
+      has a <summary>.
+    - ``report_in_send``: the chain is closed, the root's own reply has a
+      <summary> block and no turn's does: the report came first and the
+      turns are afterthoughts (2026-12-13: a leftover timer woke one
+      "nothing changed" turn).
     - ``open``: a turn is still running or queued. ``more``: ``open``, or
       ``view`` (pair_activity_view) holds a background task or a live
       wake-up of THIS chain (by launch id; stale entries don't count) —
       more turns may follow, so the caller says "so far".
     - ``root_kind``: "send", or "self-woken turn" for a root that was itself
       woken by something unknown.
-    - ``index``: {"scanned_until", "turn_ids"} — saved on the root's record
-      once the chain is closed (``continuation_index``), it limits the next
+    - ``index``: {"scanned_until", "turn_ids", "complete"} — saved on the
+      root's record (``continuation_index``) when the chain is closed and
+      ``complete`` (every file read, none skipped), it limits the next
       lookup to those files and files written since.
 
     ``tasks``: task dicts the caller already read (the hook's notice): no
@@ -881,6 +884,10 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
             return None
         found = {}
         scanned_until = time.time()
+        # A lookup that skipped a file (unreadable, a torn write, the scan
+        # limit) may have missed a turn: its index is never saved, or that
+        # turn would be left out of every later lookup.
+        complete = tasks is None
         if tasks is not None:
             for data in tasks:
                 if _av_chain_member(data, rid, pair):
@@ -892,9 +899,11 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
             if isinstance(index, dict) and isinstance(index.get("scanned_until"), (int, float)):
                 cutoff = float(index["scanned_until"]) - _AV_CHAIN_SLACK_S
                 for tid in index.get("turn_ids") or []:
-                    data, _err = _av_read_json(adir / ("%s.json" % tid), attempts=2)
+                    data, err = _av_read_json(adir / ("%s.json" % tid), attempts=2)
                     if _av_chain_member(data, rid, pair):
                         found[data.get("task_id")] = _av_chain_turn(data)
+                    elif err and err != "missing":  # a pruned turn is gone for good
+                        complete = False
             if cutoff is None:
                 started = _av_parse(root.get("started_at"))
                 cutoff = started.timestamp() - _AV_CHAIN_SLACK_S if started else 0.0
@@ -907,16 +916,21 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
                         continue
                     with open(e.path, "r", encoding="utf-8") as f:
                         text = f.read()
+                except FileNotFoundError:
+                    continue
                 except (OSError, ValueError):
+                    complete = False
                     continue
                 read += 1
                 if read > scan_limit:
+                    complete = False
                     break
                 if rid not in text:
                     continue
                 try:
                     data = json.loads(text)
                 except ValueError:
+                    complete = False
                     continue
                 if _av_chain_member(data, rid, pair):
                     found[data.get("task_id")] = _av_chain_turn(data)
@@ -930,13 +944,14 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
                 break
             run.insert(0, t)
         reports = [t for t in ended if _av_has_summary(t.get("response"))]
-        final = list(run)
-        if reports and reports[-1] not in run:
-            final.insert(0, reports[-1])
-        if not final and ended:
-            final = [ended[-1]]
-        if len(final) > OUTCOME_TURNS_CAP:
-            final = final[:1] + final[1 - OUTCOME_TURNS_CAP:]
+        # By priority — the latest <summary> reply, the first of the run
+        # (the pair's first words once its work was in: the likely report),
+        # then the newest — at most OUTCOME_TURNS_CAP, shown oldest first.
+        picked = []
+        for t in (reports[-1:] + run[:1] + run[::-1]) or ended[-1:]:
+            if t not in picked and len(picked) < OUTCOME_TURNS_CAP:
+                picked.append(t)
+        final = [t for t in ended if t in picked]
         is_open = len(ended) < len(turns)
         more = is_open
         if not more and isinstance(view, dict):
@@ -948,10 +963,13 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
                 isinstance(w, dict) and w.get("task_id") in ids for w in view.get("wake_pending") or [])
         msg = root.get("message")
         return {"root": rid, "turns": turns, "final": final, "open": is_open, "more": bool(more),
-                "report_in_send": _av_has_summary(root_res.get("response")) and not reports,
+                # Only once the chain is closed: a pair told to end every
+                # reply with <summary> puts one in its interim too.
+                "report_in_send": (_av_has_summary(root_res.get("response")) and not reports
+                                   and not more),
                 "root_kind": ("self-woken turn" if isinstance(msg, str)
                               and msg.startswith(_AV_SELF_WOKEN_PREFIX) else "send"),
-                "index": {"scanned_until": scanned_until,
+                "index": {"scanned_until": scanned_until, "complete": complete,
                           "turn_ids": [t["task_id"] for t in turns if t.get("task_id")]}}
     except Exception:
         return None
