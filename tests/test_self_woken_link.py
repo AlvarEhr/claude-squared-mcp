@@ -611,6 +611,16 @@ class DisplayTests(LinkCase):
                       self.poll(nxt.task_id).splitlines())
         verbose = json.loads(tool(S.pair_poll)(nxt.task_id, verbose=True))
         self.assertEqual((verbose["woken_by"], verbose["continues_task"]), (["C3"], woke.task_id))
+        # v0.28: polling that root shows the turn continuing it, and calls
+        # the root what it is, never "this send".
+        root = self.poll(woke.task_id)
+        self.assertTrue(root.startswith("⏩ CONTINUED: this self-woken turn launched background work"),
+                        root[:120])
+        self.assertIn("━━━ this self-woken turn's own reply (it ended while background work was still "
+                      "out) ━━━", root)
+        self.assertNotIn("this send", root)
+        self.assertIn(f"pair_poll('{woke.task_id}') shows that self-woken turn",
+                      self.poll(nxt.task_id))
 
 
 if __name__ == "__main__":

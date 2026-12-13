@@ -86,14 +86,15 @@ class PollTests(ChainCase):
     def test_poll_of_the_send_leads_with_the_chain_final_replies(self):
         sid, (first, report, tail) = self.chain()
         out = self.poll(sid)
-        self.assertTrue(out.startswith("⏩ CONTINUED: this send's turn ended on an interim reply; the "
-                                       "pair finished in 3 self-woken turns"), out[:200])
+        self.assertTrue(out.startswith("⏩ CONTINUED: this send launched background work and the pair "
+                                       "carried on in 3 self-woken turns"), out[:200])
         self.assertIn(f"━━━ continued in self-woken task {report.task_id[:8]}", out)
         self.assertNotIn(f"━━━ continued in self-woken task {first.task_id[:8]}", out)
         # The report, then the afterthought, then the interim (secondary).
         self.assertLess(out.index("Details follow."), out.index("That was an old timer"))
-        self.assertLess(out.index("That was an old timer"), out.index("━━━ the send's own reply (interim) ━━━"))
-        self.assertLess(out.index("(interim) ━━━"), out.index("The scouts are out"))
+        own = "━━━ this send's own reply (it ended while background work was still out) ━━━"
+        self.assertLess(out.index("That was an old timer"), out.index(own))
+        self.assertLess(out.index(own), out.index("The scouts are out"))
 
         summary = tool(S.pair_poll)(sid, summary=True)
         self.assertIn("Stage 4 is built on branch-x; tip abc123.", summary)
@@ -102,7 +103,7 @@ class PollTests(ChainCase):
         text = report_file.read_text(encoding="utf-8")
         self.assertIn("Details follow.", text)
         self.assertLess(text.index("Details follow."), text.index("The scouts are out"))
-        self.assertIn("Full replies (the send and its continuation)", summary)
+        self.assertIn("Full replies (this task and the self-woken turns continuing it)", summary)
 
         verbose = json.loads(tool(S.pair_poll)(sid, verbose=True))
         self.assertEqual([t["task_id"] for t in verbose["continuation"]["final"]],
@@ -120,8 +121,10 @@ class PollTests(ChainCase):
         sid = self.send(started("d1"), started("d2"), result("interim"))
         self.wake(notified("d1"), text="progress one")
         out = self.poll(sid)  # d2 is still out
-        self.assertTrue(out.startswith("⏩ CONTINUING:"), out[:120])
-        self.assertIn("is not done", out)
+        self.assertTrue(out.startswith("⏩ CONTINUING: this send launched background work and the pair "
+                                       "carries on in 1 self-woken turn"), out[:120])
+        self.assertIn("This chain still has background work out", out)
+        self.assertIn("Its final reply so far:", out)
         self.assertIn("progress one", out)
 
     def test_send_without_a_continuation_renders_as_before(self):
@@ -145,7 +148,8 @@ class WatcherTests(ChainCase):
         self.assertIn(f"continued in self-woken task {report.task_id[:8]}: "
                       f"Stage 4 is built on branch-x; tip abc123.", notice)
         self.assertIn(f"continued in self-woken task {tail.task_id[:8]}: That was an old timer", notice)
-        self.assertIn("(the send's own reply was interim: The scouts are out; I'll report.)", notice)
+        self.assertIn("(the send's own reply, which ended while background work was still out: "
+                      "The scouts are out; I'll report.)", notice)
         self.assertTrue(notice.endswith(f"pair_poll('{sid}') for the full report (the send and its "
                                         f"self-woken turns)."), notice)
         # Without the reader's helpers (an old wait.py) the notice is as before.
@@ -177,6 +181,119 @@ class WatcherTests(ChainCase):
         self.assertIn(f"{sid}=done (continued in 3 self-woken turn(s); pair_poll(\"{sid}\") shows their "
                       f"final replies first)", text)
         self.assertNotIn("Stage 4", text)  # the callback never carries pair output
+
+
+class SelectionTests(unittest.TestCase):
+    """continuation_outcome's choice of replies, on task dicts handed in
+    (the hook's path: no file is read)."""
+    ROOT = {"task_id": "root-1", "pair_name": "p", "message": "do it", "status": "done",
+            "started_at": "2026-12-12T00:00:00", "result": {"response": "interim",
+                                                            "background_launch_ids": ["L0"]}}
+
+    def turns(self, *specs):
+        out = []
+        for i, (text, launches) in enumerate(specs):
+            out.append({"task_id": f"t{i}", "pair_name": "p", "status": "done",
+                        "message": "<self-woken turn> resumed", "continues_task": "root-1",
+                        "started_at": f"2026-12-12T00:00:{i + 1:02d}",
+                        "result": {"response": text, "background_launch_ids": list(launches)}})
+        return out
+
+    def outcome(self, tasks, root=None, view=None):
+        return A.continuation_outcome("unused", root or self.ROOT, tasks, view)
+
+    def test_the_cap_keeps_the_oldest_of_the_run(self):
+        # The report, then four "old timer" turns: timers that piled up.
+        out = self.outcome(self.turns(("waiting", ["L1"]), ("REPORT", []), ("timer 1", []),
+                                      ("timer 2", []), ("timer 3", []), ("timer 4", [])))
+        self.assertEqual([t["response"] for t in out["final"]], ["REPORT", "timer 3", "timer 4"])
+
+    def test_a_summary_reply_that_launched_more_still_leads(self):
+        out = self.outcome(self.turns(("waiting", ["L1"]), ("<summary>done</summary>", ["L2"]),
+                                      ("old timer", [])))
+        self.assertEqual([t["response"] for t in out["final"]], ["<summary>done</summary>", "old timer"])
+        self.assertFalse(out["report_in_send"])
+
+    def test_report_in_the_send_itself(self):
+        root = dict(self.ROOT, result={"response": "<summary>all fixed</summary>",
+                                       "background_launch_ids": ["L0"]})
+        out = self.outcome(self.turns(("that was an old timer", [])), root=root)
+        self.assertTrue(out["report_in_send"])
+        self.assertEqual(out["root_kind"], "send")
+
+    def test_more_counts_only_this_chains_live_work(self):
+        tasks = self.turns(("progress", ["L1"]))
+        self.assertFalse(self.outcome(tasks)["more"])
+        other = {"background": [{"task_id": "OTHER"}], "wake_pending": [{"task_id": "OTHER2"}]}
+        self.assertFalse(self.outcome(tasks, view=other)["more"], "another send's work")
+        stale = {"background": [{"task_id": "L1", "stale": True}]}
+        self.assertFalse(self.outcome(tasks, view=stale)["more"], "stale work")
+        self.assertTrue(self.outcome(tasks, view={"background": [{"task_id": "L1"}]})["more"])
+        self.assertTrue(self.outcome(tasks, view={"wake_pending": [{"task_id": "L0"}]})["more"])
+        running = tasks + [dict(self.turns(("x", []))[0], task_id="t9", status="running",
+                                started_at="2026-12-12T00:00:09")]
+        out = self.outcome(running)
+        self.assertTrue(out["open"] and out["more"])
+
+
+class ReviewRoundTests(ChainCase):
+    def test_a_later_sends_work_does_not_reopen_a_closed_chain(self):
+        sid, (_, report, _) = self.chain()
+        self.send(started("later1"), result("B is running its tests"))  # still out
+        out = self.poll(sid)
+        self.assertTrue(out.startswith("⏩ CONTINUED:"), out[:100])
+        self.assertIn(f"━━━ continued in self-woken task {report.task_id[:8]}", out)
+
+    def test_report_in_the_send_leads_and_the_turns_follow(self):
+        sid = self.send(started("r1"), result(REPORT))
+        tail = self.wake(notified("r1"), text="That was an old timer; nothing changed.")
+        out = self.poll(sid)
+        self.assertTrue(out.startswith(f"━━━ pair '{self.pair}' replied ━━━"), out[:100])
+        self.assertLess(out.index("Details follow."), out.index("⏩ CONTINUED AFTER THIS REPLY: this "
+                                                               "send's reply above holds the report"))
+        self.assertIn(f"━━━ continued in self-woken task {tail.task_id[:8]}", out)
+        self.assertNotIn("still out) ━━━", out)
+        reader = runpy.run_path(str(W.install_wait_script(Path(HOME.name) / f"w-{uuid.uuid4().hex[:8]}.py")))
+        notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader).splitlines()
+        self.assertEqual(notice[1], "Stage 4 is built on branch-x; tip abc123.")
+        self.assertTrue(notice[2].startswith(f"continued in self-woken task {tail.task_id[:8]}: That was"))
+
+    def test_a_stopped_send_renders_the_continuation_in_every_mode(self):
+        sid, (_, report, _) = self.chain()
+        state = AT.load_task(sid)
+        state.status, state.error = "stopped", "stopped by pair_stop"
+        AT._save(state)
+        normal = self.poll(sid)
+        self.assertTrue(normal.startswith("stopped: stopped by pair_stop\nResult captured around "
+                                          "cancellation:\n⏩ CONTINUED"), normal[:160])
+        self.assertIn("⏩ CONTINUED", tool(S.pair_poll)(sid, summary=True))
+        self.assertIn("⏩ CONTINUED", json.loads(tool(S.pair_poll)(sid, verbose=True))["formatted_reply"])
+
+    def test_a_closed_chain_is_indexed_on_the_send(self):
+        sid, turns = self.chain()
+        self.assertNotIn("continuation_index", self.raw(sid))
+        self.poll(sid)
+        index = self.raw(sid)["continuation_index"]
+        self.assertEqual(index["turn_ids"], [t.task_id for t in turns])
+        # The index alone finds the turns: nothing on disk is newer than it.
+        root = dict(self.raw(sid), continuation_index={"scanned_until": time.time() + 3600,
+                                                       "turn_ids": index["turn_ids"]})
+        out = A.continuation_outcome(R.pairs_dir(), root)
+        self.assertEqual([t["task_id"] for t in out["turns"]], index["turn_ids"])
+        # Without the index, the same root from the same future cutoff
+        # would find nothing: the index is what was used.
+        self.assertIsNone(A.continuation_outcome(R.pairs_dir(), dict(
+            root, continuation_index={"scanned_until": time.time() + 3600, "turn_ids": []})))
+
+    def test_hook_mentions_a_send_that_finished_meanwhile(self):
+        sid = self.send(started("m1"), result("interim A"))
+        other = self.send(result("B DONE"))
+        self.wake(notified("m1"), text=REPORT)
+        reader = runpy.run_path(str(W.install_wait_script(Path(HOME.name) / f"w-{uuid.uuid4().hex[:8]}.py")))
+        notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader)
+        self.assertIn(f"task {sid};", notice.splitlines()[0])
+        self.assertIn(f"also finished meanwhile: task {other[:8]} [done]: B DONE — pair_poll('{other}')",
+                      notice)
 
 
 class DenialTests(ChainCase):

@@ -699,8 +699,9 @@ def format_event(ev: dict, *, label_prefix: str = "",
         # the turn's log range. The CLI reports denials only in the result
         # (sub-agents' and PreToolUse hook refusals included); the tool's own
         # "[tool_result ERR]" text differs by source (classifier, safety
-        # check, hook), so the Pairs pane matches this line instead. The tag
-        # is the denied call's [T-N] when the tool_use was logged.
+        # check, hook), so this one line is what a reader (the Pairs pane)
+        # can mark. The tag is the denied call's [T-N] when the tool_use
+        # was logged.
         for d in ev.get("permission_denials") or []:
             if not isinstance(d, dict):
                 continue

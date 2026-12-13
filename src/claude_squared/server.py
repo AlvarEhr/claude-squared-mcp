@@ -3431,7 +3431,7 @@ def _drop_absent_link_fields(data: dict) -> dict:
     when they are unset — most tasks — so verbose output gains no nulls.
     pair_queue's fields likewise."""
     for key in ("woken_by", "continues_task", "queue_editable", "original_message", "message_edits",
-                "cancelled_at"):
+                "cancelled_at", "continuation_index"):
         if data.get(key) is None:
             data.pop(key, None)
     result = data.get("result")
@@ -3457,32 +3457,38 @@ def _self_woken_link_line(state: AsyncTaskState) -> str | None:
         root = None
     what = "self-woken turn" if async_tasks.is_self_woken_task(root) else "send"
     return (f"  continues {what} {_short(state.continues_task)}" + (f" ({woken})" if woken else "")
-            + f"\n  pair_poll('{state.continues_task}') shows that {what} with the final replies of "
-              f"every self-woken turn continuing it")
+            + f"\n  pair_poll('{state.continues_task}') shows that {what} with the final replies "
+              f"(up to three) of the self-woken turns continuing it")
 
 
-def _continuation(state: AsyncTaskState) -> tuple[dict | None, bool]:
-    """(outcome, more_expected) for a task the pair continued in self-woken
-    turns (activity.continuation_outcome), else (None, False). More is
-    expected while a continuation runs or the pair still has background
-    work or a wake-up pending. Never raises."""
+def _continuation(state: AsyncTaskState) -> dict | None:
+    """activity.continuation_outcome for a task the pair continued in
+    self-woken turns, judged against this process's activity view (only
+    this chain's background work and wake-ups count as "more to come"), or
+    None. Saves the chain's index on the task once it is closed, so later
+    polls read only the chain's files. Never raises."""
     if state.status not in ("done", "stopped") or not isinstance(state.result, SendResult):
-        return None, False
+        return None
+    try:
+        view = activity_mod.view(state.pair_name, grace_seconds=0)
+    except Exception:
+        view = None
     try:
         outcome = activity_mod.continuation_outcome(
-            reg_mod.pairs_dir(), state.model_dump(mode="json"))
+            reg_mod.pairs_dir(), state.model_dump(mode="json"), view=view)
     except Exception:
-        return None, False
-    if not outcome:
-        return None, False
-    more = bool(outcome.get("open"))
-    if not more:
-        try:
-            v = activity_mod.view(state.pair_name, grace_seconds=0)
-            more = bool(v.get("background") or v.get("wake_pending"))
-        except Exception:
-            pass
-    return outcome, more
+        return None
+    if outcome and not outcome["more"]:
+        saved = state.continuation_index or {}
+        if saved.get("turn_ids") != outcome["index"]["turn_ids"]:
+            async_tasks.note_continuation_index(state.task_id, outcome["index"])
+    return outcome
+
+
+def _around(state: AsyncTaskState, outcome: dict, rendered: str,
+            excerpt: Callable[[str], str] | None = None) -> str:
+    lead, tail = _continuation_lines(state, outcome, excerpt)
+    return "\n".join([*lead, rendered, *tail])
 
 
 def _turn_range(t: dict) -> str:
@@ -3490,42 +3496,50 @@ def _turn_range(t: dict) -> str:
     return f" (main.log:{a}-{b})" if a is not None and b is not None else ""
 
 
-def _continuation_lines(state: AsyncTaskState, outcome: dict, more: bool,
-                        excerpt: Callable[[str], str] | None = None) -> list[str]:
-    """The replies the pair gave in the self-woken turns that continue this
-    send, ahead of its own reply: the chain's final ones once it is done,
-    the latest so far while it runs (2026-12-12: managers read the send's
-    interim and asked the pair to repeat a report it had already given)."""
+def _continuation_lines(state: AsyncTaskState, outcome: dict,
+                        excerpt: Callable[[str], str] | None = None) -> tuple[list[str], list[str]]:
+    """(lead, tail) around the task's own render: the replies the pair gave
+    in the self-woken turns that continue it (activity.continuation_outcome
+    "final"). They lead — 2026-12-12: managers read a send's interim and
+    asked the pair to repeat a report it had already given — unless the
+    task's own reply holds the report (its <summary>) and the turns are
+    afterthoughts; then they follow it. "So far" while this chain still has
+    work out."""
     turns = outcome["turns"]
     n = len(turns)
+    this = f"this {outcome.get('root_kind') or 'send'}"
     first = next((t.get("log_line_start") for t in turns if t.get("log_line_start")), None)
     last = next((t.get("log_line_end") for t in reversed(turns) if t.get("log_line_end")), None)
     span = f" (main.log:{first}-{last})" if first and last else ""
-    ended = [t for t in turns if t.get("status") not in ("running", "queued")]
-    shown = outcome["final"] if not more else ended[-1:]
-    if more:
-        out = [f"⏩ CONTINUING: this send's turn ended on an interim reply; the pair carries on in "
-               f"self-woken turns ({n} so far{span}) and is not done — background work or a "
-               f"turn is still pending; wait.py {state.pair_name} follows it."
-               + (" Latest reply so far:" if shown else "")]
-    else:
-        out = [f"⏩ CONTINUED: this send's turn ended on an interim reply; the pair finished in "
-               f"{n} self-woken turn{'s' if n != 1 else ''}{span}. "
-               f"{'Its final reply' if len(shown) == 1 else 'Its final replies'}:"]
+    shown = outcome["final"]
+    more = outcome["more"]
+    count = f"{n} self-woken turn{'s' if n != 1 else ''}"
+    replies = ("its final reply" if len(shown) == 1 else "its final replies") + (" so far" if more else "")
+    body: list[str] = []
     for t in shown:
         text = (t.get("error") if t.get("status") != "done" and t.get("error") else None) \
             or t.get("response") or "(empty)"
         status = "" if t.get("status") == "done" else f" [{t.get('status')}]"
-        out.append(f"━━━ continued in self-woken task {_short(str(t.get('task_id')))}{status}"
-                   f"{_turn_range(t)} ━━━")
-        out.append(excerpt(text) if excerpt else text)
+        body.append(f"━━━ continued in self-woken task {_short(str(t.get('task_id')))}{status}"
+                    f"{_turn_range(t)} ━━━")
+        body.append(excerpt(text) if excerpt else text)
     denied = [d for t in turns for d in t.get("denials") or []]
     if denied:
-        out.append(f"⛔ PAIR HANDOFF: {len(denied)} blocked action(s) in the self-woken turns; retry "
-                   f"needs the USER's explicit authorization:")
-        out.extend(_denial_brief(denied))
-    out.append("━━━ the send's own reply (interim) ━━━")
-    return out
+        body.append(f"⛔ PAIR HANDOFF: {len(denied)} blocked action(s) in the self-woken turns; retry "
+                    f"needs the USER's explicit authorization:")
+        body.extend(_denial_brief(denied))
+    still = (f" This chain still has background work out; wait.py {state.pair_name} follows it."
+             if more else "")
+    if outcome.get("report_in_send"):
+        return [], [f"⏩ CONTINUED AFTER THIS REPLY: {this}'s reply above holds the report; its "
+                    f"background work then woke the pair for {count}{span}.{still} "
+                    f"{replies[0].upper() + replies[1:]}:"] + body
+    head = ("⏩ CONTINUING" if more else "⏩ CONTINUED") + (
+        f": {this} launched background work and the pair {'carries' if more else 'carried'} on in "
+        f"{count}{span}.{still} "
+        f"{replies[0].upper() + replies[1:]}:")
+    return ([head] + body
+            + [f"━━━ {this}'s own reply (it ended while background work was still out) ━━━"], [])
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True})
@@ -3707,11 +3721,10 @@ def pair_poll(
         data = _drop_absent_link_fields(state.model_dump(mode="json"))
         if isinstance(state.result, SendResult):
             data["formatted_reply"] = _fmt_send_result(state.result, verbose=True)
-            outcome, more = _continuation(state)
+            outcome = _continuation(state)
             if outcome:
-                data["continuation"] = {**outcome, "more_expected": more}
-                data["formatted_reply"] = ("\n".join(_continuation_lines(state, outcome, more))
-                                           + "\n" + data["formatted_reply"])
+                data["continuation"] = outcome
+                data["formatted_reply"] = _around(state, outcome, data["formatted_reply"])
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     # Build the headline status
@@ -3763,6 +3776,11 @@ def pair_poll(
         if state.result is not None:
             rendered = (_fmt_compact_result(state.result) if isinstance(state.result, CompactResult)
                         else _fmt_send_result(state.result))
+            # v0.28: a soft stop leaves background work running; the turns
+            # it wakes continue this send, as in summary and verbose mode.
+            outcome = _continuation(state)
+            if outcome:
+                rendered = _around(state, outcome, rendered)
             headline += "\nResult captured around cancellation:\n" + rendered
     elif state.status == "done":
         # v0.9.8: polymorphic render. pair_compact tasks land here with a
@@ -3780,9 +3798,9 @@ def pair_poll(
                     "(SELF-WOKEN turn — the pair resumed on its own after background "
                     "work completed; no pair_send behind it)\n" + headline
                 )
-            outcome, more = _continuation(state)
+            outcome = _continuation(state)
             if outcome:
-                headline = "\n".join(_continuation_lines(state, outcome, more)) + "\n" + headline
+                headline = _around(state, outcome, headline)
     else:
         headline = f"unknown status: {state.status}"
 
@@ -3890,12 +3908,13 @@ def _reply_excerpt(reply: str) -> str:
 
 def _poll_summary(state: AsyncTaskState) -> str:
     result = state.result
-    # The file keeps every reply in full: the chain's final replies when
-    # self-woken turns continued the send (v0.28), then earlier ones (a
-    # follow-up that ran as its own turn), under the headings pair_poll shows.
-    outcome, more = _continuation(state)
-    chain = _continuation_lines(state, outcome, more) if outcome else []
-    reply = "\n".join([*chain, *_earlier_reply_lines(result), result.response])
+    # The file keeps every reply in full, under the headings pair_poll shows:
+    # the replies of the self-woken turns that continue the task (v0.28)
+    # around its own, and earlier ones (a follow-up that ran as its own
+    # turn) ahead of its final reply.
+    outcome = _continuation(state)
+    lead, tail = _continuation_lines(state, outcome) if outcome else ([], [])
+    reply = "\n".join([*lead, *_earlier_reply_lines(result), result.response, *tail])
     root = reg_mod.pairs_dir() / "reports"
     target = root / state.pair_name / (state.task_id + ".md")
     if not target.resolve().is_relative_to(root.resolve()):
@@ -3909,20 +3928,24 @@ def _poll_summary(state: AsyncTaskState) -> str:
     finally:
         scratch.unlink(missing_ok=True)
     earlier = result.earlier_responses or []
-    rendered = _fmt_send_result(result.model_copy(update={
+    excerpted = result.model_copy(update={
         "response": _reply_excerpt(result.response),
         "earlier_responses": [{**e, "response": _reply_excerpt(str(e.get("response") or ""))}
-                              for e in earlier] or None}))
-    if outcome:
-        # The interim keeps its footer but only its first line: the outcome
-        # is the chain's reply above it.
-        rendered = "\n".join(_continuation_lines(state, outcome, more, _reply_excerpt)) + "\n" + \
-            _fmt_send_result(result.model_copy(update={
-                "response": activity_mod.reply_headline(result.response) or "(empty)",
-                "earlier_responses": None}))
+                              for e in earlier] or None})
+    rendered = _fmt_send_result(excerpted)
+    if outcome and outcome.get("report_in_send"):
+        rendered = _around(state, outcome, rendered, _reply_excerpt)
+    elif outcome:
+        # The task's own reply ended while its work was out: its first line
+        # and footer only; the continuation's replies lead.
+        note = ([f"({len(earlier)} earlier repl{'y' if len(earlier) == 1 else 'ies'} of this task — a "
+                 f"follow-up ran as its own turn — are in the report file)"] if earlier else [])
+        rendered = _around(state, outcome, "\n".join([*note, _fmt_send_result(result.model_copy(update={
+            "response": activity_mod.reply_headline(result.response) or "(empty)",
+            "earlier_responses": None}))]), _reply_excerpt)
     what = f"Full replies (all {len(earlier) + 1} turns)" if earlier else "Full reply"
     if outcome:
-        what = "Full replies (the send and its continuation)"
+        what = "Full replies (this task and the self-woken turns continuing it)"
     return (f"{state.pair_name}: {state.status}, task {state.task_id}\n{rendered}\n"
             f"{what}: {target.resolve()} ({len(content):,} bytes)")
 

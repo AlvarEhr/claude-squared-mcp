@@ -12,20 +12,28 @@ All notable changes to this project are documented here. Format follows
   When a send's turn launched background work and ended on an interim reply,
   the real report came in a self-woken turn, but managers were shown the
   interim, or the chain's last turn, and asked the pair to repeat itself.
-  - `pair_poll(<send>)` (normal, `summary=True` and `verbose=True`) now
-    leads with `⏩ CONTINUED`: the final replies of the self-woken turns
-    that continue the send, each headed "continued in self-woken task X",
-    then the send's own reply marked interim. The final replies are the
-    trailing turns that launched no more background work, at most three
-    (the last turn alone if every turn launched more). While the chain
-    still runs, `⏩ CONTINUING` shows the latest reply so far. Verbose
-    output adds a `continuation` object, and summary mode's report file
-    holds every reply in full.
+  - `pair_poll(<send>)` (normal, `summary=True`, `verbose=True`, and a
+    stopped send) now leads with `⏩ CONTINUED`: the final replies of the
+    self-woken turns that continue the send, each headed "continued in
+    self-woken task X", then the send's own reply, headed "it ended while
+    background work was still out". The final replies are the trailing
+    turns that launched no more background work, led by the latest
+    `<summary>` reply if that turn launched something itself; at most
+    three, keeping the oldest (the likely report) and the newest. While
+    this chain still has a turn, background work or a wake-up of its own
+    out, `⏩ CONTINUING` labels them "so far". When the send's own reply
+    holds the `<summary>` and no turn does, the send's reply leads and
+    the turns follow it. Verbose output adds a `continuation` object;
+    summary mode's report file holds every reply in full.
   - The auto-watch notice names the send, not the chain's last task, with
-    each final reply's first line and the interim's. `wait.py <pair>` says
-    `final reply: send X continued in N self-woken turn(s)` and lists them.
-    The Codex completion callback counts the continuation. Each of these
-    points at `pair_poll(<send>)`.
+    each final reply's first line and the send's own, and up to two other
+    sends that finished meanwhile. `wait.py <pair>` says `final reply:
+    send X continued in N self-woken turn(s)` and lists them. The Codex
+    completion callback counts the continuation. Each of these points at
+    `pair_poll(<send>)`.
+  - A closed chain's turn ids are saved on the send's record
+    (`continuation_index`), so later lookups read only those files and
+    newer ones.
   - A self-woken task's record and render are unchanged; its poll adds a
     line pointing back to the send.
   - Notice previews show a reply's `<summary>` text instead of a bare
@@ -35,7 +43,7 @@ All notable changes to this project are documented here. Format follows
     `pair_info`, which never listed them.
 - **Denied tool calls are named, not just counted.** Up to five (then
   "+N more"), as `[T-N] Tool: <command or input> — <reason>`, in
-  `pair_poll` (normal and summary), its verbose block (all of them),
+  `pair_poll` (normal and summary), its verbose block (up to 50),
   `pair_status` (the latest task, or the send and its whole self-woken
   chain), the auto-watch notice, `wait.py <pair>`'s summary, and as a count
   in the Codex callback. `result.permission_denials` entries gain `tag` (the

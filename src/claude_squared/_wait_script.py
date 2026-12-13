@@ -538,15 +538,22 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
     last = _read(_state_path(turns[-1]["task_id"])) if turns and turns[-1].get("task_id") else None
     root_id = continuation_root(last)
     root = _read(_state_path(root_id)) if root_id else None
-    chain = continuation_outcome(_pairs_dir(), root) if isinstance(root, dict) else None
+    chain = continuation_outcome(_pairs_dir(), root, view=view) if isinstance(root, dict) else None
     if chain and chain.get("final"):
-        out.append(f"final reply: send {root_id[:8]} continued in {len(chain['turns'])} self-woken "
-                   f"turn(s); its final repl{'y' if len(chain['final']) == 1 else 'ies'}:")
+        kind = chain.get("root_kind") or "send"
+        root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
+        if chain.get("report_in_send"):
+            out.append(f"final reply: the {kind} {root_id[:8]} itself: "
+                       f"{reply_headline(str(root_result.get('response') or '')) or '(empty)'}")
+            out.append(f"  then {len(chain['turns'])} self-woken turn(s) followed:")
+        else:
+            out.append(f"final reply: {kind} {root_id[:8]} continued in {len(chain['turns'])} self-woken "
+                       f"turn(s); its final repl{'y' if len(chain['final']) == 1 else 'ies'}:")
         for t in chain["final"]:
             text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
             out.append(f"  task {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
                        f"{reply_headline(text) or '(empty)'}")
-        out.append(f"  pair_poll('{root_id}') shows the send with them in full")
+        out.append(f"  pair_poll('{root_id}') shows the {kind} with them in full")
     elif turns and turns[-1].get("task_id"):
         out.append(f"final reply: pair_poll('{turns[-1]['task_id']}', with_turn_log=True)")
     else:

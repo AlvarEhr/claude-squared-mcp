@@ -437,8 +437,9 @@ def _turns_note(state):
     except Exception:
         chain = None
     if chain:
-        note += (" (continued in %d self-woken turn(s); pair_poll(%s) shows their final replies first)"
-                 % (len(chain["turns"]), json.dumps(state.task_id)))
+        note += (" (continued in %d self-woken turn(s); pair_poll(%s) shows their final replies %s)"
+                 % (len(chain["turns"]), json.dumps(state.task_id),
+                    "after its own" if chain.get("report_in_send") else "first"))
     denials = (result.get("permission_denials") if isinstance(result, dict)
                else getattr(result, "permission_denials", None))
     n = len(denials or []) + sum(len(t.get("denials") or []) for t in (chain or {}).get("turns", []))

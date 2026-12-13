@@ -546,28 +546,51 @@ def _notice(pairs, name, code, message, reader):
     # continue a send — on 2026-12-12 a trivial "that was an old timer"
     # turn, one turn after the real report. Name the send instead, with the
     # chain's final replies, so pair_poll(<send>) shows the whole outcome.
+    # The chain comes from the task files read above: no further reads
+    # while the hook holds its coordination lock.
     chain = None
+    also = []
     root_of, outcome_of = reader.get("continuation_root"), reader.get("continuation_outcome")
     root_id = root_of(task) if root_of else None
-    root = _read(pairs / "async" / f"{root_id}.json") if root_id and outcome_of else None
-    chain = outcome_of(pairs, root) if isinstance(root, dict) else None
+    root = next((t for t in tasks if isinstance(t, dict) and t.get("task_id") == root_id), None) \
+        if root_id and outcome_of else None
+    chain = outcome_of(pairs, root, tasks, view) if isinstance(root, dict) else None
     if chain and chain.get("final"):
         tid = root_id
+        kind = chain.get("root_kind") or "send"
+        cut = headline or (lambda text, width=120: text.strip().splitlines()[0][:width] if text.strip() else "")
         root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
+        own = str(root_result.get("response") or "")
         lines = []
         for t in chain["final"]:
             text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
             state = "" if t.get("status") == "done" else f" [{t.get('status')}]"
             lines.append(f"continued in self-woken task {str(t.get('task_id'))[:8]}{state}: "
-                         f"{(headline(text) if headline else text[:120]) or '(empty)'}")
-        interim = str(root_result.get("response") or "")
-        if interim:
-            lines.append(f"(the send's own reply was interim: "
-                         f"{headline(interim, 100) if headline else interim.splitlines()[0][:100]})")
+                         f"{cut(text) or '(empty)'}")
+        if chain.get("report_in_send"):
+            # The task's own reply holds the report; the turns came after.
+            lines.insert(0, cut(own) or "(empty)")
+        elif own:
+            lines.append(f"(the {kind}'s own reply, which ended while background work was still "
+                         f"out: {cut(own, 100)})")
         preview = "\n".join(lines)
         denials = list(root_result.get("permission_denials") or []) + [
             d for t in chain["turns"] for d in t.get("denials") or []]
-        result = root_result  # its earlier replies, if any, are the send's
+        result = root_result  # its earlier replies, if any, are the root's
+        # Sends that finished while this chain ran: the notice names one
+        # task, and their replies would otherwise go unmentioned.
+        prefix = reader.get("_AV_SELF_WOKEN_PREFIX", "<self-woken turn>")
+        for t in sorted((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name
+                         and t.get("task_id") != root_id
+                         and not str(t.get("message") or "").startswith(prefix)
+                         and t.get("status") not in ("running", "queued")
+                         and str(t.get("started_at") or "") > str(root.get("started_at") or "")),
+                        key=lambda t: str(t.get("started_at") or "")):
+            res = t.get("result") if isinstance(t.get("result"), dict) else {}
+            text = (t.get("error") if t.get("status") in ("failed", "stopped") else None) \
+                or res.get("response") or ""
+            also.append(f"also finished meanwhile: task {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
+                        f"{cut(str(text), 80) or '(empty)'} — pair_poll('{t.get('task_id')}')")
     else:
         chain = None
     notice = f"{name}: {outcomes.get(code, 'error')} (wait.py exit {code}); task {tid}; ctx {percent}{over}"
@@ -590,8 +613,12 @@ def _notice(pairs, name, code, message, reader):
         # v0.28: name the blocked calls (tool, command, why), not just a count.
         notice += (f"\n⛔ {len(denials)} blocked action(s); retry needs the USER's explicit "
                    f"authorization: " + "; ".join(brief(denials, 5, 60, 50)))
-    notice += (f"\npair_poll('{tid}') for the full report (the send and its self-woken turns)."
-               if chain else f"\npair_poll('{tid}') for full reply.")
+    for line in also[-2:]:
+        notice += "\n" + line
+    if len(also) > 2:
+        notice += f"\n(+{len(also) - 2} more finished meanwhile)"
+    notice += (f"\npair_poll('{tid}') for the full report (the {chain.get('root_kind') or 'send'} "
+               f"and its self-woken turns)." if chain else f"\npair_poll('{tid}') for full reply.")
     if code == 3:
         notice += (f" Work continues. Re-arm: CLAUDE_HOME={shlex.quote(pairs.parent.as_posix())} "
                    f"python {shlex.quote((pairs / 'wait.py').as_posix())} {shlex.quote(name)} --ignore-alert")

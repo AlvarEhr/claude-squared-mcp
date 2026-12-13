@@ -285,6 +285,35 @@ def note_claude_handoff(task_id: str | None, receipt: str) -> None:
         _save(state)
 
 
+def note_continuation_index(task_id: str, index: dict) -> bool:
+    """Save a closed chain's index on its root's record (v0.28,
+    AsyncTaskState.continuation_index). Best-effort and non-blocking: a
+    poll never waits for the control lock, and only a finished record is
+    rewritten. True when saved."""
+    lock = None
+    try:
+        state = load_task(task_id)
+        if state is None or state.status not in ("done", "stopped", "failed"):
+            return False
+        if state.continuation_index == index:
+            return True
+        lock = control_lock(state.pair_name)
+        lock.acquire(timeout=0)
+    except Exception:
+        return False
+    try:
+        state = load_task(task_id)  # re-read under the lock
+        if state is None or state.status not in ("done", "stopped", "failed"):
+            return False
+        state.continuation_index = index
+        _save(state)
+        return True
+    except Exception:
+        return False
+    finally:
+        lock.release()
+
+
 def _save(state: AsyncTaskState) -> None:
     p = _task_path(state.task_id)
     tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex}.tmp")
