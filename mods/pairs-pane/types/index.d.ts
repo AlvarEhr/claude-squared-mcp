@@ -27,6 +27,11 @@ export type ConvItem = {
   start?: 'send' | 'self_woken' | 'compaction'; task?: string | null; continues?: string | null;
   // compaction: on the latest reply when the latest task was a compaction, drawn as one.
   latest?: boolean; truncated?: boolean; compaction?: boolean;
+  // On a divider: the turn's denied tool calls (logged, or the task record's count when higher).
+  denied?: number;
+  // On a send's divider: the self-woken turns that continued it (8-char task ids, at most 3) and,
+  // past 3, how many in all.
+  continued?: string[]; continued_count?: number;
   to?: string; tag?: string; label?: string;
 }
 export type ConvFilter = 'all' | 'messages'
@@ -60,7 +65,11 @@ export type TranscriptLine = { role: 'user' | 'assistant' | 'notification'; at: 
 // `history` the ends of the newer pages left behind by Older, newest last.
 export type TranscriptView = { pair: string; end: number | null; history: (number | null)[]; loading: boolean;
   lines: TranscriptLine[]; note: string | null; older: number | null; newer: boolean;
-  start?: number; size?: number }
+  start?: number; size?: number
+  // Latest only: the newest record's time of any kind, and the tool calls
+  // since the newest message (the reader counts to 100: shown as 99+).
+  // `status`: the pair's, as its card has it (busy, stopped, crashed, …; null unknown).
+  activity?: { at: string | null; tools: number; status?: string | null } | null }
 // A pair card's send box and interrupt, by pair.
 export type ControlView = {
   composing?: boolean; draft?: string; sending?: boolean;

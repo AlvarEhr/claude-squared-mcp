@@ -926,7 +926,9 @@ runs; other items show a few lines and expand on click. **All | Messages**
 from other sessions *to* the pair are not in its log; the Transcript shows
 them. **Tool activity (N)** (collapsed) lists the pair's own tool calls and
 system events, never its sub-agents' lines; clicking a call opens its full
-input and output. **Sub-agents** opens by itself while one runs; picking one
+input and output. A denied call (a command that needed approval, or was
+blocked by the auto-mode classifier or a hook) shows as a red **denied**
+entry with its command, and the turn's divider says **n blocked**. **Sub-agents** opens by itself while one runs; picking one
 shows its calls in Tool activity. Replies initially show 12 lines; dates
 appear only for items not from today. Timestamps use the local time zone for each
 date, including DST; naive task timestamps are interpreted as UTC. Interrupted
@@ -936,7 +938,9 @@ order across days. **Transcript** shows the newest messages first (the
 latest on top). **Older** continues further back, and **Newer** / **Latest**
 return toward the newest. Tool-only stretches are skipped,
 oversized records are previewed, and injected notifications are labelled. At
-**Latest** it keeps refreshing. Compressed/unavailable transcripts are
+**Latest** it keeps refreshing, and a line above the newest message says how
+many tool calls the pair has made since and when it was last active
+(`working · 7 tool calls since · last activity 14:02`). Compressed/unavailable transcripts are
 reported, never restored.
 Background tasks and pending self-wakes count as active. Unresolved activity
 is labelled `unknown`; orphaned tasks needing recovery stay visible as
