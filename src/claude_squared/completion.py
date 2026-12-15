@@ -425,7 +425,9 @@ def _turns_note(state):
     earlier = (result.get("earlier_responses") if isinstance(result, dict)
                else getattr(result, "earlier_responses", None))
     note = ""
-    if isinstance(earlier, list) and earlier:
+    if isinstance(earlier, list) and earlier and earlier[0].get("same_turn"):
+        note = " (pair_poll includes text before steering)"
+    elif isinstance(earlier, list) and earlier:
         note = " (%d turns: a follow-up ran as its own turn; pair_poll shows every reply)" % (len(earlier) + 1)
     # v0.28: a send continued in self-woken turns has its report there;
     # pair_poll(<this task>) now shows their final replies first. Counts

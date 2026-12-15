@@ -612,7 +612,9 @@ def _notice(pairs, name, code, message, reader):
     if preview:
         notice += f"\n{preview}"
     earlier = result.get("earlier_responses")
-    if isinstance(earlier, list) and earlier:
+    if isinstance(earlier, list) and earlier and earlier[0].get("same_turn"):
+        notice += "\nThis turn was steered. pair_poll includes the earlier text."
+    elif isinstance(earlier, list) and earlier:
         # The preview is the follow-up's reply; the task's first one would
         # otherwise go unmentioned (a follow-up that ran as its own turn).
         notice += (f"\nEarlier repl{'y' if len(earlier) == 1 else 'ies'} in this task: {len(earlier)} "

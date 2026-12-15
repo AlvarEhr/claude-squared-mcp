@@ -5,6 +5,7 @@ export type PairWatch = {
 export type SubAgent = { id: number; type: string; description?: string; status: string; at?: string | null }
 // The turn a busy pair is on: its activity turn, else its newest executing task.
 export type PairTurn = {
+  runtime?: "appserver";
   task_id: string | null; kind: 'send' | 'self_woken' | 'task'; started_at: string | null;
   message?: string | null;
   woke_after?: { kind: string; description: string; status: string; ended_at: string | null }[];

@@ -735,6 +735,7 @@ test('the async-task handle is read from either reply layout, and the note quote
 
 test('notes and the pane line say steered or queued (and why), never the hook config the reply reports', async () => {
   const steered = steeredReply('6f1e2d3c', 'auto-watch hook armed')
+  expect(sendLine(steered.replace('running Claude turn', 'running Codex turn'))).toBe(sendLine(steered))
   expect(sendNote('scout', 'Also the docs', steered)).toBe('The user messaged pair scout from the Pairs pane: «Also the docs». '
     + "It joined task 6f1e2d3c (the manager's send) as a follow-up; any watch on that task still applies.")
   expect(sendLine(steered)).toBe('Steered into the running turn · task 6f1e2d3c')
@@ -1115,6 +1116,20 @@ test('a pair only another session watches warns by the send box in All', async (
   await ui.press({ key: 'interrupt-reviewer' })
   expect((await ui.find({ type: 'Text', text: /Another session manages/ }))?.text)
     .toBe("Another session manages this pair: interrupting stops that session's work, and its manager gets no note.")
+  await ui.unmount()
+})
+
+test('app-server interrupt warns about a surviving command even after a steer', async ($, on) => {
+  const clock = base(on)
+  const turn = { task_id: 'task-8', kind: 'send', runtime: 'appserver', started_at: '2026-10-26T12:00:00Z',
+    message: 'Long job', steer_count: 1, last_steer: { at: '2026-10-26T12:01:00Z', preview: 'also docs' } }
+  reader(on, () => ({ rows: [{ ...row('scout', 'manager-session'), turn }] }))
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: false })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'interrupt-scout' })
+  expect((await ui.find({ type: 'Text', text: /Cancel the app-server turn/ }))?.text).toContain('may still finish')
+  expect(await ui.find({ type: 'Text', text: /hard-stops/ })).toBeUndefined()
   await ui.unmount()
 })
 

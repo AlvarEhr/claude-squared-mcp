@@ -352,6 +352,8 @@ def _earlier_note(data) -> str:
     if not isinstance(earlier, list) or not earlier:
         return ""
     tid = str(data.get("task_id") or "")
+    if earlier[0].get("same_turn"):
+        return f"task {tid[:8]} was steered. pair_poll('{tid}') includes the earlier text."
     return (f"task {tid[:8]} ran {len(earlier) + 1} turns: a follow-up ran as its own turn after "
             f"the pair had finished; pair_poll('{tid}') shows every reply")
 
@@ -394,7 +396,9 @@ def _dead_owner_exit(data, now) -> int | None:
         print(f"not delivered: owner MCP server (pid {owner}) died before this send ran — it "
               f"was never delivered. Re-send it.", file=sys.stderr)
         return 4
-    if _backend(str(data.get("pair_name") or "")) == "codex":
+    if data.get("codex_runtime") == "appserver":
+        how = "The app-server lost its owner. Check for surviving commands. Conversation intact. Check partial work, then resend."
+    elif _backend(str(data.get("pair_name") or "")) == "codex":
         how = ("A codex turn from before v0.16 dies with its MCP server; the thread is intact — "
                "pair_send resumes it.")
     else:

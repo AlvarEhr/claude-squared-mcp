@@ -32,7 +32,7 @@ import json
 import logging
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 from filelock import FileLock
 from pydantic import BaseModel, Field, field_validator
@@ -58,6 +58,7 @@ class PairDefaults(BaseModel):
     # v0.13.0: default backend for pairs created without a model or backend.
     # None → "claude" (or inferred from ``model`` when that is a Codex id).
     backend: str | None = None
+    codex_runtime: Literal["exec", "appserver"] | None = None
     # Model defaults. Special string "match-parent" triggers JSONL detection.
     model: str | None = None
     # Effort can be explicitly set, or auto-derive from model via

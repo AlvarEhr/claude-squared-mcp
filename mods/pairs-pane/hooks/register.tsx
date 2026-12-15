@@ -650,7 +650,7 @@ export type SendOutcome = { task: string | null; steered: boolean; reason: strin
 
 export function sendOutcome(reply: string): SendOutcome {
   const task = TASK_RE.exec(reply)?.[1] ?? null
-  if (reply.includes('Follow-up written to the running Claude turn')) return { task, steered: true, reason: null }
+  if (/Follow-up written to the running (Claude|Codex) turn/.test(reply)) return { task, steered: true, reason: null }
   const reason = /Not steered: ([\s\S]*?)\. Instead it was queued/.exec(reply)?.[1]
   return { task, steered: false, reason: reason ? oneLine(reason, 300) : null }
 }
@@ -1463,9 +1463,11 @@ export const register: Register = (on, configured) => {
       const edit = c.editing || null
       return <Box flexDirection="column" minWidth={0}>
         {c.armed && <Text {...cap} dimColor wrap="wrap">{row.backend === 'codex'
-          ? 'Interrupt stops the running exec; the thread stays.'
+          ? row.turn?.runtime === 'appserver'
+            ? 'Cancel the app-server turn. A running command may still finish.'
+            : 'Interrupt stops the running exec; the thread stays.'
           : 'Soft interrupt; it becomes a hard stop if not acknowledged in 3 s.'}</Text>}
-        {c.armed && c.armed.steered && <Text {...cap} color="warning" wrap="wrap">
+        {c.armed && c.armed.steered && row.turn?.runtime !== 'appserver' && <Text {...cap} color="warning" wrap="wrap">
           A follow-up message may not have been taken in yet: interrupting now hard-stops the runtime and discards it.</Text>}
         {c.armed && foreign && <Text {...cap} color="warning" wrap="wrap">
           Another session manages this pair: interrupting stops that session's work, and its manager gets no note.</Text>}

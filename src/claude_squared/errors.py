@@ -85,6 +85,10 @@ class CLIError(PairError):
         super().__init__(body)
 
 
+class InterruptFailed(CLIError):
+    """The native interrupt failed even though cancellation was requested."""
+
+
 class CommandTimeout(PairError):
     """Raised when ``hard_timeout_seconds`` auto-kills the underlying claude
     operation. NOT raised by sync-wait expiration — that path returns an async
@@ -94,7 +98,12 @@ class CommandTimeout(PairError):
     killed). Recovery is to re-fire the same send with a larger or no ceiling.
     """
 
-    def __init__(self, name: str, seconds: int):
+    def __init__(self, name: str, seconds: int, *, appserver: bool = False):
+        if appserver:
+            super().__init__(f"Pair '{name}' hit its {seconds}s timeout. The Codex app-server runtime was "
+                             "stopped. Check partial work before resending. The next send resumes the thread.")
+            self.name, self.seconds = name, seconds
+            return
         super().__init__(
             f"Pair '{name}' was auto-killed after {seconds}s by the "
             f"hard_timeout_seconds ceiling — the underlying claude operation "

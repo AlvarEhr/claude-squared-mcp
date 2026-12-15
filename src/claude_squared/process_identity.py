@@ -107,6 +107,26 @@ def matches(pid: int, expected: float | None) -> bool:
     return abs(actual - expected) < .001
 
 
+def exited(pid: int, expected: float | None) -> bool:
+    """Positive evidence of exit or PID reuse. Never reclaim on access denial."""
+    if sys.platform != "win32":
+        return not matches(pid, expected)
+    import ctypes
+
+    kernel = _windows_kernel()
+    handle = kernel.OpenProcess(0x00101000, False, pid)  # query + synchronize
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER (no such PID)
+    try:
+        # A retained process handle keeps creation time readable after exit.
+        if kernel.WaitForSingleObject(handle, 0) == 0:
+            return True
+        actual = _windows_started(kernel, handle)
+        return expected is not None and actual is not None and abs(actual - expected) >= .001
+    finally:
+        kernel.CloseHandle(handle)
+
+
 @contextmanager
 def matching_process(pid: int, expected: float | None):
     """Pin the Windows process object while a PID-targeted tree kill runs.

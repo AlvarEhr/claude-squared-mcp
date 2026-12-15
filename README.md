@@ -11,7 +11,7 @@ A local MCP server that exposes long-running coding-agent CLI sub-sessions as ad
 
 Claude Code's built-in `Agent` tool spawns single-shot sub-agents that can't recurse, can't be addressed by name across turns, and can't have specialized configs. `Agent Teams` adds named teammates but those still can't spawn their own sub-agents (no `Agent` tool inside them).
 
-A pair is a `claude --print --resume <uuid>` session (or a `codex exec resume <thread-id>` thread) that you address by name. The MCP wraps the lifecycle so a pair becomes a first-class teammate that:
+A pair is a `claude --print --resume <uuid>` session (or a Codex thread) that you address by name. The MCP wraps the lifecycle so a pair becomes a first-class teammate that:
 - Spawns its own sub-agents (it has the full `Agent` tool by default)
 - Survives across your context compactions (registry on disk)
 - Has its own per-pair config (system prompt, allowed tools, MCP scope)
@@ -156,13 +156,13 @@ display it. See [Windows launch verification](docs/windows-hidden-spawn.md).
 
 | | Claude (`backend="claude"`, default) | Codex (`backend="codex"`) |
 |---|---|---|
-| Session | `claude --print --resume <uuid>`; warm stream-json runtime kept between sends | `codex exec --json … resume <thread-id>`; one process per turn, thread named by Codex |
+| Session | `claude --print --resume <uuid>` with a warm stream-json runtime | Codex thread, one `codex exec` process per turn by default or a warm `codex app-server` runtime |
 | Models | any alias/id the CLI accepts (`opus`, `claude-opus-5`, `fable` …) | slugs from `~/.codex/models_cache.json` (`gpt-5.6-sol` …) or tier aliases `sol` / `terra` / `luna` / `astra` |
 | Default model | `opus` (floating alias → the CLI's current Opus; 1M window) | current generation, **Sol > Terra > Luna**, read live from the cache |
 | Never a default | Fable (plan-gated; warns, sticks once set) | Astra (plan-gated; warns, sticks once set) |
 | Effort | low/medium/high/xhigh/max — default `high` | low/medium/high/xhigh/max + `ultra` (multi-agent; where the cache lists it) — default `high` |
 | Context window | `default` (1M on Opus 5 / Fable already) or `1m` (`[1m]` tier) | `default` ≈ 258k usable, `1m` ≈ 828k usable (server clamps the marketing 1M) |
-| Compact / skills / `/context` | native via stream-json | `pair_compact` drives the `codex app-server` (`thread/compact/start`; also auto-compacts near the limit); no slash channel (`pair_invoke` n/a); `pair_context` reads the rollout (zero inference) |
+| Compact / skills / `/context` | native via stream-json | `pair_compact` uses `thread/compact/start`. `pair_context` uses live app-server counts or the rollout. `pair_invoke` is unavailable. |
 | Sub-agents | Agent tool; self-woken turns tracked | Codex's own delegation (`ultra`); no self-woken machinery |
 | Permission enforcement | permission-mode classifier | OS sandbox (`read-only` / `workspace-write`) + the `codex-auto-review` "guardian" for escalations at `auto` |
 | Footer extras | cost in USD | `📊 plan usage` (weekly quota %), `🛡 guardian review` verdicts |
@@ -187,7 +187,99 @@ Old spellings (`default`, `dontAsk`, `acceptEdits`, `bypassPermissions`, `worksp
 
 A denied action produces a one-line `⛔ PAIR HANDOFF` notice requiring the USER's explicit authorization before retrying. `pair_poll(..., verbose=True)` includes the full block with the pair's level, blocked actions and remedies. At `auto`, a Codex escalation is judged by the guardian model; its verdict and rationale appear as `🛡 guardian review: allow|deny — …`.
 
-### Codex specifics worth knowing
+### Choosing a Codex runtime
+
+**Exec is the default.** Choose `appserver` for mid-turn follow-ups, streaming
+context updates and a warm process. Both runtimes use the same installed Codex
+binary and signed-in account. No additional installation is needed.
+
+```python
+pair_create(name="scout", backend="codex", model="luna", effort="low",
+            backend_options={"runtime": "appserver"})
+pair_send_async("scout", "Run the tests and explain any failures.")
+pair_send_async("scout", "Focus on the parser first.")
+```
+
+Use `pair_update(name, backend_options={"runtime": "exec"})` to switch back.
+Include any other backend options you want to keep. Switching preserves the
+thread ID. A pair's explicit choice wins over `pair_settings_set(codex_runtime="appserver")`
+or `"exec"`. The global setting applies to unpinned pairs at their next spawn.
+An active turn keeps its owner and runtime. A detached exec finishes before
+a new send can resume its thread.
+
+The warm runtime starts `codex app-server` over stdio. Each launch uses exec's
+binary discovery, including the Codex app's managed updates. `pair_info` and
+`pair_runtimes` show the installed and running versions. At startup the client
+checks configuration layers in the working directory and extra roots. It
+requires confirmation of the model, approval route, workspace roots and named
+permission profile. A failed launch surfaces the error without retrying on exec.
+
+- Idle app-server processes expire after ten minutes unless `persistent=True`.
+  A send from another MCP server requests the idle writer's retirement,
+  even for persistent pairs. The request names one runtime generation.
+  A busy writer stays in place. If release times out, check the owning PID
+  in the error. The next send resumes the same thread. Windows job objects
+  stop the process tree when the MCP owner exits. On POSIX, explicit force
+  stop kills the process group. After abrupt owner death, a command or
+  descendant may survive. Check for running work before resending an orphaned task.
+- `pair_stop` cancels the app-server prompt. **A running shell command can still finish.**
+  A stop requested before the turn ID arrives is sent as soon as Codex
+  assigns the ID. If the interrupt RPC fails, the task reports failure and
+  the runtime closes. Use `force=True` to kill the tree and resume on the next send.
+  Once the task has stopped, only the owning MCP session can force-stop
+  its idle runtime. A hard timeout cancels, allows a short grace period,
+  then tears down the tree.
+  `hard=True` also rotates the thread and discards its context.
+- `pair_compact` uses `thread/compact/start`. `pair_fork` uses `thread/fork`.
+  Rewind lists native turns and sends `thread/revert` with the selected
+  `beforeTurnId`. A follow-up belongs to the original turn. Rewinding that
+  turn also removes its follow-ups. Exec uses rollback-aware rollout
+  boundaries. If Codex stores retained history in a separate base after a
+  revert, both runtimes use native history and rewind for that thread.
+  The local file then contains only changes since the base. Rewind refuses
+  to create an incomplete backup. Use `archive=False` only if you accept
+  rewinding without a backup.
+- The warm runtime passes the same Windows sandbox profiles, scratch environment
+  and developer instructions as exec. Plan uses native plan collaboration mode.
+  App-server reads user configuration. The bridge disables inherited MCP
+  servers, plugins, apps and hooks, then enables selected connectors.
+  The client refuses unverifiable configuration, including custom project root
+  markers, project MCP servers, conflicting permission profiles and inherited
+  per-tool overrides on selected connectors. Exec-only `--color` and
+  `--output-schema` options are also refused.
+- A recorded sandbox breach on creation or send stops app-server and blocks that
+  policy across server restarts. Inspect partial work and fix the configuration.
+  The error identifies the specific marker in `pairs/appserver-blocked/` for manual
+  removal after verification. A server that discovers a late breach requests
+  retirement of the original writer, even in another MCP process. Exec uses
+  separate breach records.
+- **Pending sandbox verification.** A stop or pipe failure before a complete
+  prompt can be delivered releases its receipt automatically. When delivery
+  is uncertain, the thread stays blocked until its rollout contains the
+  expected `turn_context`. Reusing the pair name for a new thread is safe.
+  If the record never arrives, wait for the pair to become idle and call
+  `pair_stop(name, recover_appserver="<full thread ID>")` with the ID from the error.
+  Use this option alone. Recovery refuses busy pairs and threads registered
+  under multiple names. It retires the idle writer and rereads the rollout
+  under the pair lock. A breach blocks the policy. A clean record completes
+  verification. Turn activity without a profile keeps the receipt in place.
+  Inspect the rollout from the byte offset in the error and check for partial
+  work. Only a readable tail with no turn activity allows release without a
+  profile. Recovery logs that release as `[recovery]` in `main.log`.
+  Delivery remains uncertain. Recovery never resends a prompt or removes
+  a breach marker.
+  Failed creation stops its runtime automatically. Forgetting a pair and
+  reusing a policy both recheck late evidence. Leave receipt files in place.
+- Send and steer text beginning with a slash is literal, including `/status`
+  and `/logout`. The client sends them as text inputs to the native API.
+- Auto uses Codex's `auto_review` reviewer. Approval requests that reach
+  the client are declined and logged as `[denied]`. Unknown requests are
+  rejected. Failed reads without diagnostics are reported as unclassified.
+- Live context comes from `thread/tokenUsage/updated`. Plan percentages use
+  `account/rateLimits/updated` notifications, with the rollout as a fallback. Tool details use the same
+  `T-N` IDs and files as exec.
+
+### Codex exec specifics
 
 - **Which `codex` runs.** Re-resolved on every spawn: `CLAUDE_PAIR_CODEX_PATH`, else the `CODEX_CLI_PATH` the Codex app records in `~/.codex/config.toml`, else the newest `%LOCALAPPDATA%/OpenAI/Codex/bin/<hash>/codex.exe`, else `codex` on `PATH`. The app's updater replaces that folder and rewrites the path, so open sessions follow an update without a restart (0.16.2); each turn's `CODEX TURN START` line in `main.log` names the binary it ran.
 - **Config isolation.** Pairs run with `--ignore-user-config` (your `~/.codex/config.toml` mounts MCP servers, Desktop plugins and hooks a pair shouldn't inherit — including this MCP itself) and re-add a whitelist of keys the sandbox needs: `windows.sandbox`, `sandbox_workspace_write`, `model_provider(s)`, `web_search`, `shell_environment_policy`. Extra `-c key=value` overrides go through `backend_options={"config": {...}}`.
@@ -220,7 +312,7 @@ Sandboxed commands run as a separate local user (`CodexSandboxOffline`, or `…O
 | Processes | `Get-Process`, `Stop-Process -Id` and Python's `Popen.terminate` work; `tasklist`, `taskkill` and CIM queries are denied | — |
 | Headless Chrome/Edge | Exits at once without `--no-sandbox` | — |
 
-The scratch folder, the sandbox note and the credential denial apply on Windows only; other platforms run the plain flags as before. Every sandboxed Codex pair created on Windows also gets a short **sandbox note** in its instructions summarising the rows above for the model (`backend_options={"sandbox_note": false}` leaves it out). On Windows `backend_options.config` can no longer set the keys these features manage (`default_permissions`, `permissions.*`, `sandbox_workspace_write.*`, `TEMP`/`TMP`/`TMPDIR`, whole-table `shell_environment_policy`) or that shape the sandbox around `permission_mode` (`sandbox_mode`, `approval_policy`, `approvals_reviewer`, `sandbox_permissions`, `profile(s)`); `developer_instructions` is refused on every platform. `backend_options.args` (new values) takes only `--enable`, `--disable`, `--color` and `--output-schema`, each with one value — an allowlist, because the exec CLI has hidden aliases (0.164: `--yolo` = `--dangerously-bypass-approvals-and-sandbox`, `--not-so-yolo` = `--approve-for-me`; older CLIs: `--full-auto`); the refusal names the field for the rest (`permission_mode`, `config`, `extra_dirs`, `model`, `cwd`). Features that touch the sandbox, approvals or how commands run (by name: `*sandbox*`, landlock/bwrap, `*proxy*`, `guardian*`, `*approval*`, `*permission*`, `*rule*`, `*exec*`, `shell_*`, `hooks`, `code_mode*`, `*repl*`, `browser_use*`, `computer_use`, `in_app_browser`, `prefer_mxc`) can't be switched either way, through `--enable`/`--disable` or `features.<name>` in `config` (nor the whole `features` table). Values stored before 0.19 keep working; in profile mode the ones that would override the profile are left out of the spawn, with a note on the reply. A permission profile ignores `sandbox_workspace_write.network_access` / `writable_roots` (from your config.toml or a stored value), so profile mode carries them over itself (network on, extra writable roots). If the Codex binary is a script (`codex.cmd` from npm), the instructions go in the thread's first message rather than through cmd.exe. Codex also writes permanent ACL entries for every writable root it is given (one per root per run), which is why the scratch path is stable.
+The scratch folder, the sandbox note and the credential denial apply on Windows only; on other platforms exec uses native flags and app-server uses named permission profiles. Every sandboxed Codex pair created on Windows also gets a short **sandbox note** in its instructions summarising the rows above for the model (`backend_options={"sandbox_note": false}` leaves it out). On Windows `backend_options.config` can no longer set the keys these features manage (`default_permissions`, `permissions.*`, `sandbox_workspace_write.*`, `TEMP`/`TMP`/`TMPDIR`, whole-table `shell_environment_policy`) or that shape the sandbox around `permission_mode` (`sandbox_mode`, `approval_policy`, `approvals_reviewer`, `sandbox_permissions`, `profile(s)`); `developer_instructions` is refused on every platform. `backend_options.args` (new values) takes only `--enable`, `--disable`, `--color` and `--output-schema`, each with one value — an allowlist, because the exec CLI has hidden aliases (0.164: `--yolo` = `--dangerously-bypass-approvals-and-sandbox`, `--not-so-yolo` = `--approve-for-me`; older CLIs: `--full-auto`); the refusal names the field for the rest (`permission_mode`, `config`, `extra_dirs`, `model`, `cwd`). Features that touch the sandbox, approvals or how commands run (by name: `*sandbox*`, landlock/bwrap, `*proxy*`, `guardian*`, `*approval*`, `*permission*`, `*rule*`, `*exec*`, `shell_*`, `hooks`, `code_mode*`, `*repl*`, `browser_use*`, `computer_use`, `in_app_browser`, `prefer_mxc`) can't be switched either way, through `--enable`/`--disable` or `features.<name>` in `config` (nor the whole `features` table). Values stored before 0.19 keep working; in profile mode the ones that would override the profile are left out of the spawn, with a note on the reply. A permission profile ignores `sandbox_workspace_write.network_access` / `writable_roots` (from your config.toml or a stored value), so profile mode carries them over itself (network on, extra writable roots). If the Codex binary is a script (`codex.cmd` from npm), the instructions go in the thread's first message rather than through cmd.exe. Codex also writes permanent ACL entries for every writable root it is given (one per root per run), which is why the scratch path is stable.
 
 ### Handing a Claude pair to Codex (`pair_handoff`, 0.15.0)
 
@@ -253,12 +345,12 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_tool_detail(name, tool_id, subagent?, max_chars?)` — full input + output of one `[T-N]` log line (Claude: from the session JSONL, sub-agents too; Codex: from the per-turn item sidecar, turns since 0.14.0)
 
 ### Mutation
-- `pair_stop(name, force?, hard?, drain_queue?)` — cancel the executing turn (Claude: in-band interrupt, the pair stays alive; Codex: tree-kill, the thread resumes). Works across MCP processes (per-task cancel file; foreign self-woken turns must be stopped by their owner). `force` tree-kills a wedged runtime, `hard` also rotates the session (context gone), `drain_queue` cancels queued sends too (default: they still run)
+- `pair_stop(name, force?, hard?, drain_queue?, recover_appserver?)` — cancel the executing turn (Claude: in-band interrupt, the pair stays alive; Codex exec stops its process tree, app-server cancels its prompt). Works across MCP processes (per-task cancel file; foreign self-woken turns must be stopped by their owner). `force` tree-kills a wedged runtime, `hard` also rotates the session (context gone), `drain_queue` cancels queued sends too (default: they still run)
 - `pair_update(name, model?, effort?, permission_mode?, context_window?, backend_options?, disallowed_tools?, context_alert_at?, mcp_whitelist?, allowed_tools?, allowed_invocations?, cwd?, extra_dirs?, ultracode?, fallback_model?, purpose?, billing?, force?)` — the backend is fixed; a model from the other backend is refused; `billing` takes only `"plan"`
 - `pair_billing(name, billing, force?)` — move a Claude pair between plan and API-key billing (see [API-key billing](#api-key-billing-claude-0180)); the only way onto the API
 - `pair_clear(name, archive_old=True)` — rotate to a fresh session/thread; pinned config preserved
-- `pair_compact(name, steering_prompt?, timeout_seconds=45, compact_timeout_seconds=600)` — Claude: native /compact via stream-json; Codex: `codex app-server` `thread/compact/start` (steering ignored). Async-wrapped, degrades gracefully to an async handle past the sync cap.
-- `pair_fork(name, new_name?)` — branch a pair into a new independent pair, keeping both (Claude: native `--fork-session`; Codex: native `exec fork`). A fork starts on the plan
+- `pair_compact(name, steering_prompt?, timeout_seconds=45, compact_timeout_seconds=600)` — Claude: native /compact via stream-json; Codex uses app-server compaction (steering ignored). Async-wrapped, degrades gracefully to an async handle past the sync cap.
+- `pair_fork(name, new_name?)` — branch a pair into a new independent pair, keeping both (Claude: native `--fork-session`; Codex uses `exec fork` or native `thread/fork`). A fork starts on the plan
 - `pair_rewind_points(name, last_n?)` — list user-message boundaries to rewind to, with after-context
 - `pair_rewind(name, to_point, archive?)` — rewind the conversation to before a chosen user message (conversation-only, pre-rewind transcript archived)
 
@@ -269,7 +361,7 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 
 ### Per-user defaults
 - `pair_settings_get()` — show writable defaults + file paths + read-only env knobs + the permission-level table + Codex models listed for your plan
-- `pair_settings_set(model?, effort?, permission_mode?, backend?, context_window?, persistent?, ultracode?, fallback_model?, extra_dirs?, allowed_invocations?)` — fill defaults for new pairs (per-call args ALWAYS override defaults); the server-wide `auto_update` (Updates, above) and the all-pairs triage/context/`manager_messages` settings are set here too
+- `pair_settings_set(model?, effort?, permission_mode?, backend?, codex_runtime?, context_window?, persistent?, ultracode?, fallback_model?, extra_dirs?, allowed_invocations?)` — fill defaults for new pairs (per-call args ALWAYS override defaults); the server-wide `auto_update` (Updates, above) and the all-pairs triage/context/`manager_messages` settings are set here too
 - `pair_settings_reset()` — delete defaults file → fall back to hardcoded fallbacks (claude / `opus`, high, auto, default window)
 
 > **Ultracode (v0.9.10+, Claude)**: Anthropic's "Ultracode" mode (xhigh effort + dynamic workflows) is surfaced via `--settings '{"ultracode": true}'`, **not** `--effort ultracode` — merged with any `backend_options.settings` into one `--settings` flag and passed on every spawn path (0.17.0). Use `pair_create(ultracode=True)` or `pair_settings_set(ultracode=True)`. On Codex the equivalent opt-in is `effort="ultra"` (maximum reasoning + automatic task delegation).
@@ -300,11 +392,10 @@ python -m claude_squared --help              # list these commands
 python -m claude_squared                     # (no args) run the MCP server — what host configs invoke
 ```
 
-`stop` is the only mutating terminal command — it writes a marker that the
-server honors within ~1s (Claude: graceful in-band interrupt, the pair stays
-alive; Codex: the one-shot turn process is tree-killed, the thread resumes on
-the next send). It confirms with Y/N unless you pass `-y`, and only stops the
-*current* turn (queued sends still run).
+The terminal `stop` command writes a marker for the executing turn only.
+Claude interrupts in band, Codex app-server cancels the prompt, and Codex exec
+stops its process tree. Queued sends still run. The command confirms with
+Y/N unless you pass `-y`.
 
 `list` / `info` / `context` are disk reads (the context % comes from the
 session JSONL's last turn or the Codex rollout's last `token_count`, so it's
@@ -365,11 +456,18 @@ and start fresh Codex chats. Existing chats keep their loaded servers.
 ### Steering a running pair (0.22.0; the default since 0.26.0)
 
 `pair_send_async(name="scout", message="Focus on the failing test first")`
-checks for a running **Claude warm-runtime send owned by this MCP process**. If
-there is one, the message is written into that turn as a follow-up ("Follow-up
-written to the running Claude turn"). It returns the existing task ID; the task
-and its activity window stay open, so existing `wait.py` and auto-watch watchers
-keep following the work. The CLI takes the message at its next input boundary.
+checks for a **Claude or Codex app-server send owned by this MCP process**.
+An accepted follow-up returns the existing task ID. Its activity window and
+watchers stay open. The client saves text received before injection in
+`result.earlier_responses` with `same_turn=true`. If app-server reports that the
+turn ended before injection, the follow-up queues under a new task ID.
+After acknowledgement the client matches the follow-up's unique ID to a
+`userMessage.clientId` on the same thread and turn. An unconfirmed
+insertion or ambiguous terminal result fails the task with an uncertainty
+notice and preserves available reply text. Check the transcript before
+resending. There is no automatic resend.
+
+On Claude, the CLI takes the message at its next input boundary.
 If the pair is already writing its final answer, there is no boundary left: the
 CLI ends the original turn and runs the follow-up as a turn of its own. The same
 task waits for that result, and its reply becomes the task's response. The first
@@ -394,8 +492,8 @@ reason: its turn is self-woken (it resumed on its own when background work
 finished, so no send owns it); another session's MCP server runs it; the running
 send is a one-shot override send; the running send has a `hard_timeout_seconds`
 (a follow-up would run under its kill ceiling); a send queued earlier for the
-pair hasn't run yet (a follow-up would overtake it); it is a Codex pair (its
-`exec` backend has no live input channel); the runtime has not yet confirmed
+pair hasn't run yet (a follow-up would overtake it), the pair uses Codex
+exec (no live input channel), the runtime has not yet confirmed
 steering support; or the call passes per-call overrides or
 `hard_timeout_seconds`, which cannot join a running turn. A send that can't join
 is queued instead of failing. Two cases still fail: a `cwd`/`extra_dirs` send
@@ -504,9 +602,9 @@ be incomplete. A waiter can exit 7 when collection by `pair_poll` is needed.
 
 **Background work does not survive the runtime's eventual exit.** This is turn
 completion, not a permanent detached Claude session. One-shot override sends
-do not gain this survival guarantee. Codex continues using its existing
-file-backed exec/recovery path; this change does not extend its graceful-host
-shutdown contract.
+do not gain this survival guarantee. Codex exec keeps its file-backed
+recovery path. Codex app-server retains the thread. See the [runtime
+notes](#choosing-a-codex-runtime) for process cleanup on Windows and POSIX.
 
 The opt-in `python tests/smoke_live_host_shutdown.py --live` harness uses Haiku
 and a private registry. It closes a real stdio server during a foreground
@@ -538,7 +636,7 @@ treats a session with no turn running and no background task of its own as
 idle: under memory pressure it pauses it, and with an update staged it restarts
 the app after about ten minutes of idleness. The pair MCP server goes with the
 session, so a pair's background sub-agents stop about ten minutes later and a
-Codex turn stops at once. An `asyncRewake` hook doesn't count as a background
+Codex app-server turn loses its owner. On Windows the job closes at once. An `asyncRewake` hook doesn't count as a background
 task; a background Bash command does. While pairs work for long, keep one
 running, for example `wait.py <pair>` for the longest job (its exit also wakes
 you, so that pair reports twice). Observed with Claude Desktop 5.11492,
@@ -957,7 +1055,8 @@ is busy, a dimmer **Queue after this turn** sends the same text with
 click within 3 s. It can still end in a hard stop. On a Claude pair, an
 interrupt the runtime doesn't acknowledge within 3 s becomes a tree-kill, and
 so does one while a follow-up has not been taken in yet (the confirm warns
-then). On a Codex pair any stop kills the running exec; the thread is kept.
+then). On Codex, Interrupt stops exec or cancels an app-server prompt. Either
+keeps the thread. A command started through app-server may still finish.
 It refuses if the pair has moved on to another turn, or taken a new
 follow-up, since the first click.
 Each queued send listed on a card has **Edit** and **Cancel** (claude-squared
@@ -1197,7 +1296,7 @@ Sub-agent use is **not** gated — blocking fan-out stays the recommended shape,
 and background launches are simply tracked. One caveat: a continuation that goes
 silent for a full idle period (10 min) is finalized as `ABANDONED:` by a reaper so
 it can't sit in flight forever; if the work later resumes, a fresh self-woken
-turn opens. Codex pairs run one process per turn and have no self-woken machinery.
+turn opens. Neither Codex runtime has self-woken machinery.
 
 ## Connectors (MCP servers) per pair
 
@@ -1245,7 +1344,7 @@ Since October 2026 Max and Team plans include monthly API credits for one linked
 
 | Category | Fields | When change takes effect |
 |---|---|---|
-| Per-send | `model`, `effort`, `permission_mode`, `context_window`, `backend_options`, `ultracode`, `fallback_model`, `mcp_whitelist`, `allowed_tools`, `disallowed_tools`, `billing` (0.18.0; `pair_billing` for the API) | Next `pair_send` (registry write + runtime eviction → respawn with new values; Codex: every send is a fresh process) |
+| Per-send | `model`, `effort`, `permission_mode`, `context_window`, `backend_options`, `ultracode`, `fallback_model`, `mcp_whitelist`, `allowed_tools`, `disallowed_tools`, `billing` (0.18.0; `pair_billing` for the API) | Next `pair_send` (registry write + runtime eviction → respawn with new values) |
 | Server-side | `allowed_invocations`, `context_alert_at` | No eviction needed (MCP-layer, not pinned to the CLI subprocess). `allowed_invocations`: next `pair_invoke`. `context_alert_at`: next send's result, `pair_status`, and running `wait.py` watchers at their next poll (exit 8 at once if the new level is already behind the context). Mutable freely. |
 | Pinned-at-create | `system_prompt_append` | **Only after `pair_clear`** — the Claude CLI keeps a session's first appended system prompt; rotation creates a fresh session with the new pinned config. Codex threads created by 0.19+ also pick up a new `system_prompt_append` at their next compaction |
 | Pinned-at-spawn | `cwd`, `extra_dirs` | Next spawn after eviction. A Claude `cwd` change ALSO moves the session JSONL across project dirs (rejected with recovery hint if the move fails); Codex threads aren't cwd-keyed |
@@ -1272,7 +1371,7 @@ Mutable via `pair_update(allowed_invocations=...)` **without runtime eviction** 
 - **`--model` and `--effort` re-passed every call** because they don't persist on resume in either CLI.
 - **`--append-system-prompt` pinned at create** because the Claude CLI keeps a session's first one. MCP flags are re-applied on every spawn instead (verified: a resumed session uses the new ones), which is what lets `pair_update(mcp_whitelist=…)` take effect without a `pair_clear`. `--allowed-tools` (re-verified 2.1.322: a resumed session uses the new rules, widening and narrowing), `--disallowed-tools`, `--settings` and Claude `backend_options.args` are re-applied the same way.
 - **Per-pair FIFO lock** in the server: concurrent `pair_send` to the same pair queue automatically (cross-process too; Codex's own thread-store lock is the belt).
-- **Two execution paths in the Claude adapter**: a warm `--print --input-format stream-json` runtime for normal sends; a one-shot stream-json subprocess for slash commands (compact/context/invoke). **Codex is one `exec` process per turn** (phase 1; the `codex app-server` daemon is the warm-runtime candidate).
+- **Claude** uses a warm stream-json runtime for normal sends and one-shot processes for slash commands. **Codex** defaults to one `codex exec` process per turn. The optional `appserver` runtime keeps a native `codex app-server` process warm and supports steering.
 - **Auto is the default permission level** — `unrestricted` is refused as a global default.
 - **Dynamic model availability.** The Claude CLI is the authority for Claude ids (unknown families pass through); `~/.codex/models_cache.json` is the authority for Codex (default choice, aliases, effort levels, windows, deprecations) — nothing model-specific is hardcoded beyond the never-default policy.
 - **Path encoding** for `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl` lookups uses a single source: `cli_paths.encode_cwd_for_project()`.

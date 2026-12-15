@@ -4,6 +4,19 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Codex pairs can opt into a warm app-server runtime with
+  `backend_options={"runtime": "appserver"}` or the global `codex_runtime` setting.
+  Exec remains the default. The native runtime supports mid-turn follow-ups, live context,
+  soft cancellation, compaction and forks. A shell command may finish after
+  cancellation. Force stop tears down the process tree and keeps the thread.
+- `pair_info` and `pair_runtimes` report installed and running Codex versions.
+  The native runtime uses `thread/revert` for rewind and keeps auto review.
+  See [runtime setup and recovery](README.md#choosing-a-codex-runtime).
+
 ## [0.28.0] — 2026-12-13
 
 ### Fixed

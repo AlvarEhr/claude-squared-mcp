@@ -28,7 +28,8 @@ from claude_squared import activity as activity_mod
 from claude_squared import agents as agents_mod
 from claude_squared import async_tasks
 from claude_squared import task_retention
-from claude_squared import codex_models
+from claude_squared import codex_models, codex_appserver_process
+from claude_squared.codex_appserver import AppServerAdapter, AppServerRuntime, prepare_external_writer
 from claude_squared import connectors
 from claude_squared import manager_messages
 from claude_squared import completion
@@ -411,6 +412,11 @@ def _earlier_reply_lines(r: SendResult) -> list[str]:
     if not earlier:
         return []
     n = len(earlier) + 1
+    if earlier[0].get("same_turn"):
+        out = []
+        for e in earlier:
+            out.extend(["Earlier in this turn, before steering", e.get("response") or "(empty)"])
+        return [*out, "After steering"]
 
     def follow(e: dict) -> str:
         quoted = [f'"{p}"' for p in e.get("followups") or []]
@@ -1010,11 +1016,20 @@ def _get_lock(name: str) -> threading.Lock:
         return _pair_locks[name]
 
 
+def _codex_runtime(spec: PairSpec) -> str:
+    value = spec.backend_options.get("runtime")
+    if value is None:
+        value = getattr(settings_mod.load_defaults(), "codex_runtime", "exec") or "exec"
+    if value not in ("appserver", "exec"):
+        raise PairError('backend_options.runtime must be "exec" or "appserver"')
+    return value
+
+
 def _adapter_for(spec: PairSpec) -> PairAdapter:
     if spec.backend == "claude":
         return ClaudeAdapter()
     if spec.backend == "codex":
-        return CodexAdapter()
+        return AppServerAdapter() if _codex_runtime(spec) == "appserver" else CodexAdapter()
     raise PairError(f"Unsupported backend '{spec.backend}' (known: {list(BACKENDS)})")
 
 
@@ -1182,12 +1197,13 @@ def pair_create(
             A restart of the managing session, or a self-update (auto_update),
             still closes it: it starts again at the next send, and schedules
             held inside its CLI (``/loop`` wake-ups, session-only crons) end.
-            Codex runs one process per turn, so this only affects bookkeeping.
+            Codex app-server also stays warm. Codex exec runs one process per turn.
         ultracode: Claude Ultracode mode (``--settings '{"ultracode": true}'``).
             Codex: not a setting — use ``effort="ultra"`` instead (error if set).
         fallback_model: Claude ``--fallback-model`` (id or comma list). Codex: n/a.
         allowed_invocations: ``pair_invoke`` allow-list (fnmatch globs; Claude).
         backend_options: per-backend escape hatch (dict or JSON string). Codex keys:
+            runtime "exec" (one process per send) or "appserver" (warm and steerable),
             ``config`` {toml key: value} extra ``-c`` overrides; ``args`` [raw exec
             args]; ``sandbox`` / ``approval`` native override of the permission
             translation (sandbox: read-only|workspace-write|danger-full-access;
@@ -1414,7 +1430,9 @@ def pair_create(
     if be == "codex":
         # v0.19: scratch / profile / network, plus the Python-in-sandbox check
         # (Windows; advisory, cached per binary + interpreter).
-        transparency_msgs.extend(codex_adapter_mod.sandbox_notes(spec, python_check=True, detail=True))
+        appserver = isinstance(adapter, AppServerAdapter)
+        transparency_msgs.extend(codex_adapter_mod.sandbox_notes(
+            spec, python_check=not appserver, detail=True, **({"appserver": True} if appserver else {})))
     # Echo the RESOLVED values (not what the caller passed) so the agent always
     # sees what got applied — defaults filled in, match-parent expanded, effort
     # coerced. Followed by any transparency messages (one per line of context).
@@ -1585,18 +1603,41 @@ def pair_forget(name: str, archive: bool = True) -> str:
         try:
             with _with_pair_lock(name):
                 _refuse_detached_codex(name)
-                return _forget_pair(name, archive)
+                from claude_squared.codex_appserver_evidence import before_forget
+                reg_mod.assert_writable()
+                warning = before_forget(reg_mod.get_pair(name))
+                return _forget_pair(name, archive) + warning
         except FileLockTimeout:
             raise PairError(f"Pair '{name}' is busy; pair_stop it before forgetting.")
     return _forget_pair(name, archive)
 
 
+def _recover_appserver(name: str, thread_id: str) -> str:
+    from claude_squared.codex_appserver_evidence import recover
+
+    try:
+        with _with_pair_lock(name, timeout_s=1):
+            _refuse_detached_codex(name)
+            if async_tasks.list_running_task_ids_for_pair(name):
+                raise PairError("Wait for pending tasks to finish or stop them before app-server recovery.")
+            # Pair locks cover one name. Keep adoption from adding another
+            # owner between this check and the thread-scoped release.
+            with reg_mod.locked_registry() as reg:
+                spec = reg.pairs.get(name)
+                if not spec or spec.backend != "codex" or spec.session_id != thread_id:
+                    raise PairError("recover_appserver requires the current Codex thread ID from pair_info.")
+                for other in reg.pairs.values():
+                    if (other.name != name and other.backend == "codex"
+                            and other.session_id.casefold() == thread_id.casefold()):
+                        raise PairError(f"Cannot recover app-server: thread {thread_id} is also registered as '{other.name}'. "
+                                        "Resolve the duplicate registration before recovery.")
+                return recover(spec)
+    except FileLockTimeout:
+        raise PairError(f"Pair '{name}' is busy. Stop its turn before app-server recovery.")
+
+
 def _forget_pair(name: str, archive: bool) -> str:
     reg_mod.assert_writable()
-    # Stop any live runtime / in-flight turn for this pair before removing it
-    # (a Codex turn is a one-shot process with no runtime — tree-kill it here,
-    # or leave the cross-process stop marker; once the pair is forgotten,
-    # pair_stop can no longer reach it. Astra catch.)
     spec = reg_mod.get_pair(name)
     lost: list[dict] = []
     try:
@@ -2209,7 +2250,12 @@ def _build_send_runner(
             delivered = message
             if not isinstance(adapter, ClaudeAdapter):
                 runtime_mod.refuse_if_shutting_down()
-                async_tasks.mark_task_executing(task_id)
+                if isinstance(adapter, AppServerAdapter):
+                    async_tasks.mark_task_executing(task_id, appserver=True)
+                else:
+                    async_tasks.mark_task_executing(task_id)
+                    if current.backend == "codex":
+                        prepare_external_writer(current, should_stop, hard_timeout_seconds)
                 delivered = async_tasks.delivery_message(task_id, message)
             # v0.13.0: neutral permission override → validated here so a typo
             # fails fast instead of reaching the CLI. (Bound to a NEW name —
@@ -2457,30 +2503,34 @@ def _build_compact_runner(
             _refuse_if_background(name, "compacting", force)
             if current.backend == "codex":
                 async_tasks.wait_for_detached(name, should_stop, task_id)
-            async_tasks.mark_task_executing(task_id)
-            # Compaction rewrites the session JSONL — any warm runtime has
-            # stale in-memory state and would write a turn against a JSONL
-            # that no longer matches its view. Evict NOW, under the lock,
-            # so the next pair_send respawns fresh.
-            lost: list[dict] = []
-            try:
-                lost = runtime_mod.registry().evict(
-                    name, "pair_compact(force=True) replaced the runtime")
-            except Exception:
-                pass
             adapter = _adapter_for(current)
+            appserver = isinstance(adapter, AppServerAdapter)
+            lost: list[dict] = []
+            if appserver:
+                async_tasks.mark_task_executing(task_id, appserver=True)
+            else:
+                async_tasks.mark_task_executing(task_id)
+                if current.backend == "codex":
+                    prepare_external_writer(current, should_stop, compact_timeout_seconds)
+                # External compaction must retire stale warm readers first.
+                try:
+                    lost = runtime_mod.registry().evict(
+                        name, "pair_compact(force=True) replaced the runtime")
+                except Exception:
+                    pass
             # v0.25: the summary may drop the manager note. Reset before the
             # compaction runs: one that fails after compacting must not leave
             # the pair marked as told.
             _forget_manager_note(name, current)
             writer = activity_mod.writer(name, current.backend)
-            writer.turn_opened(task_id, "compact")
+            writer.turn_opened(task_id, "compact", **({"appserver": True} if appserver else {}))
             try:
                 result = adapter.compact(
                     current,
                     steering_prompt=steering_prompt,
                     timeout_seconds=compact_timeout_seconds,
                     should_stop=should_stop,
+                    **({"task_id": task_id} if appserver else {}),
                 )
             except BaseException:
                 writer.turn_closed(task_id, status="failed")
@@ -2620,6 +2670,7 @@ _HARDCODED_DEFAULTS = {
     "manager_messages": True,
     # v0.27: an outdated server exits at its next idle moment (self_update).
     "auto_update": True,
+    "codex_runtime": "exec",
 }
 
 
@@ -3114,12 +3165,17 @@ async def pair_send(
         return _fmt_send_result(final.result, tool="pair_send", notification=guidance)
 
     if final.status == "failed":
-        raise PairError(f"pair_send to '{name}' failed: {final.error or '(no error message)'}")
+        detail = final.error or "(no error message)"
+        if isinstance(final.result, SendResult) and final.result.terminal_reason in ("appserver_failed", "appserver_uncertain"):
+            detail += "\n" + _fmt_send_result(final.result)
+        raise PairError(f"pair_send to '{name}' failed: {detail}")
 
     if final.status == "stopped":
         if getattr(final, "cancelled_at", None) is not None:
             return (f"pair_send to '{name}' was cancelled while queued (pair_queue, task {state.task_id}); "
                     "it was never delivered.")
+        if send_spec.backend == "codex" and getattr(final, "codex_runtime", "exec") == "appserver":
+            return f"Codex app-server task {state.task_id} stopped. After a soft stop a running command may still finish."
         return (
             f"pair_send to '{name}' was stopped by pair_stop (task {state.task_id}).\n"
             f"The pair's runtime is preserved — call pair_send again to continue."
@@ -3179,7 +3235,7 @@ def pair_send_async(
 
     Args:
         steer: None (default): if a send from THIS MCP server is running on
-            a Claude pair, the message joins that turn as a follow-up and the
+            a Claude or Codex app-server pair, the message can join that turn and the
             reply keeps its task ID ("Follow-up written to the running Claude
             turn"). "This server" includes your session's sub-agents and
             Workflow agents, which share it: their sends join each other's
@@ -3189,7 +3245,7 @@ def pair_send_async(
             steered: <reason>": its turn is self-woken, another session's
             server runs it, the running send is a one-shot override send or
             has a hard_timeout_seconds, a send queued earlier has not run yet,
-            it is a Codex pair, the runtime is on its first turn — e.g.
+            it is a Codex exec pair, the Claude runtime is on its first turn, e.g.
             pair_create's briefing — or this call passes overrides or
             hard_timeout_seconds). A send that cannot join is queued, not
             refused; a follow-up whose write may have partly reached the pair
@@ -3260,6 +3316,7 @@ def pair_send_async(
         # One scan of the pair's task files, before this send's own exists:
         # which sends are running, and which of them are still queued.
         running = async_tasks.running_tasks_queued_for_pair(name)
+        rt = runtime_mod.registry().get_or_none(name)
         overrides = any(value is not None for value in (
             hard_timeout_seconds, override_model, override_effort, override_permission_mode))
         if not message.strip():
@@ -3272,13 +3329,14 @@ def pair_send_async(
                                 "omit overrides, or use a normal send.")
             reason = ("this call passes per-call overrides or hard_timeout_seconds, "
                       "which cannot join a running turn")
-        elif spec.backend != "claude":
+        elif (spec.backend == "codex" and _codex_runtime(spec) == "exec"
+              and not (isinstance(rt, AppServerRuntime) and rt.active_task_ids())):
             reason = "Codex pairs cannot be steered yet"
         else:
-            rt = runtime_mod.registry().get_or_none(name)
             reason = ("this MCP server has no warm runtime for the pair (it is cold here, "
                       "or another session's MCP server is running it)")
-            if rt is not None and rt.spec.session_id == spec.session_id:
+            if (rt is not None and rt.spec.session_id == spec.session_id
+                    and (spec.backend == "claude" or isinstance(rt, AppServerRuntime))):
                 try:
                     # The default joins only where the follow-up keeps its
                     # place and owner's terms: not past a send queued before
@@ -3431,7 +3489,7 @@ def _drop_absent_link_fields(data: dict) -> dict:
     when they are unset — most tasks — so verbose output gains no nulls.
     pair_queue's fields likewise."""
     for key in ("woken_by", "continues_task", "queue_editable", "original_message", "message_edits",
-                "cancelled_at", "continuation_index"):
+                "cancelled_at", "continuation_index", "codex_runtime"):
         if data.get(key) is None:
             data.pop(key, None)
     result = data.get("result")
@@ -3771,14 +3829,17 @@ def pair_poll(
             # because the MCP server stayed alive — we observed the death in
             # real time and captured the exit code in the error message.
             detail = err[len(async_tasks.CRASHED_ERROR_PREFIX):]
+            process = "Codex app-server runtime" if getattr(state, "codex_runtime", None) == "appserver" else "claude.exe subprocess"
             headline = (
-                f"⚠ CRASHED (pair '{state.pair_name}') — the pair's claude.exe subprocess "
+                f"⚠ CRASHED (pair '{state.pair_name}') — the pair's {process} "
                 f"exited mid-turn. Partial state may have persisted in the JSONL; the "
                 f"runtime will respawn from the persisted session on the next pair_send.\n"
                 f"  {detail}"
             )
         else:
             headline = f"failed: {state.error}"
+            if isinstance(state.result, SendResult) and state.result.terminal_reason in ("appserver_failed", "appserver_uncertain"):
+                headline += "\n" + _fmt_send_result(state.result)
     elif state.status == "stopped":
         headline = f"stopped: {state.error or 'stopped by pair_stop'}"
         if state.result is not None:
@@ -3833,7 +3894,10 @@ def pair_poll(
         runtime_obj = runtime_mod.registry().get_or_none(state.pair_name)
         _last_act = None
         _cx = None
-        if runtime_obj is not None and runtime_obj._last_log_activity_at is not None:  # noqa: SLF001
+        if isinstance(runtime_obj, AppServerRuntime) and state.task_id in runtime_obj.active_task_ids():
+            _cx = {"effort": runtime_obj.config.options.get("reasoning_effort")}
+            _last_act = runtime_obj.last_activity
+        elif runtime_obj is not None and runtime_obj._last_log_activity_at is not None:  # noqa: SLF001
             _last_act = runtime_obj._last_log_activity_at  # noqa: SLF001
         else:
             # v0.13.0: a Codex turn is a one-shot process — its liveness lives
@@ -3952,6 +4016,8 @@ def _poll_summary(state: AsyncTaskState) -> str:
             "response": activity_mod.reply_headline(result.response) or "(empty)",
             "earlier_responses": None}))]), _reply_excerpt)
     what = f"Full replies (all {len(earlier) + 1} turns)" if earlier else "Full reply"
+    if earlier and earlier[0].get("same_turn"):
+        what = "Full reply including text before steering"
     if outcome:
         what = "Full replies (this task and the self-woken turns continuing it)"
     return (f"{state.pair_name}: {state.status}, task {state.task_id}\n{rendered}\n"
@@ -4042,6 +4108,13 @@ def pair_info(name: str, verbose: bool = False) -> str:
         transcript_path=str(tpath) if tpath else None,
         transcript_exists=tpath is not None and tpath.exists(),
     )
+    if spec.backend == "codex":
+        info.runtime = "appserver" if isinstance(adapter, AppServerAdapter) else "exec"
+        if info.runtime == "appserver":
+            info.codex_appserver = codex_appserver_process.installed_version()
+            rt = runtime_mod.registry().get_or_none(name)
+            if isinstance(rt, AppServerRuntime) and rt.is_alive():
+                info.codex_appserver_live = rt.version
     if verbose:
         return _verbose_dump(info)
     native = ""
@@ -4069,7 +4142,12 @@ def pair_info(name: str, verbose: bool = False) -> str:
     else:
         # v0.19: the sandbox (scratch / profile / network) and how this
         # thread got its instructions.
-        for _n in codex_adapter_mod.sandbox_notes(spec, probe=False):
+        bo += f"\n  runtime: {info.runtime}"
+        if info.runtime == "appserver":
+            bo += f" (codex app-server {info.codex_appserver})"
+            if getattr(info, "codex_appserver_live", None):
+                bo += f", running {info.codex_appserver_live}"
+        for _n in codex_adapter_mod.sandbox_notes(spec, probe=False, appserver=info.runtime == "appserver"):
             bo += f"\n  {_n}"
         _rec = spec.codex_instructions or {}
         if _rec.get("mode") == "developer":
@@ -4133,7 +4211,19 @@ def pair_transcript(
         return "(no transcript found)"
     if codex_adapter_mod.is_compressed_rollout(tpath):
         return f"Pair '{name}': {codex_adapter_mod.COMPRESSED_NOTE}."
-    turns = transcript_mod.tail_turns(tpath, last_n=last_n)
+    if spec.backend == "codex":
+        inherited = codex_adapter_mod.has_history_base(tpath)
+        if inherited or isinstance(adapter, AppServerAdapter):
+            try:
+                turns = AppServerAdapter().transcript(spec, last_n)
+            except (PairError, RuntimeError, OSError, ValueError, TimeoutError, KeyError) as exc:
+                if inherited:
+                    raise PairError("Cannot load Codex's inherited thread history.") from exc
+                turns = codex_adapter_mod.tail_turns_codex(tpath, last_n)
+        else:
+            turns = codex_adapter_mod.tail_turns_codex(tpath, last_n)
+    else:
+        turns = transcript_mod.tail_turns(tpath, last_n=last_n)
     if not turns:
         return "(no turns)"
     if verbose:
@@ -4268,8 +4358,7 @@ def pair_update(
     "Mid-flight config changes":
       - **Per-send** (``model``/``effort``/``permission_mode``/``context_window``/``mcp_whitelist``/
         ``ultracode``/``backend_options``/``allowed_tools``/``disallowed_tools``/``billing``): registry write + runtime eviction →
-        next ``pair_send`` respawns with new values (Codex: every send is a
-        fresh process, so they apply immediately).
+        next pair_send respawns with new values.
       - **Server-side** (``allowed_invocations``): MCP-layer only, no eviction;
         takes effect on next ``pair_invoke``. Pass ``[]`` for lockdown.
       - **Pinned-at-create** (``system_prompt_append``): registry updated but only takes effect after
@@ -4487,6 +4576,8 @@ def _update_pair_impl(
             lost: list[dict] = []
             if _respawn:
                 _refuse_if_background(name, f"changing {', '.join(_respawn)}", force)
+                if _cur.backend == "codex":
+                    prepare_external_writer(_cur)
                 # Evict BEFORE the cwd move below (the runtime holds the JSONL
                 # open), and so its losses are reported.
                 try:
@@ -4564,7 +4655,7 @@ def _update_pair_impl(
             else:
                 pinned_warning = None
             if spec.backend == "codex" and {"backend_options", "permission_mode"} & fields.keys():
-                transparency_msgs.extend(codex_adapter_mod.sandbox_notes(spec))
+                transparency_msgs.extend(codex_adapter_mod.sandbox_notes(spec, appserver=_codex_runtime(spec) == "appserver"))
             update_msgs = list(transparency_msgs)
             if cwd_move_msg:
                 update_msgs.append(cwd_move_msg)
@@ -4758,6 +4849,9 @@ def pair_persist(name: str, on: bool = True) -> str:
     flips that flag without restarting the runtime.
     """
     spec = reg_mod.update_pair(name, persistent=on)
+    rt = runtime_mod.registry().get_or_none(name)
+    if isinstance(rt, AppServerRuntime):
+        rt.spec = rt.spec.model_copy(update={"persistent": on})
     state = "persistent (no idle eviction)" if on else "lazy (10-min idle eviction)"
     return f"Pair '{name}' is now {state}"
 
@@ -5058,11 +5152,18 @@ def pair_runtimes() -> str:
     # v0.27: this server's own state when the code on disk is newer.
     pending = self_update.status_line()
     tail = [f"This server: {pending}"] if pending else []
+    if (any(st.get("kind") == "appserver" for st in info.values())
+            or getattr(settings_mod.load_defaults(), "codex_runtime", "exec") == "appserver"
+            or any(p.backend == "codex" and p.backend_options.get("runtime") == "appserver"
+                   for p in reg_mod.load().pairs.values())):
+        tail.insert(0, "codex app-server on disk: " + codex_appserver_process.installed_version())
     if not info:
         return "\n".join(["(no live runtimes)", *tail])
     lines = [f"{len(info)} live runtime{'s' if len(info) != 1 else ''}:"]
     for name, st in info.items():
         flag = " [persistent]" if st["persistent"] else ""
+        if st.get("kind") == "appserver":
+            flag += f" [appserver, codex app-server {st['version']}]"
         lines.append(f"  {name}{flag}: {st['model']}, last_activity={_fmt_local(st['last_activity'])}, alive={st['alive']}")
     return "\n".join(lines + tail)
 
@@ -5122,6 +5223,7 @@ def pair_settings_get(verbose: bool = False) -> str:
 
     lines = ["pair MCP settings:", "", "  Writable defaults (set via pair_settings_set):"]
     lines.append(f"    backend         = {_show('backend', defaults.backend, _HARDCODED_DEFAULTS['backend'])}")
+    lines.append(f"    codex_runtime   = {_show('codex_runtime', getattr(defaults, 'codex_runtime', 'exec'), 'exec')}")
     lines.append(f"    model           = {_show('model', defaults.model, _HARDCODED_DEFAULTS['model'])}"
                  f"  (codex default: dynamic — {codex_models.codex_default_model()[0] or 'n/a'})")
     eff_fallback = "derived from model" if _HARDCODED_DEFAULTS["effort"] is None else _HARDCODED_DEFAULTS["effort"]
@@ -5170,7 +5272,7 @@ def pair_settings_get(verbose: bool = False) -> str:
 
 # Settings read at use time for every pair, not copied into new pairs.
 _ALL_PAIRS_SETTINGS = frozenset({"interim_triage", "context_alert_headroom", "context_advisory_at",
-                                 "manager_messages", "auto_update"})
+                                 "manager_messages", "auto_update", "codex_runtime"})
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True})
@@ -5191,6 +5293,7 @@ def pair_settings_set(
     context_advisory_at: float | None = None,
     manager_messages: bool | None = None,
     auto_update: bool | None = None,
+    codex_runtime: str | None = None,
 ) -> str:
     """Set per-user defaults for new pairs (writable subset of pair_settings_get).
 
@@ -5242,6 +5345,8 @@ def pair_settings_set(
             manager and session, naming your session's SendMessage address so the
             pair can flag a plan-changing finding mid-turn. Never on steers, slash
             commands, pair_send or Codex pairs. False turns it off for ALL pairs.
+        codex_runtime: "exec" (default) or "appserver" for Codex pairs without
+            backend_options.runtime. Applies on their next spawn.
         auto_update: Default True. When the installed code changes on disk (a
             merge into an editable install, a reinstall), each server under
             Claude Code exits at its first fully idle moment (nothing for 5
@@ -5282,6 +5387,8 @@ def pair_settings_set(
         fields["context_advisory_at"] = context_advisory_at
     if manager_messages is not None:
         fields["manager_messages"] = bool(manager_messages)
+    if codex_runtime is not None:
+        fields["codex_runtime"] = codex_runtime
     if auto_update is not None:
         fields["auto_update"] = bool(auto_update)
     if allowed_invocations is not None:
@@ -5321,7 +5428,9 @@ def pair_settings_set(
     lines.append("")
     if fields.keys() - _ALL_PAIRS_SETTINGS:
         lines.append("Creation defaults affect only NEW pairs (use pair_update for existing pairs).")
-    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages", "auto_update"}):
+    if "codex_runtime" in fields:
+        lines.append("Unpinned Codex pairs use this runtime on their next spawn. Running turns continue.")
+    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages", "auto_update", "codex_runtime"}):
         lines.append("Triage/context settings apply to ALL pairs when next read; context_advisory_at "
                      "does not change context_alert_at or standalone wait.py alerts.")
     if "manager_messages" in fields:
@@ -5360,6 +5469,8 @@ def pair_clear(name: str, archive_old: bool = True, verbose: bool = False, force
             adapter = _adapter_for(spec)
             old_sid = spec.session_id
             _refuse_if_background(name, "clearing", force)
+            if spec.backend == "codex":
+                prepare_external_writer(spec)
 
             # Tear down any live runtime — it's pinned to the old session_id
             lost: list[dict] = []
@@ -5779,11 +5890,10 @@ def pair_fork(name: str, new_name: str | None = None, verbose: bool = False) -> 
                 target = f"{base}-{i}"
                 i += 1
             adapter = _adapter_for(spec)
-            # NOTE: we do NOT evict the source runtime — fork reads the source
-            # JSONL via a separate --resume subprocess and never modifies the
-            # source. Holding the lock guarantees the JSONL is consistent (no
-            # in-flight turn). The source pair keeps its warm runtime.
-            # Codex: native ``exec fork`` needs no sentinel turn at all.
+            if spec.backend == "codex" and not isinstance(adapter, AppServerAdapter):
+                prepare_external_writer(spec)
+            # A separate native fork process leaves the source warm and
+            # releases the child writer. Neither Codex path needs a sentinel.
             # v0.18.0: a fork starts on the plan (model_copy would inherit
             # "api"), and so does its fork-init turn — it already belongs to
             # the new pair.
@@ -5852,7 +5962,15 @@ def pair_rewind_points(name: str, last_n: int = 20, verbose: bool = False) -> st
             raise PairError(f"Pair '{name}' is busy in another process; could not acquire lock to "
                             f"restore its compressed rollout.")
         path = adapter.transcript_path(spec)
-    if spec.backend == "codex":
+    if spec.backend == "codex" and (isinstance(adapter, AppServerAdapter)
+                                    or codex_adapter_mod.has_history_base(path)):
+        try:
+            with _with_pair_lock(name):
+                _refuse_detached_codex(name)
+                points = AppServerAdapter().rewind_points(reg_mod.get_pair(name))
+        except FileLockTimeout:
+            raise PairError(f"Pair '{name}' is busy. Wait before listing Codex turns.")
+    elif spec.backend == "codex":
         points = codex_adapter_mod.list_turn_points_codex(path) if path and path.exists() else []
     else:
         points = list_user_turn_points(path) if path and path.exists() else []
@@ -5885,6 +6003,7 @@ def _restore_compressed_rollout(spec: PairSpec, adapter) -> str | None:
     the pair lock. Returns the note for the result; None if already plain."""
     if not codex_adapter_mod.is_compressed_rollout(adapter.transcript_path(spec)):
         return None
+    prepare_external_writer(spec)
     try:
         return adapter.restore_rollout(spec)
     except CLIError as e:
@@ -5902,10 +6021,12 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
     **Conversation only.** This truncates the pair's session history so the next
     send continues from the chosen point — it does NOT revert files the pair
     wrote to disk (we don't checkpoint the filesystem; use git for that). The
-    full pre-rewind transcript is archived first, so the rewind is reversible.
+    default is to archive the full pre-rewind transcript first. If Codex
+    keeps inherited history outside the rollout, this backup is unavailable
+    and rewind requires explicit archive=False.
 
-    Use ``pair_rewind_points(name)`` to see the numbered points. Truncation snaps
-    to a user-message boundary, so no dangling tool_use is left behind.
+    Use ``pair_rewind_points(name)`` to see the numbered points. Codex app-server
+    reverts whole turns including their steers. Exec truncates the rollout.
 
     Args:
         name: Pair to rewind.
@@ -5939,7 +6060,23 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
                 refused_checked = True
                 restored = _restore_compressed_rollout(spec, adapter)
                 path = adapter.transcript_path(spec)
-            if spec.backend == "codex":
+            # A replacement rollout with history_base has no physical
+            # cut index for inherited turns, even after switching to exec.
+            inherited = spec.backend == "codex" and codex_adapter_mod.has_history_base(path)
+            if inherited is None and archive:
+                raise PairError(
+                    f"Cannot verify the full backup for '{name}': Codex rollout metadata is unreadable. "
+                    "Nothing was rewound. Please retry when the file is available.")
+            if inherited and archive:
+                raise PairError(
+                    f"Cannot archive the full transcript for '{name}': Codex stores inherited history "
+                    "outside this rollout (history_base). Nothing was rewound. Only use archive=False "
+                    "if you accept rewinding without a backup.")
+            # Even without a backup, never infer a physical cut from unknown history.
+            native_rewind = inherited is not False or isinstance(adapter, AppServerAdapter)
+            if native_rewind:
+                points = AppServerAdapter().rewind_points(spec)
+            elif spec.backend == "codex":
                 # Verified 2026-09-07: ``exec resume`` reads the rollout JSONL,
                 # so truncating it at a turn boundary rewinds the thread. The
                 # sqlite history table keeps the dropped turns (the Codex app's
@@ -5960,6 +6097,8 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
             # from the rewound file).
             if not refused_checked:
                 _refuse_if_background(name, "rewinding", force)
+                if spec.backend == "codex":
+                    prepare_external_writer(spec)
             rewind_lost: list[dict] = []
             try:
                 rewind_lost = runtime_mod.registry().evict(
@@ -5973,7 +6112,16 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
                 shutil.copy2(path, dst)
                 archived = str(dst)
             codex_note: str | None = None
-            if spec.backend == "codex":
+            if native_rewind:
+                try:
+                    count = AppServerAdapter().revert(spec, match["turn_id"])
+                finally:
+                    if not isinstance(adapter, AppServerAdapter):
+                        runtime_mod.registry().evict(name)
+                dropped = [{}] * count
+                codex_note = f"Codex thread/revert removed {count} turn(s)."
+                dropped_files = [f for p in points if p["point"] >= to_point for f in p.get("after_files", [])]
+            elif spec.backend == "codex":
                 _n, codex_note = codex_adapter_mod.truncate_rollout_before_line(
                     path, match["raw_line_index"], thread_id=spec.session_id,
                 )
@@ -5998,12 +6146,14 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
     lines = [f"Rewound '{name}' to before point {to_point}: \"{match['preview']}\""]
     if restored:
         lines.append(f"  {restored}")
-    lines.append(f"  Dropped {len(dropped)} event(s); the pair now continues from there on next send.")
+    if not native_rewind:
+        lines.append(f"  Dropped {len(dropped)} event(s); the pair now continues from there on next send.")
     if codex_note:
         lines.append(f"  {codex_note}")
     if archived:
         lines.append(f"  Pre-rewind transcript archived to: {archived}")
-        lines.append(f"  (restore it over the live session JSONL to undo the rewind.)")
+        if not native_rewind:
+            lines.append(f"  (restore it over the live session JSONL to undo the rewind.)")
     if dropped_files:
         shown = ", ".join(dropped_files[:8]) + (f" (+{len(dropped_files) - 8} more)" if len(dropped_files) > 8 else "")
         lines.append(f"  ⚠ Files written in the discarded range are NOT reverted "
@@ -6326,9 +6476,13 @@ def pair_stop(
     force: bool = False,
     hard: bool = False,
     drain_queue: bool = False,
+    recover_appserver: str | None = None,
 ) -> str:
     """Cancel the pair's in-flight operation. UI-stop-button equivalent.
 
+    Codex app-server sends turn/interrupt. A running command may still finish.
+    Force kills that runtime tree and keeps the thread. Codex exec always
+    stops the one-shot process tree. hard=True also rotates the conversation.
     By default, sends the claude CLI's in-band ``control_request: interrupt``
     over the runtime's stdin. The pair gracefully cancels the current turn
     (any mid-flight Bash sleep, model generation, sub-agent call), emits a
@@ -6353,10 +6507,18 @@ def pair_stop(
         drain_queue: If multiple async tasks are queued FIFO for this pair (one
             running, others waiting on the cross-process lock), mark the queued
             ones as stopped too. Default False: only the running task is stopped.
+        recover_appserver: Supply the full Codex thread ID to retire an idle writer
+            and recheck pending sandbox evidence. A breach blocks the policy.
+            Refuses shared threads and activity without a profile. Only an
+            inactive rollout can be released without a profile. Use alone.
 
     Returns a one-line summary of what happened (what tier fired, how many
     queued tasks drained, etc.).
     """
+    if recover_appserver is not None:
+        if force or hard or drain_queue:
+            raise PairError("Use recover_appserver alone, without other stop options.")
+        return _recover_appserver(name, recover_appserver)
     # Sanity
     spec = reg_mod.get_pair(name)
 
@@ -6393,7 +6555,8 @@ def pair_stop(
                 )
                 continue
             try:
-                if async_tasks.request_task_stop(tid):
+                force_appserver = force and spec.backend == "codex" and getattr(state, "codex_runtime", "exec") == "appserver"
+                if async_tasks.request_task_stop(tid, **({"force": True} if force_appserver else {})):
                     actions.append(f"cancellation requested for {'queued' if state.queued else 'executing'} task {tid}")
                     if not state.queued and state.owner_pid != os.getpid():
                         foreign_executing = True
@@ -6417,6 +6580,18 @@ def pair_stop(
         # Promotion cannot race this physical interruption. Recheck the active
         # identity as the selected task may have completed after the snapshot.
         if spec.backend == "codex":
+            # The worker polls task-scoped cancellation, even during startup.
+            # Force also works on an idle process after a soft cancellation.
+            if any(getattr(s, "codex_runtime", "exec") == "appserver" for s in executing.values()):
+                actions.append("app-server force-stop requested (thread intact)" if force else
+                               "app-server soft stop requested. A running command may still finish.")
+                if foreign_executing and not force:
+                    actions.append("After the turn stops, use force=True in the owning MCP session "
+                                   "to stop any surviving command.")
+            if isinstance(runtime_obj, AppServerRuntime) and force:
+                if not states or runtime_obj.active_task_ids() & local_ids:
+                    if runtime_mod.registry().evict_if_current(name, runtime_obj):
+                        actions.append("stopped the app-server process tree (next send resumes the thread)")
             info = codex_adapter_mod.inflight_info(name)
             # Only a process whose task we selected. An untagged process is a
             # synchronous create/fork/clear probe that may have started after
@@ -6521,6 +6696,8 @@ def pair_stop(
                 except Exception:
                     pass
                 cur_spec = reg_mod.get_pair(name)
+                if cur_spec.backend == "codex":
+                    prepare_external_writer(cur_spec)
                 adapter = _adapter_for(cur_spec)
                 # v0.13.0 (historian F1): use the id the backend reports.
                 new_sid = str(uuid.uuid4()) if cur_spec.backend == "claude" else "pending-hard-stop"
@@ -6541,6 +6718,15 @@ def pair_stop(
         except _HardResetSkipped as skipped:
             actions.append(str(skipped))
 
+    if not actions and force and spec.backend == "codex":
+        # A foreign owner can no longer poll task cancellation once its
+        # prompt ended. Never address a successor by the old task ID.
+        tid = async_tasks.latest_task_id_for_pair(name)
+        last = async_tasks.load_task(tid) if tid else None
+        if (last and last.owner_pid != os.getpid() and last.status == "stopped"
+                and getattr(last, "codex_runtime", None) == "appserver"):
+            return (f"Pair '{name}': no active task here. A command may still be running after soft stop. "
+                    f"Run pair_stop('{name}', force=True) in the owning MCP session (PID {last.owner_pid}).")
     if not actions:
         return f"Pair '{name}': nothing to stop (no live runtime or in-flight tasks)"
     if len(actions) == 1 and "will wake the pair" in actions[0]:
@@ -6873,12 +7059,16 @@ def _denied_status_lines(name: str) -> list[str]:
 
 
 def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
-    """pair_status for a Codex pair: one process per turn, so liveness = the
-    adapter's in-flight table (this process) or the task file + main.log
-    mtime (another process). No warm runtime, no self-woken turns."""
+    """Combine the local app-server runtime or exec process with other owners' task files."""
     name = spec.name
     now = datetime.utcnow()
     info = codex_adapter_mod.inflight_info(name)
+    rt = runtime_mod.registry().get_or_none(name)
+    warm = isinstance(rt, AppServerRuntime) and rt.is_alive() and rt.spec.session_id == spec.session_id
+    scope = rt._current_scope if warm else None
+    if scope:
+        info = dict(started_at=scope.started_at, last_activity=rt.last_activity,
+                    effort=rt.config.options.get("reasoning_effort"))
     observed = [async_tasks.reap_orphan(tid) for tid in async_tasks.list_running_task_ids_for_pair(name)]
     inflight_tasks = [state.task_id for state in observed if state and state.status == "running"]
     detached = [state for state in observed if state and async_tasks.is_detached(state)]
@@ -6902,8 +7092,9 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
             heuristic = (f"reasoning or working — no event for {idle_seconds:.0f}s; healthy "
                          "Codex high+ turns can be silent for 3–6 minutes; inspect before stopping")
         else:
+            stop = "pair_stop(force=True)" if scope else "pair_stop"
             heuristic = (f"likely-hung — codex turn running for {age:.0f}s with no event for "
-                         f"{idle_seconds:.0f}s (pair_log to inspect, pair_stop to tree-kill)")
+                         f"{idle_seconds:.0f}s (pair_log to inspect, {stop} to tree-kill)")
     elif detached:
         heuristic = ("DETACHED — owner died; Codex child/result is still in flight "
                      f"(PIDs {', '.join(str(state.child_pid) for state in detached)}); "
@@ -6912,6 +7103,10 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
         heuristic = (f"codex turn in flight in ANOTHER MCP process"
                      f"{f' ({idle_seconds:.0f}s since last log line)' if idle_seconds is not None else ''}; "
                      f"pair_poll(<task_id>) for its state, pair_stop writes a cross-process stop marker")
+    elif warm:
+        heuristic = f"idle (warm codex app-server {rt.version})"
+    elif _codex_runtime(spec) == "appserver":
+        heuristic = "idle (Codex app-server starts on the next send)"
     else:
         heuristic = ("idle (codex pairs have no warm runtime — every send is a fresh "
                      "`codex exec resume`; nothing in flight)")
@@ -6927,9 +7122,11 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
     if verbose:
         return json.dumps({
             "name": name, "backend": "codex",
-            "runtime_alive": bool(info) or any(async_tasks.codex_child_alive(state) for state in detached),
+            "runtime": "appserver" if warm else _codex_runtime(spec),
+            "runtime_alive": warm or bool(info) or any(async_tasks.codex_child_alive(state) for state in detached),
             "activity": activity_mod.view(name),
-            "started_at": info["started_at"].isoformat() if info and info.get("started_at") else None,
+            "started_at": (rt.started_at.isoformat() if warm else
+                           info["started_at"].isoformat() if info and info.get("started_at") else None),
             "last_log_activity_at": last_activity.isoformat() if last_activity else None,
             "idle_seconds": idle_seconds,
             "heuristic": heuristic,
@@ -6939,7 +7136,10 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
             "rollout_compressed": bool(compressed),
         }, indent=2, default=str)
     lines = [f"Pair '{name}' status (codex):"]
-    lines.append(f"  turn process: {'running' if info else 'none'}")
+    if warm:
+        lines.append(f"  codex app-server {rt.version}: {'running' if scope else 'warm'}")
+    else:
+        lines.append(f"  turn process: {'running' if info else 'none'}")
     lines.append(f"  liveness: {heuristic}")
     if compressed:
         lines.append(f"  rollout: {compressed}")
@@ -7044,8 +7244,9 @@ def pair_invoke(
 def pair_context(name: str, timeout_seconds: int = 60, verbose: bool = False) -> str:
     """Invoke /context in the pair and return its rich token-usage breakdown.
 
-    Claude: costs one inference. Codex: zero inference — reads the thread's
-    rollout (last call size, effective window, thread totals, plan usage).
+    Claude costs one inference. Codex reads live app-server context during a turn
+    or the thread rollout (last call size, effective window, thread totals,
+    plan usage) without spending a model turn.
     For free context tracking, every pair_send response already includes a
     `context` block — only use this when you want the full breakdown.
 

@@ -65,6 +65,14 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_handoff.py", "-v",
     ]))
+    commands.append(("codex_appserver", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_codex_appserver.py", "-v",
+    ]))
+    commands.append(("codex_appserver_config", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_codex_appserver_config.py", "-v",
+    ]))
     commands.append(("codex_detach", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_codex_detach.py", "-v",

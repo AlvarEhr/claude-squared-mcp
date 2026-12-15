@@ -12,6 +12,43 @@ from typing import Callable
 from claude_squared.errors import CLIError
 
 
+# Native diagnostics can contain verbatim configuration, headers and paths.
+# Use protocol categories, never excerpts or untrusted category names.
+_ERROR_KINDS = frozenset("""
+    contextWindowExceeded sessionBudgetExceeded usageLimitExceeded rateLimitExceeded
+    flexUnavailable serverOverloaded modelNotFound policyCapacityUnavailable cyberPolicy
+    misalignmentPolicyViolation tooManyDenials internalServerError unauthorized badRequest
+    threadRollbackFailed sandboxError httpConnectionFailed responseStreamConnectionFailed
+    responseStreamDisconnected responseTooManyFailedAttempts other
+""".split())
+
+
+def error_kind(error):
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    if isinstance(info, dict):
+        info = next(iter(info), None)
+    return info if isinstance(info, str) and info in _ERROR_KINDS else None
+
+
+def rpc_diagnostic(method, error):
+    error = error if isinstance(error, dict) else {}
+    code = error.get("code")
+    code = code if type(code) is int else "unknown"
+    message = str(error.get("message", "")).lower()
+    reason = {-32601: "method unavailable", -32602: "invalid parameters",
+              -32600: "invalid request"}.get(code, "request rejected")
+    if method == "config/read":
+        reason = "cannot verify configuration isolation"
+    elif method == "initialize":
+        reason = "app-server failed to start"
+    elif "saved permission profile" in message:
+        reason = "cannot load the saved permission profile"
+    category = error_kind(error) or error_kind(error.get("data"))
+    if category:
+        reason = f"{category}: {reason}"
+    return f"Codex {method} failed ({code}): {reason}"
+
+
 class AppServerClient:
     """Own one app-server process and retain notifications received during RPCs."""
 
@@ -28,7 +65,6 @@ class AppServerClient:
         self.deadline = 0.0
         self._messages: list[dict] = []
         self._lock = threading.Lock()
-        self._stderr: list[str] = []
         self._readers: list[threading.Thread] = []
         self._next_id = 0
         self._last_stop_check = 0.0
@@ -55,7 +91,6 @@ class AppServerClient:
         for raw in iter(stream.readline, b""):
             text = raw.decode("utf-8", "replace")
             if is_error:
-                self._stderr.append(text)
                 continue
             try:
                 message = json.loads(text)
@@ -108,7 +143,7 @@ class AppServerClient:
                 if message.get("id") != request_id:
                     continue
                 if "error" in message:
-                    self.fail(f"codex app-server {method} failed: {json.dumps(message['error'])[:300]}")
+                    self.fail(rpc_diagnostic(method, message["error"]))
                 if "result" in message:
                     return message["result"]
             if self.proc.poll() is not None:
@@ -124,7 +159,7 @@ class AppServerClient:
     def fail(self, message: str) -> None:
         if self.proc is not None:
             self.kill(self.proc)
-        raise CLIError(message, stderr="".join(self._stderr)[-1500:])
+        raise CLIError(message)
 
     def __exit__(self, *_exc) -> None:
         if self.proc is None:
