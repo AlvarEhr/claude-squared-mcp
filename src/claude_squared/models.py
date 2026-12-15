@@ -910,6 +910,7 @@ class AsyncTaskState(BaseModel):
     # Codex exec survives owner death with file-backed stdio (2026-09-19).
     # Keep the child identity until terminal task persistence, including the
     # interval after child exit but before the owner's bookkeeping finishes.
+    codex_runtime: Literal["appserver"] | None = None  # absent on detached exec and older tasks
     child_pid: int | None = None
     child_started_at: float | None = None  # process creation time, UTC epoch seconds
     events_path: str | None = None

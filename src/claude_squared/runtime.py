@@ -3715,6 +3715,19 @@ class RuntimeRegistry:
             rt.start()
         return rt
 
+    def claim_appserver(self, rt, turn) -> bool:
+        """Reserve a turn under the map lock. The caller holds the pair lock
+        and has already checked config and rollout freshness outside this lock."""
+        with self._lock:
+            refuse_if_shutting_down()
+            current = self._runtimes.get(rt.spec.name)
+            expected = rt if rt.rpc is not None else None
+            if current is not expected or rt._current_scope is not None:
+                return False
+            rt._current_scope = turn
+            self._runtimes[rt.spec.name] = rt
+            return True
+
     def get_or_none(self, name: str) -> "PairRuntime | None":
         """Return the existing runtime for ``name`` without spawning one.
 
@@ -3739,12 +3752,15 @@ class RuntimeRegistry:
         self._stop(rt, reason)
         return list(getattr(rt, "last_lost_background", None) or [])
 
-    def retire_if_current(self, name: str, expected: PairRuntime) -> bool:
+    def retire_if_current(self, name: str, expected: PairRuntime, *, idle_only: bool = False) -> bool:
         """v0.27 self-update: take ``expected`` out of the map WITHOUT stopping
         it (the caller closes its stdin; see PairRuntime.close_stdin). A later
-        send for the pair spawns a fresh runtime."""
+        send for the pair spawns a fresh runtime. app-server handover checks idle
+        under the same lock as claim_appserver so a busy owner can never retire."""
         with self._lock:
             if self._runtimes.get(name) is not expected:
+                return False
+            if idle_only and (expected._current_scope is not None or expected._input_lock.locked()):
                 return False
             self._runtimes.pop(name)
         return True
@@ -3768,6 +3784,11 @@ class RuntimeRegistry:
             publishers = []
             deadline = time.monotonic() + .1
             for rt in runtimes:
+                if getattr(rt, "kind", None) == "appserver":
+                    # No Claude handoff. Windows closes the job on exit.
+                    # POSIX descendants can survive abrupt owner death.
+                    rt.close_stdin()
+                    continue
                 rt._handed_off = True
                 proc = rt.proc
                 scope = rt._current_scope
@@ -3809,6 +3830,8 @@ class RuntimeRegistry:
             for worker in publishers:
                 worker.join(timeout=max(0, deadline - time.monotonic()))
             for rt in runtimes:
+                if getattr(rt, "kind", None) == "appserver":
+                    continue
                 proc = rt.proc
                 if proc is not None and proc.stdin is not None:
                     try:
@@ -3837,6 +3860,8 @@ class RuntimeRegistry:
                     "persistent": rt.spec.persistent,
                     "model": rt.spec.model,
                     "log_dir": str(rt.log_dir),
+                    "kind": getattr(rt, "kind", "claude"),
+                    "version": getattr(rt, "version", None),
                 }
                 for name, rt in self._runtimes.items()
             }
@@ -3931,7 +3956,15 @@ class RuntimeRegistry:
             if rt.last_activity < cutoff:
                 to_evict.append((rt, None))
         for rt, reason in to_evict:
-            self.evict_if_current(rt.spec.name, rt, reason)
+            if getattr(rt, "kind", None) == "appserver":
+                with self._lock:
+                    if (self._runtimes.get(rt.spec.name) is not rt or rt._current_scope is not None
+                            or (rt.is_alive() and (rt.spec.persistent or rt.last_activity >= cutoff))):
+                        continue
+                    self._runtimes.pop(rt.spec.name)
+                rt.stop()
+            else:
+                self.evict_if_current(rt.spec.name, rt, reason)
 
 
 _REGISTRY: RuntimeRegistry | None = None

@@ -31,7 +31,7 @@ from filelock import FileLock, Timeout as FileLockTimeout
 
 from claude_squared.models import AsyncTaskState, QueueEdit, SendResult
 from claude_squared.errors import (CANCELLED_WHILE_QUEUED, NOT_DELIVERED_MESSAGE, NOT_DELIVERED_PREFIX,
-                                   TaskStopped)
+                                   InterruptFailed, TaskStopped)
 from claude_squared.registry import async_dir
 from claude_squared import process_identity
 
@@ -184,12 +184,18 @@ _ORPHAN_MESSAGE = (
 )
 
 
+APPSERVER_ORPHAN = (ORPHAN_ERROR_PREFIX + "the app-server lost its MCP owner. Check for surviving commands. "
+              "Conversation intact. Check pair_transcript and any partial file changes, then resend.")
+
+
 def _orphan_message(state: AsyncTaskState) -> str:
     from claude_squared import registry
     if state.queued:
         # v0.18.0 (Incident 2026-10-04): still queued when its server died —
         # the message was never written, so nothing "may have completed".
         return NOT_DELIVERED_MESSAGE
+    if getattr(state, "codex_runtime", "exec") == "appserver":
+        return APPSERVER_ORPHAN
     try:
         backend = registry.get_pair(state.pair_name).backend
     except Exception:
@@ -370,9 +376,17 @@ def load_task(task_id: str) -> AsyncTaskState | None:
                 _unsaved_results.pop(task_id, None)
         return pending.model_copy(deep=True)
     p = _task_path(task_id)
-    if not p.exists():
-        return None
-    return AsyncTaskState.model_validate_json(p.read_text(encoding="utf-8"))
+    # A waiter can hit Windows' sharing violation while the owner replaces
+    # a just-stopped task. Match the bounded retry on the publishing side.
+    for attempt in range(4):
+        try:
+            return AsyncTaskState.model_validate_json(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if os.name != "nt" or attempt == 3:
+                raise
+            time.sleep(.02 * (attempt + 1))
 
 
 def reap_orphan(task_id: str, *, pair_locked: bool = False,
@@ -512,7 +526,16 @@ def cancellation_requested(task_id: str) -> bool:
         return False
 
 
-def request_task_stop(task_id: str) -> bool:
+def force_requested(task_id: str | None) -> bool:
+    if not task_id:
+        return False
+    try:
+        return (async_dir() / f"{task_id}.cancel").read_bytes() == b"force"
+    except OSError:
+        return False
+
+
+def request_task_stop(task_id: str, *, force: bool = False) -> bool:
     """Request cancellation of exactly one task, including in another process."""
     with _states_guard:
         state = _local_states.get(task_id)
@@ -528,7 +551,11 @@ def request_task_stop(task_id: str) -> bool:
             return False
         if current.owner_pid == os.getpid():
             mark_task_stopped(task_id)  # local cancellation survives write failure
-        _publish_cancel(task_id, "stop requested")
+        # Old owners only test for existence. Never downgrade a force request.
+        if getattr(current, "codex_runtime", "exec") == "appserver" and (force or force_requested(task_id)):
+            _publish_cancel(task_id, "force")
+        else:
+            _publish_cancel(task_id, "stop requested")
         return True
 
 
@@ -553,7 +580,7 @@ def raise_if_stopped(task_id: str | None) -> None:
         raise TaskStopped("stopped before backend execution")
 
 
-def mark_task_executing(task_id: str | None) -> None:
+def mark_task_executing(task_id: str | None, *, appserver: bool = False) -> None:
     """Called under the pair lock immediately before invoking the backend.
 
     pair_queue edits and cancels a queued send under the same control lock,
@@ -575,6 +602,8 @@ def mark_task_executing(task_id: str | None) -> None:
             if state.status != "running" or not disk_running:
                 raise TaskStopped("task is already terminal")
             state.queued = False
+            if appserver:
+                state.codex_runtime = "appserver"
             state.execution_started_at = datetime.utcnow()
             _save(state)
 
@@ -907,12 +936,21 @@ def start_task(pair_name: str, message: str,
             if _was_stopped(task_id):
                 state.status = "stopped"
                 state.error = stop_error(state)
+            elif (getattr(state, "codex_runtime", None) == "appserver" and isinstance(result, SendResult)
+                  and result.terminal_reason in ("appserver_failed", "appserver_uncertain")):
+                # Preserve the actual answer, including a final reply that
+                # raced a dropped steer. Waiters must see a failed task.
+                state.status = "failed"
+                state.error = result.safety_signal or "app-server completion uncertain"
             else:
                 state.status = "done"
         except Exception as e:
             # Distinguish deliberate stop (interrupt-induced CLIError, or
             # tree-kill while the worker was waiting) from a real failure.
-            if isinstance(e, TaskStopped) or _was_stopped(task_id):
+            if isinstance(e, InterruptFailed):
+                state.status = "failed"
+                state.error = str(e)
+            elif isinstance(e, TaskStopped) or _was_stopped(task_id):
                 state.status = "stopped"
                 state.error = stop_error(state)
             else:
@@ -1289,7 +1327,8 @@ def _sweep_running_tasks(predicate: Callable[[dict], bool], message: str) -> Non
                 data["status"] = "failed"
                 # v0.18.0: a send still queued never ran — say so, never "may
                 # have completed" (Incident 2026-10-04).
-                data["error"] = NOT_DELIVERED_MESSAGE if data.get("queued") else message
+                data["error"] = (NOT_DELIVERED_MESSAGE if data.get("queued") else
+                                 APPSERVER_ORPHAN if data.get("codex_runtime") == "appserver" else message)
                 data["finished_at"] = now_iso
                 tmp = p.with_suffix(".tmp")
                 with open(tmp, "w", encoding="utf-8") as f:

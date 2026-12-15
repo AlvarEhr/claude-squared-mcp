@@ -33,7 +33,7 @@ from typing import Any, Callable
 
 from claude_squared.adapters.base import PairAdapter
 from claude_squared import connectors
-from claude_squared.adapters.appserver import AppServerClient
+from claude_squared.adapters.appserver import AppServerClient, error_kind
 from claude_squared.codex_models import (
     CODEX_1M_CONFIG,
     codex_home,
@@ -1161,7 +1161,8 @@ def _known_exe() -> str | None:
 def sandbox_plan(level: str, backend_options: dict[str, Any] | None = None, *,
                  pair_name: str | None = None, exe: str | None = None,
                  create: bool = True, cwd: str | None = None,
-                 extra_dirs: list[str] | None = None, probe: bool = True) -> SandboxPlan:
+                 extra_dirs: list[str] | None = None, probe: bool = True,
+                 require_profile: bool = False) -> SandboxPlan:
     """The ONE place a spawn's sandbox is decided (R5), from the EFFECTIVE
     level — so a per-send override and the native sandbox/approval overrides
     follow automatically.
@@ -1226,9 +1227,14 @@ def sandbox_plan(level: str, backend_options: dict[str, Any] | None = None, *,
                            spawn_notes=spawn_notes, config_args=_cfg(raw_config),
                            extra_args=[str(a) for a in raw_args])
     scratch = scratch_dir(pair_name, create=create)
-    exe = exe or (codex_executable() if probe else _known_exe())
-    key = _exe_key(exe) if exe else None
-    supported = profile_support(exe, probe=probe) if exe else (False if probe else None)
+    if require_profile:
+        # Direct app-server confirms the active profile in the thread reply.
+        # Do not silently downgrade or mark exec unsupported on this path.
+        key, supported = None, True
+    else:
+        exe = exe or (codex_executable() if probe else _known_exe())
+        key = _exe_key(exe) if exe else None
+        supported = profile_support(exe, probe=probe) if exe else (False if probe else None)
     notes: list[str] = []
     roots: list[str] = []
     if supported:
@@ -1297,7 +1303,7 @@ def sandbox_plan(level: str, backend_options: dict[str, Any] | None = None, *,
 
 
 def sandbox_notes(spec: PairSpec, *, python_check: bool = False, detail: bool = False,
-                  probe: bool = True) -> list[str]:
+                  probe: bool = True, appserver: bool = False) -> list[str]:
     """One-line summaries of a Codex pair's sandbox for create (``detail``:
     what the credential denial does to the machine) / update / info
     (``probe=False``: no spawn, no directories). Advisory: never raises."""
@@ -1314,7 +1320,7 @@ def sandbox_notes(spec: PairSpec, *, python_check: bool = False, detail: bool = 
                 notes.append("network on (sandbox_workspace_write.network_access)")
             return notes
         plan = sandbox_plan(spec.permission_mode, bo, pair_name=spec.name, create=False, cwd=spec.cwd,
-                            extra_dirs=spec.extra_dirs, probe=probe)
+                            extra_dirs=spec.extra_dirs, probe=probe, require_profile=appserver)
         if plan.mode == "profile" and "--approve-for-me" in plan.args:
             denied = ("credential files protected by existing deny entries where already installed; "
                       "not re-applied at auto because they break escalation")
@@ -1441,25 +1447,41 @@ def _iso_epoch(stamp: Any) -> float | None:
 
 
 def _turn_contexts_since(rollout: Path | None, offset: int | None, *,
-                         not_before: float | None = None) -> list[dict[str, Any]]:
+                         not_before: float | None = None, strict: bool = False) -> list[dict[str, Any]]:
     """``turn_context`` payloads appended to a rollout after ``offset`` (None:
     from the start). With ``not_before`` only records stamped at or after it
     count — send passes it whenever the rollout was compressed before the
     turn: the offset is then the frame's recorded size (or unknown), which is
-    only right while Codex keeps restoring byte-identically."""
+    only right while Codex keeps restoring byte-identically. Explicit app-server
+    recovery requires a readable, complete tail with no turn activity
+    before treating a missing context as a pre-turn cancellation."""
     if rollout is None or is_compressed_rollout(rollout):
+        if strict:
+            raise ValueError("the rollout is missing or compressed")
         return []
     out: list[dict[str, Any]] = []
+    activity = False
     try:
         with open(rollout, "rb") as f:
+            if strict and f.seek(0, 2) < (offset or 0):
+                raise ValueError("the rollout is shorter than the saved offset")
             f.seek(max(0, offset or 0))
             for raw in f:
-                if b'"turn_context"' not in raw:
+                if not strict and b'"turn_context"' not in raw:
                     continue
                 try:
-                    d = json.loads(raw.decode("utf-8", errors="replace"))
+                    d = json.loads(raw.decode("utf-8", errors="strict" if strict else "replace"))
                 except ValueError:
+                    if strict:
+                        raise ValueError("the rollout contains an incomplete or invalid record") from None
                     continue
+                if strict and (not isinstance(d, dict) or
+                               (d.get("type") == "turn_context" and not isinstance(d.get("payload"), dict))):
+                    raise ValueError("the rollout contains a malformed record")
+                # Only session metadata is safe to ignore. Read through the
+                # tail because the profile can follow the user message.
+                if strict and d.get("type") != "session_meta":
+                    activity = True
                 if not (isinstance(d, dict) and d.get("type") == "turn_context" and isinstance(d.get("payload"), dict)):
                     continue
                 if not_before is not None:
@@ -1468,7 +1490,12 @@ def _turn_contexts_since(rollout: Path | None, offset: int | None, *,
                         continue
                 out.append(d["payload"])
     except OSError:
+        if strict:
+            raise
         return []
+    if strict and activity and not out:
+        raise ValueError("turn activity without turn_context leaves the sandbox unverifiable. "
+                         f"Inspect {rollout} from byte {offset or 0} and check for partial work")
     return out
 
 
@@ -1977,6 +2004,59 @@ def _content_text(content: Any) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def has_history_base(path: Path | None) -> bool | None:
+    """True for a delta over older history, None if metadata cannot be read."""
+    if not path or is_compressed_rollout(path):
+        return None
+    try:
+        with path.open("rb") as stream:
+            meta = json.loads(stream.readline())
+        return meta.get("type") == "session_meta" and meta["payload"].get("history_base") is not None
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def _effective_rollout(lines):
+    """Apply rollback records in order, retaining the physical cut indices.
+
+    A task_started can precede its turn_context. A steer is another user
+    message in the same turn and must disappear with that entire turn.
+    """
+    if not any('"thread_rolled_back"' in line for line in lines):
+        return lines, range(len(lines))
+    kept, starts = [], []
+    awaiting_context = False
+    for i, line in enumerate(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("type")
+        payload = row.get("payload") or {}
+        event = payload.get("type") if kind == "event_msg" and isinstance(payload, dict) else None
+        if event == "thread_rolled_back":
+            n = payload.get("num_turns")
+            if type(n) is int and n > 0 and starts:
+                cut = max(0, len(starts) - n)
+                del kept[starts[cut]:]
+                del starts[cut:]
+            awaiting_context = False
+            continue
+        if event == "task_started":
+            starts.append(len(kept))
+            awaiting_context = True
+        elif kind == "turn_context":
+            if not awaiting_context:
+                starts.append(len(kept))
+            awaiting_context = False
+        elif event in ("task_complete", "turn_aborted"):
+            awaiting_context = False
+        kept.append(i)
+    return [lines[i] for i in kept], kept
+
+
 def tail_turns_codex(path: Path, last_n: int = 10) -> list[dict[str, Any]]:
     """Last N user/assistant turns from a Codex rollout JSONL, in the same
     shape ``transcript.tail_turns`` returns for Claude sessions. [] for a
@@ -1989,6 +2069,7 @@ def tail_turns_codex(path: Path, last_n: int = 10) -> list[dict[str, Any]]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
         return []
+    lines, _ = _effective_rollout(lines)
     for line in lines:
         try:
             d = json.loads(line)
@@ -2036,6 +2117,7 @@ def list_turn_points_codex(path: Path) -> list[dict[str, Any]]:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
         return []
+    lines, physical = _effective_rollout(lines)
     points: list[dict[str, Any]] = []
     tc_idx: list[int] = []
     for i, line in enumerate(lines):
@@ -2079,7 +2161,7 @@ def list_turn_points_codex(path: Path) -> list[dict[str, Any]]:
                             if fp not in files:
                                 files.append(fp)
         points.append({
-            "point": n + 1, "raw_line_index": idx, "timestamp": ts, "preview": preview,
+            "point": n + 1, "raw_line_index": physical[idx], "timestamp": ts, "preview": preview,
             "after_assistant_turns": asst, "after_tool_calls": tools, "after_files": files,
         })
     return points
@@ -2221,7 +2303,7 @@ def import_claude_session(path: Path, *, cwd: str, title: str,
                         except Exception as exc:
                             cleanup.append(f"orphaned thread {thread_id}: {exc}")
                     client.fail(f"Codex import {import_id} failed: expected one session target; "
-                                f"got {len(targets)}, failures={json.dumps(failures)[:500]}. "
+                                f"got {len(targets)}, failures={len(failures)}. "
                                 + "; ".join(cleanup))
                 return {"thread_id": targets[0], "import_id": import_id,
                         "imported_at": datetime.utcnow().isoformat() + "Z"}
@@ -2686,9 +2768,9 @@ class CodexAdapter(PairAdapter):
                             turn = params.get("turn") or {}
                             turn_status = str(turn.get("status") or "completed")
                             if turn.get("error"):
-                                turn_error = json.dumps(turn["error"])[:300]
+                                turn_error = error_kind(turn["error"]) or "Codex turn failed"
                         elif method == "error":
-                            turn_error = json.dumps(params)[:300]
+                            turn_error = error_kind(params.get("error")) or "Codex compaction error"
                             turn_status = "failed"
                     if turn_status is not None:
                         break
@@ -2797,6 +2879,8 @@ class CodexAdapter(PairAdapter):
         bo = backend_options or {}
         if not bo:
             return
+        if bo.get("runtime", "exec") not in ("exec", "appserver"):
+            raise ValueError('backend_options.runtime must be "exec" or "appserver"')
         lvl = normalize_permission(level)
         _sandbox, approval = CODEX_PERMISSION_MAP[lvl]
         if bo.get("approval"):
@@ -3258,7 +3342,8 @@ class CodexAdapter(PairAdapter):
                     res = it.get("aggregated_output")
                     if res is None:
                         res = json.dumps({k: v for k, v in it.items() if k not in ("id", "type")}, default=str)
-                    preview = str(res).replace("\n", " / ")[:160]
+                    preview = str(res).replace("\n", " / ")
+                    preview = preview[-320:] if err and ev.get("appserver") else preview[:160]
                     exit_s = f"exit {it.get('exit_code')} " if it.get("exit_code") is not None else ""
                     out.append(f"[{ts}] [{tag}] [tool_result{err}] {exit_s}{preview}")
                 if detail_dir is not None and tag != "T-?":
@@ -3294,7 +3379,7 @@ class CodexAdapter(PairAdapter):
 
     def _build_send_result(self, spec: PairSpec, events: list[dict], stderr: str,
                            code: int | None, dur_ms: int, started_epoch: float, *,
-                           model_used: str, permission_level: str) -> SendResult:
+                           model_used: str, permission_level: str, live_context: tuple[int, int] | None = None) -> SendResult:
         # A malformed optional item must not hide the terminal reply/usage.
         events = [e for e in events if e.get("type") not in ("item.started", "item.completed")
                   or isinstance(e.get("item"), dict)]
@@ -3324,6 +3409,8 @@ class CodexAdapter(PairAdapter):
             cw = context_windows(model_used)
             window = (cw[1] if spec.context_window == "1m" else cw[0]) if cw else 258_400
         used = live_context_tokens(info) or int(usage.get("input_tokens") or 0)
+        if live_context is not None:
+            used, window = live_context
         pct = (used / window * 100) if window else 0.0
         warning = None
         if pct >= STRONG_WARNING_THRESHOLD * 100:

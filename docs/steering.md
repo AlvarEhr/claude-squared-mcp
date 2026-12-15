@@ -1,9 +1,46 @@
 # Steering implementation and verification
 
-`pair_send_async` steers by default (`steer=None`): it attempts a same-process
-Claude runtime write and otherwise queues a task, saying why when the pair is
-busy. `steer=True` is strict; `steer=False` always queues. No cross-process
-mailbox or new backend is introduced.
+`pair_send_async` tries to steer a running Claude or Codex app-server send in
+this MCP process. With the default `steer=None`, a follow-up that cannot
+join queues as a new task. Busy replies say why. `steer=True` is strict.
+`steer=False` always queues. Codex exec has no steering channel.
+
+## Codex app-server
+
+A send uses `turn/start` on a named thread. A steer uses `turn/steer` with
+the live `expectedTurnId` and a fresh `clientUserMessageId`. Both take literal
+text, including messages starting with a slash. An input lock keeps the worker
+from sealing the task while a steer is awaiting its acknowledgement. The
+reader continues handling replies, notifications and approval requests.
+
+- A steer acknowledged for the same turn joins the existing task. Confirm
+  insertion by matching `userMessage.clientId` in `item/started` or
+  `item/completed` on that turn. Identical texts have different IDs.
+- The native "no active turn to steer" refusal lets a default send queue.
+  An ambiguous error, lost acknowledgement or mismatched turn never causes
+  a replay. Missing confirmation or no subsequent reply makes the result
+  uncertain and preserves available text for inspection.
+- Each entry in `earlier_responses` records its log range and `same_turn=true`.
+  Snapshot the boundary before the RPC so events arriving during it stay
+  in range. The last response follows the last injected input.
+- The client checks `turn/completed`, structured errors and the recorded
+  sandbox profile. Process loss uses wait.py exit 6.
+- Soft stop calls `turn/interrupt` once the start reply or notification
+  supplies a turn ID. A failed interrupt fails the task and closes the
+  runtime. A shell command can outlive a successful interrupt.
+  Late completions update only the original tool detail. Force stops the
+  owned process tree. A foreign server writes the selected task's cancel
+  file. After soft stop completes, use force in the owning MCP session.
+- A warm thread has one writer. Another owner requests retirement of its
+  specific idle generation before resume or a switch to exec.
+
+Run `python scripts/run_offline_tests.py --only codex_appserver,codex_appserver_config`
+for the synthetic protocol and configuration suites. The Windows scripts
+`tests/smoke_live_codex_appserver_config.py` and `tests/smoke_live_codex_appserver.py`
+use a signed-in plan. The latter sends through an in-process MCP client,
+checks both injection and the steer's effect, and reports whether a command
+continued after cancellation. Use `--only handover` to test an idle persistent
+writer across MCP processes and a switch back to exec while both hosts run.
 
 ## Local protocol findings — 2026-10-29
 
@@ -40,7 +77,7 @@ mailbox or new backend is introduced.
 ## Fallback sends and background work — 2026-11-11
 
 A steer that cannot join a turn (idle pair, self-woken turn, another
-server's runtime, Codex, first turn) is queued as a normal send. Two pairs lost
+server's runtime, Codex exec, first Claude turn) is queued as a normal send. Two pairs lost
 their background sub-agents that way on 2026-11-10: the queued send's stale
 check saw the session file's mtime move and respawned the runtime. Cause, from
 the pairs' transcripts and a live probe (`scripts/probe_background_jsonl.py`,
@@ -226,7 +263,7 @@ seen by the new server, so it can't be linked.
 meant to reach that turn; a plain `pair_send_async` used to wait FIFO behind it,
 and only `steer=True` joined it. The default now tries the same runtime write as
 `steer=True` and queues whenever the send can't join (overrides or
-`hard_timeout_seconds`, an empty message, Codex, a self-woken or foreign turn,
+`hard_timeout_seconds`, an empty message, Codex exec, a self-woken or foreign turn,
 a one-shot, the first turn, the 63-steer cap, a dead runtime). It doesn't raise
 for those. Two more cases queue only by default; `steer=True` still joins:
 

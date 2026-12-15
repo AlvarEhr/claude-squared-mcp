@@ -281,6 +281,7 @@ def _av_task_summary(data):
         "child_pid": data.get("child_pid"),
         "child_started_at": data.get("child_started_at"),
         "events_path": data.get("events_path"),
+        "codex_runtime": data.get("codex_runtime"),
         "claude_handoff_path": data.get("claude_handoff_path"),
         "queued": bool(data.get("queued")),
         "started_at": data.get("started_at"),
@@ -405,7 +406,9 @@ def _av_dead_owner_state(data, pid):
     a window_turns entry, no wake. Pure: returns a new dict."""
     d = json.loads(json.dumps(data))
     at = d.get("updated_at") or _av_iso(_av_now())
-    if d.get("backend") == "codex":
+    if isinstance(d.get("turn"), dict) and d["turn"].get("runtime") == "appserver":
+        why = "app-server lost its owner. Check for surviving commands. Conversation intact. Check partial work, then resend."
+    elif d.get("backend") == "codex":
         why = ("owner MCP process (PID %d) died — the codex turn may continue detached "
                "(see its task's state)" % pid)
     else:
@@ -675,6 +678,8 @@ def pair_activity_view(pairs_dir, pair, now=None, grace_seconds=5.0,
         if t.get("status") == "running":
             row = {"task_id": tid, "owner_pid": owner, "queued": t.get("queued"),
                    "self_woken": t.get("self_woken"), "started_at": t.get("started_at")}
+            if t.get("codex_runtime") == "appserver":
+                row["codex_runtime"] = "appserver"
             child = t.get("child_pid")
             if has_owner and _av_task_owner_alive(owner, started):
                 row["state"] = "queued" if t.get("queued") else "running"
@@ -1209,7 +1214,7 @@ class ActivityWriter:
     # -- turns --
 
     def turn_opened(self, task_id: str | None, kind: str = "send", *,
-                    new_window: bool | None = None, gen: str | None = None) -> None:
+                    new_window: bool | None = None, gen: str | None = None, appserver: bool = False) -> None:
         """A turn started. ``kind`` "self_woken" continues the current window;
         any other kind (a solicited send, compact, invoke) starts a new one,
         clearing this owner's window lists — except ``background_lost``
@@ -1232,6 +1237,8 @@ class ActivityWriter:
                 for key in ("window_turns", "background_finished", "compactions"):
                     st[key] = []
             st["turn"] = {"task_id": task_id, "kind": kind, "started_at": iso}
+            if appserver:
+                st["turn"]["runtime"] = "appserver"
             if gen is not None:
                 st["turn"]["gen"] = gen
             st["wake_pending"] = None
@@ -1661,7 +1668,8 @@ class ActivityWriter:
             st = self._state
             # A Codex send can outlive this owner. Keep its historical scope;
             # recovery publishes a separate closed turn in the collector's file.
-            if st["turn"] is not None and not (self.backend == "codex" and st["turn"].get("kind") == "send"):
+            if st["turn"] is not None and not (self.backend == "codex" and st["turn"].get("kind") == "send"
+                                                and st["turn"].get("runtime") != "appserver"):
                 self._close_turn_locked(None, "aborted", "", False, now)["note"] = reason
         self.lose_background(reason)
         with self._lock:

@@ -940,6 +940,11 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(row["turn"]["kind"], "send" if activity else "task")
                 self.assertEqual([item["preview"] for item in row["queued"]], ["Later work"])
 
+    def test_appserver_fallback_without_activity_record(self):
+        self.task("task", "Executing work", codex_runtime="appserver")
+        turn = P.snapshot(self.home)["rows"][0]["turn"]
+        self.assertEqual((turn["kind"], turn["runtime"]), ("task", "appserver"))
+
     def test_current_mode_returns_the_pairs_turn(self):
         self.activity()
         self.task("task", "Executing work")

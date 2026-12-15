@@ -1615,6 +1615,8 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
         turn = {"task_id": ident(open_turn.get("task_id")), "kind": kind,
                 "started_at": iso(open_turn.get("started_at")),
                 "steer_count": count if type(count) is int and count > 0 else 0, "last_steer": None}
+        if open_turn.get("runtime") == "appserver":
+            turn["runtime"] = "appserver"
         steer = open_turn.get("last_steer")
         if isinstance(steer, dict):
             turn["last_steer"] = {"at": iso(steer.get("at")), "preview": _text(steer.get("preview"), QUEUED_PREVIEW_CHARS)}
@@ -1626,6 +1628,8 @@ def turn_info(pairs, view, tasks, owners, reads, parse):
             woken = executing.get("self_woken") or (summaries.get(executing.get("task_id")) or {}).get("self_woken")
             turn = {"task_id": ident(executing.get("task_id")), "kind": "self_woken" if woken else "task",
                     "started_at": iso(executing.get("started_at"))}
+            if executing.get("codex_runtime") == "appserver":
+                turn["runtime"] = "appserver"
     if turn is not None and turn["kind"] == "self_woken":
         start = parse(turn["started_at"])
         finished = [(parse(item.get("ended_at")), item) for item in view["background_finished"]
