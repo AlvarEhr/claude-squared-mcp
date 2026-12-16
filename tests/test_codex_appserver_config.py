@@ -102,6 +102,30 @@ class ConfigTests(unittest.TestCase):
         recorded = {"permission_profile": {"network": "restricted", "file_system": {"entries": entries}}}
         self.assertEqual(cx.profile_breach(recorded, cfg.plan), (None, None))
 
+    def test_git_probe_control_and_configured_sessions(self):
+        import runpy
+        probe = runpy.run_path(str(ROOT / "scripts" / "probe_codex_git_env.py"))
+        extra = Path(self.extra)
+        configure = probe["configure"]
+        with patch.object(cx, "profile_support", return_value=True), \
+                patch.object(cx, "codex_executable", return_value="exec"):
+            control = configure(self.build(), self.cwd, extra, inject=False)
+            cfg = configure(self.build(), self.cwd, extra, inject=True)
+        env = cfg.thread["shell_environment_policy"]["set"]
+        baseline = control.thread["shell_environment_policy"]["set"]
+        self.assertEqual(baseline, {k: v for k, v in env.items() if not k.startswith("GIT_CONFIG_")})
+        self.assertEqual(env["TEMP"], str(cfg.plan.scratch))
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
+        self.assertEqual([(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(3)],
+                         [("core.excludesFile", ""), ("safe.directory", self.cwd.as_posix()),
+                          ("safe.directory", extra.as_posix())])
+        with self.assertRaisesRegex(RuntimeError, "GIT_CONFIG_COUNT"):
+            configure(cfg, self.cwd, extra, inject=True)
+        self.assertTrue(probe["PROBE"].lstrip().startswith("Get-ChildItem -Path Env:GIT_CONFIG_*"))
+        self.assertIn("git -C '../extra repository' status", probe["PROBE"])
+        self.assertNotIn("git -c", probe["PROBE"])
+        self.assertNotIn("$env:", probe["PROBE"])
+
     def test_existing_git_environment_is_preserved(self):
         os.environ["GIT_CONFIG_COUNT"] = "1"
         cfg = self.build(backend_options={"network": True})

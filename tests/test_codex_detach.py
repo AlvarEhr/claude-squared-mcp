@@ -116,6 +116,8 @@ class DetachTests(unittest.TestCase):
         result = A.reap_orphan(state.task_id)
         self.assertEqual(result.status, "done")
         self.assertEqual(result.result.response, "recovered reply")
+        report = R.pairs_dir() / "reports" / self.spec.name / (state.task_id + ".md")
+        self.assertEqual(report.read_bytes(), b"recovered reply")
         self.assertIn("recovered after owner death", result.result.notes)
         self.assertIsNotNone(result.recovered_at)
         self.assertEqual(result.recovered_by_pid, os.getpid())

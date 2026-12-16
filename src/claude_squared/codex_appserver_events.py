@@ -170,8 +170,12 @@ class Turn:
             else:
                 self.failed(error)
         elif method in ("warning", "configWarning", "guardianWarning"):
-            self.notes.append({"warning": "Codex warning", "configWarning": "Configuration warning",
-                               "guardianWarning": "Codex auto-review warning"}[method])
+            label = {"warning": "Codex warning", "configWarning": "Configuration warning",
+                     "guardianWarning": "Codex auto-review warning"}[method]
+            message = str(params.get("message") or "").strip()
+            note = f"{label}: {message}" if message else label
+            if note not in self.notes:
+                self.notes.append(note)
         elif method == "thread/tokenUsage/updated":
             usage = params["tokenUsage"]
             last = usage["last"]

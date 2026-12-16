@@ -133,7 +133,10 @@ class AppServerTests(unittest.TestCase):
         state = self.wait(task_id(self.send("warnings")))
         self.assertEqual(state.result.response, "real answer")
         self.assertIn("Configuration warning", state.result.notes)
-        self.assertIn("Codex warning", state.result.notes)
+        self.assertIn("Configuration warning: check config", state.result.notes)
+        self.assertIn("Codex warning: check settings", state.result.notes)
+        self.assertEqual(state.result.notes.count("Codex auto-review warning: review unavailable"), 1)
+        self.assertIn("Codex auto-review warning: second review", state.result.notes)
         self.assertNotIn("private-probe-value", state.model_dump_json())
 
     def test_dropped_steer_keeps_original_answer_and_never_resends(self):
@@ -244,6 +247,20 @@ class AppServerTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_metadata_during_turn_and_mixed_update_timeout(self):
+        tid = self.hold()
+        rt = self.rt
+        lock = server._with_pair_lock
+        with patch.object(server, "_with_pair_lock", side_effect=lambda name: lock(name, timeout_s=0)):
+            call("update", self.name, purpose="writing", context_alert_at=100000)
+            with self.assertRaisesRegex(PairError, "this or another process.*idle"):
+                call("update", self.name, purpose="changed", effort="high")
+        self.assertIs(self.rt, rt)
+        self.assertEqual(task_id(self.send("change")), tid)
+        self.wait(tid)
+        spec = registry.get_pair(self.name)
+        self.assertEqual((spec.purpose, spec.context_alert_at, spec.turn_count), ("writing", 100000, 1))
+
     def test_injected_even_when_prompt_response_arrives_first(self):
         tid = self.hold()
         self.assertTrue(self_update._runtime_busy(self.name, self.rt, 0))
@@ -254,6 +271,12 @@ class AppServerTests(unittest.TestCase):
         state = self.wait(tid)
         self.assertEqual(state.result.response, "after change")
         self.assertEqual(state.result.earlier_responses[0]["response"], "before")
+        report = registry.pairs_dir() / "reports" / self.name / (tid + ".md")
+        content = report.read_bytes()
+        self.assertIn(b"before steering", content)
+        self.assertIn(b"after change", content)
+        self.assertIn(str(report), call("poll", tid, summary=True))
+        self.assertEqual(report.read_bytes(), content)
         self.assertIn("before steering", call("poll", tid))
         self.assertNotIn("2 turns", completion._turns_note(state))
         self.assertEqual(self.rt.writer._state["window_turns"][-1]["steer_count"], 1)

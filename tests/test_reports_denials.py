@@ -9,6 +9,7 @@ import runpy
 import sys
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -139,10 +140,52 @@ class WatcherTests(ChainCase):
         script = W.install_wait_script(Path(HOME.name) / f"wait-{uuid.uuid4().hex[:8]}.py")
         return script, runpy.run_path(str(script))
 
+    def test_report_precedes_terminal_json_and_notices(self):
+        save = AT._save
+
+        def observe(state):
+            if state.status == "done":
+                path = R.pairs_dir() / "reports" / self.pair / f"{state.task_id}.md"
+                self.assertEqual(path.read_bytes(), REPORT.encode())
+            save(state)
+
+        with patch.object(AT, "_save", observe):
+            sid = self.send(result(REPORT))
+        path = R.pairs_dir() / "reports" / self.pair / f"{sid}.md"
+        _, reader = self.reader()
+        self.assertIn(str(path), H._notice(R.pairs_dir(), self.pair, 0, "", reader))
+        self.assertIn(str(path), N._notice({"id": "n1", "pair": self.pair, "tasks": [sid]},
+                                           [AT.load_task(sid)], {}, ""))
+        with patch("builtins.print") as output:
+            self.assertEqual(reader["wait_task"](sid, sid, 1, .01, None, []), 0)
+        output.assert_called_with("Report: " + str(path))
+
+    def test_each_turn_waits_for_matching_task_publication(self):
+        sid = self.send(result(REPORT))
+        _, reader = self.reader()
+        turn = {"task_id": sid, "status": "done", "ended_at": "2099-01-01T00:00:00Z"}
+        snapshots = [{"window_turns": [turn], "running_tasks": [{"task_id": sid}]},
+                     {"window_turns": [], "running_tasks": [{"task_id": "next"}]}]
+        wait = reader["wait_pair"]
+        with patch.dict(wait.__globals__, pair_activity_view=lambda *a, **k: snapshots.pop(0)), \
+                patch("builtins.print") as output:
+            self.assertEqual(wait(self.pair, True, 2, .01, reader["Alert"]("off", None), []), 0)
+        self.assertFalse(snapshots)
+        self.assertIn(f"{sid}.md", str(output.call_args_list))
+
+    def test_report_io_failure_does_not_hide_reply(self):
+        with patch.object(AT.reports, "write_report", side_effect=OSError("disk full")):
+            sid = self.send(result(REPORT))
+        self.assertEqual(AT.load_task(sid).status, "done")
+        _, reader = self.reader()
+        self.assertNotIn("Report: ", H._notice(R.pairs_dir(), self.pair, 0, "", reader))
+        self.assertIn(f"{sid}.md", tool(S.pair_poll)(sid, summary=True))
+
     def test_hook_notice_names_the_send_and_the_report(self):
         sid, (first, report, tail) = self.chain()
         _, reader = self.reader()
         notice = H._notice(R.pairs_dir(), self.pair, 0, "", reader)
+        self.assertIn(f"{report.task_id}.md", notice)
         first_line = notice.splitlines()[0]
         self.assertTrue(first_line.startswith(f"{self.pair}: idle (wait.py exit 0); task {sid};"), first_line)
         self.assertIn(f"continued in self-woken task {report.task_id[:8]}: "
@@ -171,6 +214,7 @@ class WatcherTests(ChainCase):
             for i, (t, k) in enumerate([(sid, "send"), (first.task_id, "self_woken"),
                                         (report.task_id, "self_woken"), (tail.task_id, "self_woken")])]}
         out = ns["_summary"](self.pair, view, [], time.time(), "2026-12-12T00:00:00Z", "idle")
+        self.assertIn(f"{report.task_id}.md", out)
         self.assertIn(f"final reply: send {sid[:8]} continued in 3 self-woken turn(s); its final replies:", out)
         self.assertIn(f"  task {report.task_id[:8]} [done]: Stage 4 is built on branch-x; tip abc123.", out)
         self.assertIn(f"  pair_poll('{sid}') shows the send with them in full", out)

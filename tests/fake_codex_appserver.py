@@ -257,7 +257,11 @@ for line in sys.stdin:
         if prompt == "warnings":
             text("real answer")
             event("configWarning", summary="private-probe-value")
-            event("warning", message="private-probe-value")
+            event("configWarning", message="check config")
+            event("warning", message="check settings")
+            for _ in range(12):
+                event("guardianWarning", message="review unavailable")
+            event("guardianWarning", message="second review")
             done()
             continue
         if prompt == "plan-review":

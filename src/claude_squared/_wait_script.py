@@ -428,6 +428,8 @@ def wait_task(task_id: str, arg: str, timeout_s: float, poll_s: float, alert: Al
             note = _earlier_note(data) if code == 0 else ""
             if note:
                 print(note)
+            for line in report_lines(_pairs_dir(), data.get("pair_name"), [task_id]):
+                print(line)
             return code
         now = _av_now()
         if data.get("status") == "running":
@@ -562,6 +564,9 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
         out.append(f"final reply: pair_poll('{turns[-1]['task_id']}', with_turn_log=True)")
     else:
         out.append(f"final reply: pair_poll('{pair}', with_turn_log=True)")
+    ids = ([root_id] + [t["task_id"] for t in chain["final"]] if chain
+           else [turns[-1].get("task_id")] if turns else [])
+    out.extend(report_lines(_pairs_dir(), pair, ids))
     return "\n".join(out)
 
 
@@ -635,6 +640,7 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
     cache: dict = {}
     seen: dict = {}
     observed: list = []
+    pending_turn = None
     # Losses on file when we start are old news; any other that appears is
     # fresh — whatever its timestamp (a dead owner's synthesized loss
     # carries its last write time, a forced compact's lands before the
@@ -680,8 +686,14 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
         if _forgotten(view, registry):
             print(f"pair '{pair}' was forgotten (pair_forget) while being watched", file=sys.stderr)
             return 2
-        if each_turn and new_turns:
-            t = new_turns[-1]
+        # Activity can close before the worker publishes the reply and
+        # terminal JSON. Remember this turn across polls, even if a new send
+        # clears the window. Untracked turns have no task to wait for.
+        if each_turn and new_turns and pending_turn is None:
+            pending_turn = new_turns[-1]
+        if pending_turn is not None and not any(
+                row["task_id"] == pending_turn.get("task_id") for row in view.get("running_tasks") or []):
+            t = pending_turn
             print(f"turn ended ({'self-woken' if t.get('kind') == 'self_woken' else t.get('kind')}, "
                   f"{t.get('status')}):")
             print(_turn_line(t))
@@ -689,6 +701,8 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
                 print(f"  interim: background still out — {_cmd(pair, *extra)} follows it")
             if t.get("task_id"):
                 print(f"  full reply: pair_poll('{t['task_id']}', with_turn_log=True)")
+                for line in report_lines(_pairs_dir(), pair, [t["task_id"]]):
+                    print(line)
             return _turn_exit(t.get("status"))
         if _quiet(view):
             # A short wait for pending triage is a state of THIS loop, not a

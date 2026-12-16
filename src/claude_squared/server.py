@@ -30,7 +30,7 @@ from claude_squared import async_tasks
 from claude_squared import task_retention
 from claude_squared import codex_models, codex_appserver_process
 from claude_squared.codex_appserver import AppServerAdapter, AppServerRuntime, prepare_external_writer
-from claude_squared import connectors
+from claude_squared import connectors, reports
 from claude_squared import manager_messages
 from claude_squared import completion
 from claude_squared import self_update
@@ -404,51 +404,13 @@ def _denial_brief(denials: list, *, limit: int = 5, width: int = 80,
             activity_mod.denial_lines(items, limit=limit, width=width, reason_width=reason_width)]
 
 
-def _earlier_reply_lines(r: SendResult) -> list[str]:
-    """The replies a task gave before its final one (SendResult.earlier_responses),
-    shown ahead of it: a follow-up that reached the pair after it had finished
-    ran as its own turn, and its reply became the task's response."""
-    earlier = r.earlier_responses or []
-    if not earlier:
-        return []
-    n = len(earlier) + 1
-    if earlier[0].get("same_turn"):
-        out = []
-        for e in earlier:
-            out.extend(["Earlier in this turn, before steering", e.get("response") or "(empty)"])
-        return [*out, "After steering"]
-
-    def follow(e: dict) -> str:
-        quoted = [f'"{p}"' for p in e.get("followups") or []]
-        if not quoted:
-            return "a follow-up"
-        return ("the follow-up " if len(quoted) == 1 else "the follow-ups ") + ", ".join(quoted)
-
-    def where(e: dict) -> str:
-        a, b = e.get("log_line_start"), e.get("log_line_end")
-        return f" (main.log:{a}-{b})" if a is not None and b is not None else ""
-
-    if n == 2:
-        e = earlier[0]
-        return [f"⏪ This task ran 2 turns: {follow(e)} arrived after the pair had finished, so it "
-                f"ran as its own turn. Its first reply{where(e)} was:",
-                str(e.get("response") or "(empty)"),
-                "━━━ reply to the follow-up ━━━"]
-    out = [f"⏪ This task ran {n} turns: follow-ups arrived after the pair had finished, so each "
-           f"ran as its own turn. Its earlier replies:"]
-    for i, e in enumerate(earlier, 1):
-        out += [f"── reply {i} of {n}{where(e)}, before {follow(e)} ──", str(e.get("response") or "(empty)")]
-    out.append(f"━━━ reply {n} of {n}, to the last follow-up ━━━")
-    return out
-
-
 def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str | None = None,
                      *, verbose: bool = False) -> str:
     # Visual separator so the agent can clearly see where the pair's response
     # starts/ends in the UI (otherwise the response text bleeds into the agent's
     # surrounding message). Bottom marker doubles as the footer (in brackets).
     header = f"━━━ pair '{r.name}' replied ━━━"
-    lines = [header, *_earlier_reply_lines(r), r.response]
+    lines = [header, *reports.earlier_reply_lines(r), r.response]
     ctx = r.context
     footer_parts: list[str] = []
     if ctx:
@@ -1033,15 +995,15 @@ def _adapter_for(spec: PairSpec) -> PairAdapter:
     raise PairError(f"Unsupported backend '{spec.backend}' (known: {list(BACKENDS)})")
 
 
-def _refuse_detached_codex(name: str) -> None:
-    """Under the pair lock, settle dead execs before a user mutation; never wait."""
+def _refuse_detached_codex(name: str, *, pair_locked: bool = True) -> None:
+    """Refuse detached execs. Only settle dead ones under the pair lock."""
     if reg_mod.get_pair(name).backend != "codex":
         return
     for tid in async_tasks.list_running_task_ids_for_pair(name):
         state = async_tasks.load_task(tid)
         if state is None or not async_tasks.is_detached(state):
             continue
-        if not async_tasks.codex_child_alive(state):
+        if pair_locked and not async_tasks.codex_child_alive(state):
             state = async_tasks.reap_orphan(tid, pair_locked=True)
         if state and state.status == "running":
             raise PairError(f"a detached Codex turn is in flight (child PID {state.child_pid}) "
@@ -3986,19 +3948,7 @@ def _poll_summary(state: AsyncTaskState) -> str:
     # turn) ahead of its final reply.
     outcome = _continuation(state)
     lead, tail = _continuation_lines(state, outcome) if outcome else ([], [])
-    reply = "\n".join([*lead, *_earlier_reply_lines(result), result.response, *tail])
-    root = reg_mod.pairs_dir() / "reports"
-    target = root / state.pair_name / (state.task_id + ".md")
-    if not target.resolve().is_relative_to(root.resolve()):
-        raise PairError("Invalid report path in task state.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    scratch = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        content = reply.encode("utf-8")
-        scratch.write_bytes(content)
-        scratch.replace(target)
-    finally:
-        scratch.unlink(missing_ok=True)
+    target, size = reports.write_report(state, lead, tail)
     earlier = result.earlier_responses or []
     excerpted = result.model_copy(update={
         "response": _reply_excerpt(result.response),
@@ -4021,7 +3971,7 @@ def _poll_summary(state: AsyncTaskState) -> str:
     if outcome:
         what = "Full replies (this task and the self-woken turns continuing it)"
     return (f"{state.pair_name}: {state.status}, task {state.task_id}\n{rendered}\n"
-            f"{what}: {target.resolve()} ({len(content):,} bytes)")
+            f"{what}: {target} ({size:,} bytes)")
 
 
 # ============================================================================
@@ -4354,6 +4304,7 @@ def pair_update(
     pair back to the plan; switching TO the API goes through
     ``pair_billing`` only.
 
+    Updates limited to purpose and context_alert_at can run during a turn.
     Three field categories with different propagation semantics — see README
     "Mid-flight config changes":
       - **Per-send** (``model``/``effort``/``permission_mode``/``context_window``/``mcp_whitelist``/
@@ -4395,12 +4346,16 @@ def _update_pair_impl(
     system_prompt_append: str | None = None,
     _locked: bool = False,
 ) -> str:
-    # Hold the cross-process lock for the whole update: cwd-move + registry write
-    # + runtime eviction must all be atomic against other processes' pair_send.
+    # These fields only affect registry readers. update_pair merges them
+    # under the registry lock, as does end-of-turn bookkeeping. All other
+    # changes (including mixed updates) still serialize with the whole turn.
+    requested = {key for key, value in locals().items()
+                 if value is not None and key not in {"name", "verbose", "force", "_locked"}}
+    metadata_only = requested <= {"purpose", "context_alert_at"}
     transparency_msgs: list[str] = []
     try:
-        with (nullcontext() if _locked else _with_pair_lock(name)):
-            _refuse_detached_codex(name)
+        with (nullcontext() if _locked or metadata_only else _with_pair_lock(name)):
+            _refuse_detached_codex(name, pair_locked=_locked or not metadata_only)
             fields: dict[str, Any] = {}
             cur_spec = reg_mod.get_pair(name)
             if model is not None:
@@ -4673,8 +4628,11 @@ def _update_pair_impl(
             if pinned_warning:
                 msg += f"\n  {pinned_warning}"
             return msg
-    except FileLockTimeout:
-        raise PairError(f"Pair '{name}' is busy in another process; could not acquire lock to update.")
+    except FileLockTimeout as exc:
+        if Path(exc.lock_file) == reg_mod.lock_path():
+            raise PairError("The pair registry is busy. Retry pair_update shortly.") from exc
+        raise PairError(f"Pair '{name}' is busy. A turn in this or another process may hold "
+                        "the pair lock. Retry pair_update when the pair is idle.") from exc
 
 
 # Fields pinned at runtime spawn: changing one evicts the warm runtime.

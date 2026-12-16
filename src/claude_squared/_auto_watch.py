@@ -629,6 +629,10 @@ def _notice(pairs, name, code, message, reader):
         notice += "\n" + line
     if len(also) > 2:
         notice += f"\n(+{len(also) - 2} more finished meanwhile)"
+    if reader.get("report_lines"):
+        ids = [tid] + ([t["task_id"] for t in chain["final"]] if chain else [])
+        for line in reader["report_lines"](pairs, name, ids):
+            notice += "\n" + line
     notice += (f"\npair_poll('{tid}') for the full report (the {chain.get('root_kind') or 'send'} "
                f"and its self-woken turns)." if chain else f"\npair_poll('{tid}') for full reply.")
     if code == 3:

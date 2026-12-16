@@ -798,9 +798,11 @@ existing per-pair `context_alert_at`, which remains unchanged.
 
 For long replies, ask a pair to **end with a `<summary>…</summary>` block**.
 `pair_poll(name_or_task, summary=True)` returns that block (or the first 20
-lines if absent), saves the full reply to
+lines if absent), refreshes the full reply with any continuations at
 `~/.claude/pairs/reports/<pair>/<task>.md`, and prints its absolute path and UTF-8
-byte size. Another pair or sub-agent with access can read the file. Reports
+byte size. Each task with a reply writes its file before publishing completion.
+Auto-watch, wait.py and Codex completion notices include the path. Another
+pair or sub-agent with access can read the file. Reports
 remain until removed by the user; normal polling still returns the full reply.
 Summary mode takes precedence over verbose output and turn-log inclusion.
 

@@ -451,6 +451,8 @@ def _turns_note(state):
 
 
 def _notice(r, states, view, attention):
+    from claude_squared.activity import report_lines
+
     ids = list(r["tasks"])
     for t in view.get("window_turns", []):
         tid = t.get("task_id")
@@ -460,6 +462,7 @@ def _notice(r, states, view, attention):
     return ("CLAUDE_PAIR_COMPLETION:" + r["id"] + "\n"
             + "Pair " + json.dumps(r["pair"]) + (" needs attention: " + attention if attention else " is idle.")
             + "\nInitiating task states: " + ", ".join(t.task_id + "=" + t.status + _turns_note(t) for t in states)
+            + "".join("\n" + line for line in report_lines(claude_home() / "pairs", r["pair"], ids))
             + "\nRead the existing replies with " + "; ".join("pair_poll(" + json.dumps(i) + ")" for i in ids)
             + ". Do not re-send the original work. This is a completion event, not a new user request."
             + " If this notification ID was already handled, do not handle it again.")

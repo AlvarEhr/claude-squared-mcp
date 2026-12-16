@@ -270,6 +270,13 @@ def run_unit_checks(fixture_root: Path) -> None:
         "writing outside of the project; rejected by user approval settings\n", 0, 1, time.time(),
         model_used="gpt-5.6-luna", permission_level="workspace")
     check("stderr denial -> PermissionDenial", len(_den.permission_denials) == 1 and _den.permission_denials[0].tool_name == "apply_patch")
+    warning = "warning: unable to access 'example/git/ignore': Permission denied\r\n"
+    for extra, expected in [("nothing matched", 0), ("fatal: Unable to create 'index.lock': Permission denied", 1)]:
+        command = {"type": "item.completed", "item": {"type": "command_execution", "command": "git grep x",
+                   "exit_code": 1, "status": "failed", "aggregated_output": warning * 2 + extra}}
+        git_result = _ad._build_send_result(_spec, [command, ev_msg, ev_turn], "", 0, 1, time.time(),
+                                            model_used=_spec.model, permission_level="workspace")
+        check("git warning with " + extra, len(git_result.permission_denials or []) == expected)
     _deg = _ad._build_send_result(  # noqa: SLF001
         _spec, [ev_msg, ev_turn], "ERROR patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings\n",
         0, 1, time.time(), model_used="gpt-5.6-luna", permission_level="workspace")

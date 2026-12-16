@@ -739,6 +739,9 @@ class BeltTests(SandboxCase):
 class NetworkAndOptionTests(SandboxCase):
 
     def test_network_profile_and_git_https(self):
+        # SandboxCase restores the environment after each test. This case
+        # exercises the default, with no inherited Git configuration.
+        os.environ.pop("GIT_CONFIG_COUNT", None)
         argv = self.args(self.spec(backend_options={"network": True}))
         cfg = config_values(argv)
         self.assertIs(cfg[f"permissions.{CX.PROFILE_NAME}.network.enabled"], True)

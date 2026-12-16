@@ -312,6 +312,9 @@ _POLICY_BLOCKED_RE = re.compile(r"blocked by policy", re.IGNORECASE)
 _APPROVAL_NEVER_RE = re.compile(r"approval policy is never", re.IGNORECASE)
 _REJECTED_CMD_RE = re.compile(r"-Command '([^']*)'")
 _READONLY_DEGRADE_RE = re.compile(r"blocked by read-only sandbox", re.IGNORECASE)
+# Git warns even when a command merely found no matches. Remove only
+# complete advisory lines so a fatal error in the same output still counts.
+_GIT_ACCESS_WARNING_RE = re.compile(r"^warning: unable to access '[^\r\n]*': Permission denied\r?$", re.M)
 _OS_DENIED_RE = re.compile(
     r"Access to the path '[^']*' is denied|Access is denied|PermissionDenied|"
     r"Permission denied|Operation not permitted|EACCES|EPERM",
@@ -3475,11 +3478,11 @@ class CodexAdapter(PairAdapter):
                 if it.get("exit_code") in (None, 0) and it.get("status") == "completed":
                     continue
                 out = str(it.get("aggregated_output") or "")
-                if _OS_DENIED_RE.search(out):
+                if denied := _OS_DENIED_RE.search(_GIT_ACCESS_WARNING_RE.sub("", out)):
                     cmd = self._item_preview(it)
                     denials.append(PermissionDenial(
                         tool_name="exec", tool_use_id=str(it.get("id") or "") or None,
-                        tool_input={"command": cmd[:200], "detail": _OS_DENIED_RE.search(out).group(0)[:200]},
+                        tool_input={"command": cmd[:200], "detail": denied.group(0)[:200]},
                     ))
         if permission_level in ("workspace", "auto") and _READONLY_DEGRADE_RE.search(stderr or ""):
             notes.append(
