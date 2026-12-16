@@ -522,6 +522,9 @@ class AppServerAdapter(cx.CodexAdapter):
                     raise CLIError(f"Cannot start codex app-server: {message}. {FIX}" if FIX not in message else message) from exc
             else:
                 rt.spec = spec
+            if rt.config.skip_git_env:
+                turn.notes.append("Codex already sets GIT_CONFIG_* in its effective configuration. "
+                                  "Skipped the pair's Git environment settings.")
             rt.counter.reload()
             yield rt
         except evidence.UnverifiedProfile:

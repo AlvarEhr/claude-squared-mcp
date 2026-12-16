@@ -132,6 +132,23 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("GIT_CONFIG_COUNT", cfg.thread["shell_environment_policy"]["set"])
         self.assertTrue(any("GIT_CONFIG_" in n for n in cfg.plan.notes))
 
+    def test_git_preflight_respects_active_layers_and_effective_policy(self):
+        project = {"name": {"type": "project"}, "disabledReason": "untrusted",
+                   "config": {"shell_environment_policy": {"set": {"GIT_CONFIG_KEY_1": "user.name"}}}}
+        effective = {"features": dict.fromkeys(("hooks", "plugins", "apps"), False)}
+        response = {"config": effective, "layers": [project]}
+        cfg = self.build()
+        validate_layers(response, cfg)
+        self.assertFalse(cfg.skip_git_env)
+        effective["shellEnvironmentPolicy"] = {"set": {"git_config_count": "1"}}
+        validate_layers(response, cfg)
+        self.assertTrue(cfg.skip_git_env)
+        del effective["shellEnvironmentPolicy"]
+        del project["disabledReason"]
+        cfg = self.build()
+        validate_layers(response, cfg)
+        self.assertTrue(cfg.skip_git_env)
+
     def test_pair_git_key_without_count_prevents_injection(self):
         cfg = self.build(backend_options={"config": {"shell_environment_policy.set.GIT_CONFIG_KEY_0": "user.name"}})
         env = cfg.thread["shell_environment_policy"]["set"]

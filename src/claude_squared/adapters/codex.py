@@ -312,9 +312,12 @@ _POLICY_BLOCKED_RE = re.compile(r"blocked by policy", re.IGNORECASE)
 _APPROVAL_NEVER_RE = re.compile(r"approval policy is never", re.IGNORECASE)
 _REJECTED_CMD_RE = re.compile(r"-Command '([^']*)'")
 _READONLY_DEGRADE_RE = re.compile(r"blocked by read-only sandbox", re.IGNORECASE)
-# Git warns even when a command merely found no matches. Remove only
-# complete advisory lines so a fatal error in the same output still counts.
-_GIT_ACCESS_WARNING_RE = re.compile(r"^warning: unable to access '[^\r\n]*': Permission denied\r?$", re.M)
+# The sandbox user cannot read the owner's global ignore file. Keep
+# diagnostics for other files, other commands and any accompanying fatal.
+_GIT_COMMAND_RE = re.compile(
+    r"""(?:^|[;&|\n]|\s(?:-Command|-l?c|/c)\s+)\s*['"]?git(?:\.exe)?(?=\s|$)""", re.I)
+_GIT_IGNORE_WARNING_RE = re.compile(
+    r"^warning: unable to access '(?:[^\r\n]*[/\\])?\.config[/\\]git[/\\]ignore': Permission denied\r?$", re.M)
 _OS_DENIED_RE = re.compile(
     r"Access to the path '[^']*' is denied|Access is denied|PermissionDenied|"
     r"Permission denied|Operation not permitted|EACCES|EPERM",
@@ -1056,25 +1059,26 @@ def _q_env(var: str, value: str) -> list[str]:
     return ["-c", f"shell_environment_policy.set.{var}={_toml_literal(value)}"]
 
 
+def git_config_variable(name: str) -> bool:
+    key = name.upper()
+    return key == "GIT_CONFIG_COUNT" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+
+
 def _git_env_conflict(backend_options: dict[str, Any]) -> bool:
     """Leave an existing Git environment intact, including partial tables."""
-    def reserved(name: str) -> bool:
-        key = name.upper()
-        return key == "GIT_CONFIG_COUNT" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
-
     policy = _load_user_config().get("shell_environment_policy")
     policy = policy if isinstance(policy, dict) else {}
     user_set = policy.get("set") if isinstance(policy.get("set"), dict) else {}
     inherit = str(policy.get("inherit") or "all")
-    if any(reserved(k) for k in user_set):
+    if any(git_config_variable(k) for k in user_set):
         return True
     for k, v in ((backend_options or {}).get("config") or {}).items():
         key = str(k).strip()
-        if key.startswith("shell_environment_policy.set.") and reserved(key.rsplit(".", 1)[-1]):
+        if key.startswith("shell_environment_policy.set.") and git_config_variable(key.rsplit(".", 1)[-1]):
             return True
         if key == "shell_environment_policy.inherit":
             inherit = str(v)
-    return inherit == "all" and any(reserved(k) for k in os.environ)
+    return inherit == "all" and any(git_config_variable(k) for k in os.environ)
 
 
 def _git_env_args(cwd: str | None, extra_dirs: list[str] | None, network: bool) -> list[str]:
@@ -3493,7 +3497,9 @@ class CodexAdapter(PairAdapter):
                 if it.get("exit_code") in (None, 0) and it.get("status") == "completed":
                     continue
                 out = str(it.get("aggregated_output") or "")
-                if denied := _OS_DENIED_RE.search(_GIT_ACCESS_WARNING_RE.sub("", out)):
+                if _GIT_COMMAND_RE.search(str(it.get("command") or "")):
+                    out = _GIT_IGNORE_WARNING_RE.sub("", out)
+                if denied := _OS_DENIED_RE.search(out):
                     cmd = self._item_preview(it)
                     denials.append(PermissionDenial(
                         tool_name="exec", tool_use_id=str(it.get("id") or "") or None,

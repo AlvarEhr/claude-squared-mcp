@@ -3948,7 +3948,12 @@ def _poll_summary(state: AsyncTaskState) -> str:
     # turn) ahead of its final reply.
     outcome = _continuation(state)
     lead, tail = _continuation_lines(state, outcome) if outcome else ([], [])
-    target, size = reports.write_report(state, lead, tail)
+    warning = None
+    try:
+        target, size = reports.write_report(state, lead, tail)
+    except OSError as exc:
+        warning = (f"Warning: could not refresh the report ({exc}). Any existing file may be stale. "
+                   f"Use pair_poll('{state.task_id}') for the full reply.")
     earlier = result.earlier_responses or []
     excerpted = result.model_copy(update={
         "response": _reply_excerpt(result.response),
@@ -3961,10 +3966,12 @@ def _poll_summary(state: AsyncTaskState) -> str:
         # The task's own reply ended while its work was out: its first line
         # and footer only; the continuation's replies lead.
         note = ([f"({len(earlier)} earlier repl{'y' if len(earlier) == 1 else 'ies'} of this task — a "
-                 f"follow-up ran as its own turn — are in the report file)"] if earlier else [])
+                 f"follow-up ran as its own turn — are in the report file)"] if earlier and not warning else [])
         rendered = _around(state, outcome, "\n".join([*note, _fmt_send_result(result.model_copy(update={
             "response": activity_mod.reply_headline(result.response) or "(empty)",
             "earlier_responses": None}))]), _reply_excerpt)
+    if warning:
+        return f"{state.pair_name}: {state.status}, task {state.task_id}\n{rendered}\n{warning}"
     what = f"Full replies (all {len(earlier) + 1} turns)" if earlier else "Full reply"
     if earlier and earlier[0].get("same_turn"):
         what = "Full reply including text before steering"
@@ -4346,8 +4353,8 @@ def _update_pair_impl(
     system_prompt_append: str | None = None,
     _locked: bool = False,
 ) -> str:
-    # These fields only affect registry readers. update_pair merges them
-    # under the registry lock, as does end-of-turn bookkeeping. All other
+    # These fields only affect registry readers. Merge them under the
+    # registry lock, as does end-of-turn bookkeeping. All other
     # changes (including mixed updates) still serialize with the whole turn.
     requested = {key for key, value in locals().items()
                  if value is not None and key not in {"name", "verbose", "force", "_locked"}}
@@ -4569,11 +4576,17 @@ def _update_pair_impl(
             if "model" in fields and fields["model"] != cur_spec.model:
                 fields["last_drift_notice"] = None
 
-            fields = {k: v for k, v in fields.items() if v != getattr(cur_spec, k, None)}
-            if not fields:
-                spec = reg_mod.get_pair(name)
-                return f"No fields to update for '{name}'."
-            spec = reg_mod.update_pair(name, **fields)
+            # A concurrent metadata edit can change even fields that matched
+            # cur_spec. Compare and apply the whole request in one transaction.
+            with reg_mod.locked_registry() as reg:
+                if name not in reg.pairs:
+                    raise PairNotFound(name)
+                latest = reg.pairs[name]
+                fields = {k: v for k, v in fields.items() if v != getattr(latest, k, None)}
+                if not fields:
+                    return f"No fields to update for '{name}'."
+                spec = latest.model_copy(update=fields)
+                reg.pairs[name] = spec
             # Material config changes invalidated the live runtime (evicted
             # above) — the next send re-spawns it.
             lost_note = _lost_note(lost)

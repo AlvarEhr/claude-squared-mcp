@@ -564,8 +564,11 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
         out.append(f"final reply: pair_poll('{turns[-1]['task_id']}', with_turn_log=True)")
     else:
         out.append(f"final reply: pair_poll('{pair}', with_turn_log=True)")
-    ids = ([root_id] + [t["task_id"] for t in chain["final"]] if chain
-           else [turns[-1].get("task_id")] if turns else [])
+    ids = [t.get("task_id") for t in turns[-8:]]
+    ids.extend(t.get("task_id") for t in flagged)
+    if chain:
+        ids.append(root_id)
+        ids.extend(t["task_id"] for t in chain["final"])
     out.extend(report_lines(_pairs_dir(), pair, ids))
     return "\n".join(out)
 
@@ -631,6 +634,17 @@ def _forgotten(view, registry) -> bool:
             and not any(o.get("status") == "live" for o in owners))
 
 
+def _published(pair, turn):
+    tid = turn.get("task_id")
+    if not tid:
+        return True
+    # The activity scan omits unreadable task files. Absence from
+    # running_tasks cannot confirm publication of the final result.
+    data = _read(_state_path(tid))
+    return (isinstance(data, dict) and data.get("task_id") == tid and data.get("pair_name") == pair
+            and data.get("status") in ("done", "stopped", "failed"))
+
+
 def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert: Alert,
               extra: list) -> int:
     t0_wall = time.time()
@@ -691,8 +705,7 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
         # clears the window. Untracked turns have no task to wait for.
         if each_turn and new_turns and pending_turn is None:
             pending_turn = new_turns[-1]
-        if pending_turn is not None and not any(
-                row["task_id"] == pending_turn.get("task_id") for row in view.get("running_tasks") or []):
+        if pending_turn is not None and _published(pair, pending_turn):
             t = pending_turn
             print(f"turn ended ({'self-woken' if t.get('kind') == 'self_woken' else t.get('kind')}, "
                   f"{t.get('status')}):")
@@ -704,7 +717,7 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
                 for line in report_lines(_pairs_dir(), pair, [t["task_id"]]):
                     print(line)
             return _turn_exit(t.get("status"))
-        if _quiet(view):
+        if pending_turn is None and _quiet(view):
             # A short wait for pending triage is a state of THIS loop, not a
             # loop of its own: every refreshed snapshot goes through the same
             # checks above (a turn ending then reaches --each-turn, a loss
@@ -727,6 +740,10 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
             return _idle_exit(pair, list(seen.values()))
         triage_until = None
         if time.monotonic() >= deadline:
+            if pending_turn is not None:
+                print(f"timeout waiting for the terminal record of task {pending_turn['task_id']}. "
+                      f"Re-arm:\n  {_cmd(pending_turn['task_id'])}", file=sys.stderr)
+                return 3
             why = "; ".join((view.get("reasons") or [])[:3]) or str(view.get("verdict"))
             print(f"watcher gave up after {_dur(timeout_s)}; pair '{pair}' is still working "
                   f"({why}). Re-arm:\n  {_cmd(pair, *extra)}", file=sys.stderr)

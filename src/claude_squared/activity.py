@@ -792,7 +792,7 @@ _AV_SUMMARY_RE = None
 def report_lines(pairs_dir, pair, task_ids):
     """Only advertise published files. Older servers and reply-less tasks have none."""
     lines = []
-    for tid in task_ids:
+    for tid in dict.fromkeys(tid for tid in task_ids if isinstance(tid, str)):
         if not pair or not tid:
             continue
         try:

@@ -189,6 +189,23 @@ class AppServerTests(unittest.TestCase):
         self.assertFalse(result.permission_denials)
         self.assertEqual(result.response, "Proposed plan")
 
+    def test_project_git_environment_wins_at_preflight_and_on_warm_reuse(self):
+        with patch.object(cx, "_windows_sandbox", return_value=True), patch.dict(os.environ, FAKE_SCENARIO="project-git"):
+            for key in list(os.environ):
+                if key.upper().startswith("GIT_CONFIG_"):
+                    del os.environ[key]
+            spec = registry.update_pair(self.name, backend_options={
+                "runtime": "appserver", "config": {"shell_environment_policy.set.OTHER": "keep"}})
+            requested = appserver.build_config(spec, new=False)
+            self.assertTrue(requested.plan.git_env)
+            first = self.wait(task_id(self.send("first")))
+            rt = self.rt
+            second = self.wait(task_id(self.send("second")))
+            self.assertIs(rt, self.rt)
+            self.assertEqual(appserver._block_path(rt.config), appserver._block_path(requested))
+            for state in (first, second):
+                self.assertEqual(sum("GIT_CONFIG_*" in note for note in state.result.notes), 1)
+
     def test_profile_breach_persists_for_create_and_send(self):
         with patch.object(cx, "_windows_sandbox", return_value=True):
             for creating in (True, False):

@@ -52,12 +52,19 @@ def write_report(state: AsyncTaskState, lead=(), tail=()) -> tuple[Path, int]:
     target = root / state.pair_name / (state.task_id + ".md")
     if not target.resolve().is_relative_to(root.resolve()):
         raise PairError("Invalid report path in task state.")
+    content = reply.encode("utf-8")
+    # A manager can already have the published file open on Windows.
+    # Avoid replacing it unless a continuation actually changed the text.
+    try:
+        if target.stat().st_size == len(content) and target.read_bytes() == content:
+            return target.resolve(), len(content)
+    except OSError:
+        pass  # missing or temporarily unreadable, try the atomic write
     target.parent.mkdir(parents=True, exist_ok=True)
     scratch = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
     try:
-        content = reply.encode("utf-8")
         scratch.write_bytes(content)
-        scratch.replace(target)
+        registry._replace_retrying(scratch, target)
     finally:
         scratch.unlink(missing_ok=True)
     return target.resolve(), len(content)
