@@ -314,8 +314,15 @@ _REJECTED_CMD_RE = re.compile(r"-Command '([^']*)'")
 _READONLY_DEGRADE_RE = re.compile(r"blocked by read-only sandbox", re.IGNORECASE)
 # The sandbox user cannot read the owner's global ignore file. Keep
 # diagnostics for other files, other commands and any accompanying fatal.
-_GIT_COMMAND_RE = re.compile(
-    r"""(?:^|[;&|\n]|\s(?:-Command|-l?c|/c)\s+)\s*['"]?git(?:\.exe)?(?=\s|$)""", re.I)
+_GIT_COMMAND_RE = re.compile(r"""
+    (?: ^ | [;&|\n] | \s(?:-Command|-l?c|/c)\s ) \s*  # includes the PowerShell call operator
+    (?:
+        ["'] \s* (?: (?=[^\s"']*[/\\]) [^"'\r\n]* [/\\] )?      # quoted command or path
+      | [a-z]: [/\\] [^:"';&|\r\n]* [/\\]                       # Windows path with spaces
+      | [^\s"';&|]* [/\\]                                       # other executable paths
+    )?
+    git(?:\.exe)? ["']? (?=\s|[;&|]|$)
+""", re.I | re.X)
 _GIT_IGNORE_WARNING_RE = re.compile(
     r"^warning: unable to access '(?:[^\r\n]*[/\\])?\.config[/\\]git[/\\]ignore': Permission denied\r?$", re.M)
 _OS_DENIED_RE = re.compile(
@@ -1800,7 +1807,10 @@ def guardian_verdicts_since(since_epoch: float, parent_thread_id: str | None = N
                             verdict["raw"] = str(pl.get("message"))[:200]
         except Exception:
             pass
-        if matched_parent:
+        # A rollout can already reference its parent before the reviewer
+        # has written anything useful. Keep partial diagnostics, too.
+        if matched_parent and any(str(verdict.get(k) or "").strip()
+                                  for k in ("outcome", "rationale", "risk_level", "raw")):
             out.append(verdict)
     return out
 

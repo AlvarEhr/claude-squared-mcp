@@ -634,15 +634,14 @@ def _forgotten(view, registry) -> bool:
             and not any(o.get("status") == "live" for o in owners))
 
 
-def _published(pair, turn):
-    tid = turn.get("task_id")
-    if not tid:
-        return True
+def _published(pair, tid):
     # The activity scan omits unreadable task files. Absence from
     # running_tasks cannot confirm publication of the final result.
     data = _read(_state_path(tid))
-    return (isinstance(data, dict) and data.get("task_id") == tid and data.get("pair_name") == pair
-            and data.get("status") in ("done", "stopped", "failed"))
+    if (isinstance(data, dict) and data.get("task_id") == tid and data.get("pair_name") == pair
+            and data.get("status") in ("done", "stopped", "failed")):
+        return data
+    return None
 
 
 def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert: Alert,
@@ -705,8 +704,15 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
         # clears the window. Untracked turns have no task to wait for.
         if each_turn and new_turns and pending_turn is None:
             pending_turn = new_turns[-1]
-        if pending_turn is not None and _published(pair, pending_turn):
+        tid = pending_turn.get("task_id") if pending_turn else None
+        published = _published(pair, tid) if tid else None
+        if pending_turn is not None and (not tid or published is not None):
             t = pending_turn
+            # A stop or failure can land after activity closed. A successful
+            # task, however, can still carry a more specific turn failure.
+            code = _task_exit(published) if published else None
+            if code:
+                t = dict(t, status=published["status"])
             print(f"turn ended ({'self-woken' if t.get('kind') == 'self_woken' else t.get('kind')}, "
                   f"{t.get('status')}):")
             print(_turn_line(t))
@@ -716,7 +722,7 @@ def wait_pair(pair: str, each_turn: bool, timeout_s: float, poll_s: float, alert
                 print(f"  full reply: pair_poll('{t['task_id']}', with_turn_log=True)")
                 for line in report_lines(_pairs_dir(), pair, [t["task_id"]]):
                     print(line)
-            return _turn_exit(t.get("status"))
+            return code or _turn_exit(t.get("status"))
         if pending_turn is None and _quiet(view):
             # A short wait for pending triage is a state of THIS loop, not a
             # loop of its own: every refreshed snapshot goes through the same

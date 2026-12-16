@@ -11,10 +11,11 @@ The Windows behaviour is exercised on any OS by patching
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -974,6 +975,31 @@ class InstructionTests(SandboxCase):
 # ---------------------------------------------------------------------------
 
 class PolicyRefusalTests(SandboxCase):
+
+    def test_guardian_ignores_parent_only_rollouts_but_keeps_partial_diagnostics(self):
+        spec = self.spec(permission_mode="auto")
+        messages = [None, "{}", '{"outcome":" ", "rationale":""}', '{"risk_level":"low"}',
+                    '{"rationale":"review pending"}', "incomplete review",
+                    '{"outcome":"deny","rationale":"outside scope"}']
+        with closing(sqlite3.connect(self.codex_home / "state_1.sqlite")) as db:
+            db.execute("create table threads (id text, rollout_path text, created_at integer, thread_source text)")
+            for i, message in enumerate(messages):
+                path = self.codex_home / f"guardian-{i}.jsonl"
+                rows = [{"type": "token_usage_record", "payload": {"session_id": spec.session_id}}]
+                if message is not None:
+                    rows.append({"type": "event_msg", "payload": {"type": "agent_message", "message": message}})
+                path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                db.execute("insert into threads values (?, ?, ?, 'guardian_review')", (str(i), str(path), i))
+            db.commit()
+        result = CX.CodexAdapter()._build_send_result(
+            spec, [{"type": "turn.completed", "usage": {}}], "", 0, 5, 0.0,
+            model_used="gpt-5.6-sol", permission_level="auto")
+        self.assertEqual(result.guardian_notes, ["? (risk low)", "? — review pending",
+                                                 "? — incomplete review", "deny — outside scope"])
+        self.assertEqual([d.tool_name for d in result.permission_denials], ["guardian-review"])
+        footer = S._fmt_send_result(result, verbose=True)
+        self.assertNotIn("🛡 guardian review: ?", footer.splitlines())
+        self.assertIn("🛡 guardian review: deny — outside scope", footer)
 
     def test_both_stderr_lines_become_denials(self):
         for line in (BLOCKED_LINE, NEVER_LINE):

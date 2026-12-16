@@ -218,6 +218,33 @@ class WatcherTests(ChainCase):
         self.assertFalse(reads)
         self.assertIn(f"{sid}.md", str(output.call_args_list))
 
+    def test_each_turn_uses_late_task_failure_but_keeps_activity_errors(self):
+        _, reader = self.reader()
+        wait = reader["wait_pair"]
+        for activity, status, error, code in (
+                ("done", "stopped", "late stop", 5),
+                ("done", "failed", "late failure", 1),
+                ("done", "failed", "ORPHANED: lost owner", 4),
+                ("done", "failed", "CRASHED: lost child", 6),
+                ("crashed", "done", None, 6)):
+            with self.subTest(activity=activity, status=status, code=code):
+                task = AT.register_external_task(self.pair, "work")
+                turn = {"task_id": task.task_id, "status": activity, "ended_at": "2099-01-01T00:00:00Z"}
+
+                def snapshot(*args, **kwargs):
+                    if not snapshot.seen:
+                        snapshot.seen = True
+                        return {"window_turns": [turn]}
+                    AT.finalize_external_task(task, status=status, error=error)
+                    return {"window_turns": [], "verdict": "idle"}
+
+                snapshot.seen = False
+                with patch.dict(wait.__globals__, pair_activity_view=snapshot), patch("builtins.print") as output:
+                    self.assertEqual(wait(self.pair, True, 2, .01, reader["Alert"]("off", None), []), code)
+                self.assertIn(f"[{status if error else activity}]", str(output.call_args_list))
+                if error:
+                    output.assert_any_call(error, file=sys.stderr)
+
     def test_report_io_failure_does_not_hide_reply(self):
         with patch.object(AT.reports, "write_report", side_effect=OSError("disk full")):
             sid = self.send(result(REPORT))

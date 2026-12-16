@@ -11,8 +11,10 @@ All notable changes to this project are documented here. Format follows
 - Tasks save full replies before publishing completion. Auto-watch, wait.py
   and Codex completion notices include the report path. Summary polls refresh
   the file with any later continuations and warn if a reader blocks the refresh.
-- Codex app-server warnings include the message once per turn. Git warnings
-  about an unreadable global ignore file no longer trigger blocked-action notices.
+  `wait.py --each-turn` reports stops and failures that arrive after activity closes.
+- Codex app-server warnings include the message once per turn. Exec skips empty
+  guardian reviews. Git warnings about an unreadable global ignore file no longer
+  trigger blocked-action notices, including when Git runs by executable path.
 - Windows sandboxed Codex pairs can run Git in their working directory and
   `extra_dirs` without ownership errors or warnings about the global ignore file.
 - `pair_update` accepts purpose and context alert changes during a turn.
