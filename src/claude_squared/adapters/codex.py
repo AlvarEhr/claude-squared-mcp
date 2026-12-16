@@ -312,19 +312,10 @@ _POLICY_BLOCKED_RE = re.compile(r"blocked by policy", re.IGNORECASE)
 _APPROVAL_NEVER_RE = re.compile(r"approval policy is never", re.IGNORECASE)
 _REJECTED_CMD_RE = re.compile(r"-Command '([^']*)'")
 _READONLY_DEGRADE_RE = re.compile(r"blocked by read-only sandbox", re.IGNORECASE)
-# The sandbox user cannot read the owner's global ignore file. Keep
-# diagnostics for other files, other commands and any accompanying fatal.
-_GIT_COMMAND_RE = re.compile(r"""
-    (?: ^ | [;&|\n] | \s(?:-Command|-l?c|/c)\s ) \s*  # includes the PowerShell call operator
-    (?:
-        ["'] \s* (?: (?=[^\s"']*[/\\]) [^"'\r\n]* [/\\] )?      # quoted command or path
-      | [a-z]: [/\\] [^:"';&|\r\n]* [/\\]                       # Windows path with spaces
-      | [^\s"';&|]* [/\\]                                       # other executable paths
-    )?
-    git(?:\.exe)? ["']? (?=\s|[;&|]|$)
-""", re.I | re.X)
+# Git can run inside any command. Strip only its complete global-ignore
+# warning so other permission errors in the same output still count.
 _GIT_IGNORE_WARNING_RE = re.compile(
-    r"^warning: unable to access '(?:[^\r\n]*[/\\])?\.config[/\\]git[/\\]ignore': Permission denied\r?$", re.M)
+    r"^warning: unable to access '(?:[^\r\n]*[/\\])?git[/\\]ignore': Permission denied\r?$", re.M)
 _OS_DENIED_RE = re.compile(
     r"Access to the path '[^']*' is denied|Access is denied|PermissionDenied|"
     r"Permission denied|Operation not permitted|EACCES|EPERM",
@@ -3507,8 +3498,7 @@ class CodexAdapter(PairAdapter):
                 if it.get("exit_code") in (None, 0) and it.get("status") == "completed":
                     continue
                 out = str(it.get("aggregated_output") or "")
-                if _GIT_COMMAND_RE.search(str(it.get("command") or "")):
-                    out = _GIT_IGNORE_WARNING_RE.sub("", out)
+                out = _GIT_IGNORE_WARNING_RE.sub("", out)
                 if denied := _OS_DENIED_RE.search(out):
                     cmd = self._item_preview(it)
                     denials.append(PermissionDenial(

@@ -270,34 +270,24 @@ def run_unit_checks(fixture_root: Path) -> None:
         "writing outside of the project; rejected by user approval settings\n", 0, 1, time.time(),
         model_used="gpt-5.6-luna", permission_level="workspace")
     check("stderr denial -> PermissionDenial", len(_den.permission_denials) == 1 and _den.permission_denials[0].tool_name == "apply_patch")
-    ignore = "example/.config/git/ignore"
-    git_path = (_TMP_HOME / "Program Files" / "Git" / "cmd" / "git.exe").as_posix()
-    win_git = git_path.replace("/", "\\")
-    for cmd, path, extra, expected in [
-            ("git grep x", ignore, "nothing matched", 0),
-            ('pwsh -Command "git diff --check"', ignore.replace("/", "\\"), "whitespace", 0),
-            ('pwsh -Command "   git check-ignore file"', ignore, "", 0),
-            (f'"{win_git}" check-ignore file', ignore, "", 0),
-            (f"  & '{win_git}' check-ignore file", ignore, "", 0),
-            (f"pwsh -Command \" & '{git_path}' status\"", ignore, "", 0),
-            (f'"{git_path}" check-ignore file', ignore, "", 0),
-            ("tools/git.exe status", ignore, "", 0),
-            ("git grep x", ignore, "fatal: Unable to create 'index.lock': Permission denied", 1),
-            (f'& "{win_git}" status', ignore, "fatal: Unable to create 'index.lock': Permission denied", 1),
-            ("git status", "repo/policy", "", 1),
-            ("git status", "repo/git/ignore", "", 1),
-            (f'echo "{win_git}"', ignore, "", 1),
-            ('pwsh -Command "echo tools/git.exe status"', ignore, "", 1),
-            (f'"{git_path}.bak" status', ignore, "", 1),
-            ('"tools/notgit.exe" status', ignore, "", 1),
-            ("python read.py", ignore, "", 1),
-            ("echo git", ignore, "", 1)]:
-        warning = f"warning: unable to access '{path}': Permission denied\r\n"
+    warning = "warning: unable to access 'profile/git/ignore': Permission denied"
+    locked = "fatal: Unable to create 'repo/.git/index.lock': Permission denied"
+    for cmd, output, expected in [
+            ("git grep x", warning, []),
+            ("check", warning.replace("/", "\\") + "\r\n", []),
+            ("check", warning.replace("git/ignore", "policy"), ["Permission denied"]),
+            ("check", warning.replace("git/ignore", "othergit/ignore"), ["Permission denied"]),
+            ("check", "prefix " + warning, ["Permission denied"]),
+            ("check", warning + " (required)", ["Permission denied"]),
+            ("git status", locked, ["Permission denied"]),
+            ("check", f"{warning}\r\n{locked}", ["Permission denied"]),
+            ("check", f"{warning}\nAccess is denied\n{warning}", ["Access is denied"])]:
         command = {"type": "item.completed", "item": {"type": "command_execution", "command": cmd,
-                   "exit_code": 1, "status": "failed", "aggregated_output": warning * 2 + extra}}
+                   "exit_code": 1, "status": "failed", "aggregated_output": output}}
         git_result = _ad._build_send_result(_spec, [command, ev_msg, ev_turn], "", 0, 1, time.time(),
                                             model_used=_spec.model, permission_level="workspace")
-        check(f"access warning for {cmd} {path} {extra}", len(git_result.permission_denials or []) == expected)
+        details = [d.tool_input["detail"] for d in git_result.permission_denials]
+        check(f"permission diagnostics for {cmd}: {output!r}", details == expected, str(details))
     _deg = _ad._build_send_result(  # noqa: SLF001
         _spec, [ev_msg, ev_turn], "ERROR patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings\n",
         0, 1, time.time(), model_used="gpt-5.6-luna", permission_level="workspace")
