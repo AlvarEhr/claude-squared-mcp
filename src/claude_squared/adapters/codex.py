@@ -312,10 +312,10 @@ _POLICY_BLOCKED_RE = re.compile(r"blocked by policy", re.IGNORECASE)
 _APPROVAL_NEVER_RE = re.compile(r"approval policy is never", re.IGNORECASE)
 _REJECTED_CMD_RE = re.compile(r"-Command '([^']*)'")
 _READONLY_DEGRADE_RE = re.compile(r"blocked by read-only sandbox", re.IGNORECASE)
-# Git can run inside any command. Strip only its complete global-ignore
-# warning so other permission errors in the same output still count.
+# PowerShell can join diagnostics with spaces. Stop the path at the first
+# "': " delimiter while allowing apostrophes inside directory names.
 _GIT_IGNORE_WARNING_RE = re.compile(
-    r"^warning: unable to access '(?:[^\r\n]*[/\\])?git[/\\]ignore': Permission denied\r?$", re.M)
+    r"warning: unable to access '(?:(?:(?!': )[^\r\n])*[/\\])?git[/\\]ignore': Permission denied")
 _OS_DENIED_RE = re.compile(
     r"Access to the path '[^']*' is denied|Access is denied|PermissionDenied|"
     r"Permission denied|Operation not permitted|EACCES|EPERM",

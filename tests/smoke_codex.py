@@ -271,14 +271,18 @@ def run_unit_checks(fixture_root: Path) -> None:
         model_used="gpt-5.6-luna", permission_level="workspace")
     check("stderr denial -> PermissionDenial", len(_den.permission_denials) == 1 and _den.permission_denials[0].tool_name == "apply_patch")
     warning = "warning: unable to access 'profile/git/ignore': Permission denied"
+    policy = "warning: unable to access 'repo/policy': Permission denied"
     locked = "fatal: Unable to create 'repo/.git/index.lock': Permission denied"
     for cmd, output, expected in [
             ("git grep x", warning, []),
             ("check", warning.replace("/", "\\") + "\r\n", []),
-            ("check", warning.replace("git/ignore", "policy"), ["Permission denied"]),
+            ("check", warning.replace("profile", "O'Brien"), []),
+            ("check", policy, ["Permission denied"]),
             ("check", warning.replace("git/ignore", "othergit/ignore"), ["Permission denied"]),
-            ("check", "prefix " + warning, ["Permission denied"]),
-            ("check", warning + " (required)", ["Permission denied"]),
+            ("check", f"prefix {warning} (required)", []),
+            ("check", f"{policy} {warning}", ["Permission denied"]),
+            ("check", f"{warning} {locked} {warning}", ["Permission denied"]),
+            ("check", f"{warning} Access is denied", ["Access is denied"]),
             ("git status", locked, ["Permission denied"]),
             ("check", f"{warning}\r\n{locked}", ["Permission denied"]),
             ("check", f"{warning}\nAccess is denied\n{warning}", ["Access is denied"])]:
