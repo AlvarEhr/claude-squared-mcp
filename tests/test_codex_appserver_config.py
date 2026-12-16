@@ -47,6 +47,9 @@ class ConfigTests(unittest.TestCase):
                          CLAUDE_PAIR_CODEX_DENY_READ=str(self.canary))
         env.start()
         self.addCleanup(env.stop)
+        for key in list(os.environ):
+            if key.upper().startswith("GIT_CONFIG_"):
+                del os.environ[key]
         self.extra = str(self.root / "extra")
         self.user = self.root / "config.toml"
         self.spec = PairSpec(name="test", session_id="existing", backend="codex", model="gpt-6-sol",
@@ -60,7 +63,6 @@ class ConfigTests(unittest.TestCase):
         return build_config(self.spec.model_copy(update=fields), new=True)
 
     def test_exec_parity(self):
-        os.environ.pop("GIT_CONFIG_COUNT", None)
         self.user.write_text('[sandbox_workspace_write]\nwritable_roots=["extra2"]\nnetwork_access=true')
         for level in ("read-only", "plan", "workspace", "auto"):
             with self.subTest(level=level), patch.object(cx, "profile_support", return_value=True), \
@@ -89,7 +91,12 @@ class ConfigTests(unittest.TestCase):
                                  ":read-only" if readonly else ":workspace")
                 self.assertEqual(cfg.directories, [] if readonly else [self.extra, str(self.cwd / "extra2")])
                 self.assertEqual(args.get("permissions.claude_squared.network.enabled", False), not readonly)
-                self.assertEqual("GIT_CONFIG_COUNT" in env, not readonly)
+                expected = [] if readonly else [("http.sslBackend", "openssl")]
+                expected += [("core.excludesFile", ""), ("safe.directory", self.cwd.as_posix()),
+                             ("safe.directory", Path(self.extra).as_posix())]
+                self.assertEqual([(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                                  for i in range(int(env["GIT_CONFIG_COUNT"]))], expected)
+                self.assertFalse(any("GIT_CONFIG_" in arg for arg in cfg.startup))
 
     def test_relative_extra_and_carried_root_match_recorded_profile(self):
         self.user.write_text('[sandbox_workspace_write]\nwritable_roots=["extra2"]')
@@ -102,25 +109,18 @@ class ConfigTests(unittest.TestCase):
         recorded = {"permission_profile": {"network": "restricted", "file_system": {"entries": entries}}}
         self.assertEqual(cx.profile_breach(recorded, cfg.plan), (None, None))
 
-    def test_git_probe_control_and_configured_sessions(self):
+    def test_git_probe_checks_both_statuses_and_empty_excludes_file(self):
         import runpy
         probe = runpy.run_path(str(ROOT / "scripts" / "probe_codex_git_env.py"))
         extra = Path(self.extra)
-        configure = probe["configure"]
-        with patch.object(cx, "profile_support", return_value=True), \
-                patch.object(cx, "codex_executable", return_value="exec"):
-            control = configure(self.build(), self.cwd, extra, inject=False)
-            cfg = configure(self.build(), self.cwd, extra, inject=True)
-        env = cfg.thread["shell_environment_policy"]["set"]
-        baseline = control.thread["shell_environment_policy"]["set"]
-        self.assertEqual(baseline, {k: v for k, v in env.items() if not k.startswith("GIT_CONFIG_")})
-        self.assertEqual(env["TEMP"], str(cfg.plan.scratch))
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "3")
-        self.assertEqual([(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(3)],
-                         [("core.excludesFile", ""), ("safe.directory", self.cwd.as_posix()),
-                          ("safe.directory", extra.as_posix())])
-        with self.assertRaisesRegex(RuntimeError, "GIT_CONFIG_COUNT"):
-            configure(cfg, self.cwd, extra, inject=True)
+        output = "\r\n".join(["cwd status exit=0", self.cwd.as_posix(), extra.as_posix(),
+                              "safe.directory exit=0", "", "excludesFile exit=0",
+                              "extra status exit=0", "PROBE_DONE"])
+        self.assertTrue(probe["passed"](output, self.cwd, extra))
+        for bad in (output.replace("extra status exit=0", "extra status exit=128"),
+                    output.replace("\r\n\r\n", "\r\nignore\r\n"),
+                    "warning: unable to access 'ignore'\n" + output):
+            self.assertFalse(probe["passed"](bad, self.cwd, extra))
         self.assertTrue(probe["PROBE"].lstrip().startswith("Get-ChildItem -Path Env:GIT_CONFIG_*"))
         self.assertIn("git -C '../extra repository' status", probe["PROBE"])
         self.assertNotIn("git -c", probe["PROBE"])
@@ -130,6 +130,14 @@ class ConfigTests(unittest.TestCase):
         os.environ["GIT_CONFIG_COUNT"] = "1"
         cfg = self.build(backend_options={"network": True})
         self.assertNotIn("GIT_CONFIG_COUNT", cfg.thread["shell_environment_policy"]["set"])
+        self.assertTrue(any("GIT_CONFIG_" in n for n in cfg.plan.notes))
+
+    def test_pair_git_key_without_count_prevents_injection(self):
+        cfg = self.build(backend_options={"config": {"shell_environment_policy.set.GIT_CONFIG_KEY_0": "user.name"}})
+        env = cfg.thread["shell_environment_policy"]["set"]
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("GIT_CONFIG_")},
+                         {"GIT_CONFIG_KEY_0": "user.name"})
+        self.assertTrue(any("GIT_CONFIG_" in n for n in cfg.plan.notes))
 
     def test_override_and_instructions(self):
         with patch.object(cx, "profile_support", side_effect=AssertionError("exec probe")):
@@ -240,9 +248,11 @@ class ConfigTests(unittest.TestCase):
     def test_native_and_unrestricted(self):
         with patch.object(cx, "_windows_sandbox", return_value=False):
             cfg = self.build(backend_options={"network": True})
+            self.assertNotIn("shell_environment_policy", cfg.thread)
             self.assertIsNone(cfg.plan.scratch)
             self.assertTrue(startup(cfg)["permissions.claude_squared.network.enabled"])
         cfg = self.build(permission_mode="unrestricted")
+        self.assertNotIn("shell_environment_policy", cfg.thread)
         self.assertEqual(cfg.options["permissions"], ":danger-full-access")
         self.assertEqual(startup(cfg)["default_permissions"], ":danger-full-access")
         self.assertIsNone(cfg.plan.scratch)

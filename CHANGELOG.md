@@ -13,6 +13,8 @@ All notable changes to this project are documented here. Format follows
   the file with any later continuations.
 - Codex app-server warnings include the message once per turn. Git warnings
   about unreadable files no longer trigger spurious blocked-action notices.
+- Windows sandboxed Codex pairs can run Git in their working directory and
+  `extra_dirs` without ownership errors or warnings about the global ignore file.
 - `pair_update` accepts purpose and context alert changes during a turn.
   Lock timeouts now explain when to retry, including for local turns.
 

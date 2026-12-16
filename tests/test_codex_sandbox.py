@@ -94,6 +94,9 @@ class SandboxCase(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ, {
             "CLAUDE_HOME": str(self.directory / "claude"), "CODEX_HOME": str(self.codex_home),
             "CLAUDE_PAIR_CODEX_DENY_READ": str(self.secret)}))
+        for key in list(os.environ):
+            if key.upper().startswith("GIT_CONFIG_"):
+                del os.environ[key]
         self.addCleanup(self.retire_activity)
         for module in (CX, CM):
             self.stack.enter_context(patch.object(module, "codex_home", return_value=self.codex_home))
@@ -217,6 +220,7 @@ class ProfileArgvTests(SandboxCase):
         argv = self.args(self.spec(permission_mode="unrestricted"))
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertFalse(any("default_permissions" in a or "TEMP" in a for a in argv))
+        self.assertFalse(any("GIT_CONFIG_" in a for a in argv))
         self.assertFalse(self.scratch().exists())
 
     def test_native_overrides_follow_the_effective_sandbox(self):
@@ -738,16 +742,34 @@ class BeltTests(SandboxCase):
 
 class NetworkAndOptionTests(SandboxCase):
 
+    def test_git_trust_uses_only_exact_pair_paths_even_at_read_only(self):
+        work = self.directory / "linked worktree"
+        sibling = self.directory / "second repo"
+        spec = self.spec(cwd=str(work), extra_dirs=["../second repo", str(sibling), "sub", "*"])
+        for supported in (True, False):
+            for level in ("workspace", "auto", "read-only", "plan"):
+                with self.subTest(supported=supported, level=level), \
+                        patch.object(CX, "profile_support", return_value=supported):
+                    cfg = config_values(self.args(spec, permission_mode=level))
+                    env = {k.split(".")[-1]: v for k, v in cfg.items() if "GIT_CONFIG_" in k}
+                    self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
+                    self.assertEqual([(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                                      for i in range(4)],
+                                     [("core.excludesFile", ""), ("safe.directory", work.as_posix()),
+                                      ("safe.directory", sibling.as_posix()),
+                                      ("safe.directory", (work / "sub").as_posix())])
+
     def test_network_profile_and_git_https(self):
-        # SandboxCase restores the environment after each test. This case
-        # exercises the default, with no inherited Git configuration.
-        os.environ.pop("GIT_CONFIG_COUNT", None)
         argv = self.args(self.spec(backend_options={"network": True}))
         cfg = config_values(argv)
         self.assertIs(cfg[f"permissions.{CX.PROFILE_NAME}.network.enabled"], True)
         self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_KEY_0"], "http.sslBackend")
         self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_VALUE_0"], "openssl")
-        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_KEY_1"], "core.excludesFile")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_VALUE_1"], "")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_KEY_2"], "safe.directory")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_VALUE_2"], self.directory.as_posix())
 
     def test_network_legacy_key_without_profiles(self):
         with patch.object(CX, "profile_support", return_value=False):
@@ -756,6 +778,9 @@ class NetworkAndOptionTests(SandboxCase):
 
     def test_existing_git_config_is_not_clobbered(self):
         for cfg, env in (({"shell_environment_policy": {"set": {"GIT_CONFIG_COUNT": "2"}}}, {}),
+                         ({"shell_environment_policy": {"set": {"git_config_key_2": "user.name"}}}, {}),
+                         ({}, {"GIT_CONFIG_KEY_7": "user.name"}),
+                         ({}, {"GIT_CONFIG_VALUE_0": "existing"}),
                          ({}, {"GIT_CONFIG_COUNT": "1"})):
             with self.subTest(cfg=cfg, env=env):
                 with patch.object(CX, "_load_user_config", return_value=cfg), patch.dict(os.environ, env):

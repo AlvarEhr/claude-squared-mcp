@@ -743,8 +743,6 @@ def _risky_feature_key(key: str) -> bool:
     whole ``features`` table, which could hold one)."""
     k = key.strip()
     return k == "features" or (k.startswith("features.") and _risky_feature(k.split(".", 1)[1]))
-_GIT_HTTPS_ENV = (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "http.sslBackend"),
-                  ("GIT_CONFIG_VALUE_0", "openssl"))
 
 
 def _managed_config_feature(key: str) -> str | None:
@@ -1059,20 +1057,39 @@ def _q_env(var: str, value: str) -> list[str]:
 
 
 def _git_env_conflict(backend_options: dict[str, Any]) -> bool:
-    """R7: someone already uses GIT_CONFIG_* — ours would clobber index 0."""
+    """Leave an existing Git environment intact, including partial tables."""
+    def reserved(name: str) -> bool:
+        key = name.upper()
+        return key == "GIT_CONFIG_COUNT" or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+
     policy = _load_user_config().get("shell_environment_policy")
     policy = policy if isinstance(policy, dict) else {}
     user_set = policy.get("set") if isinstance(policy.get("set"), dict) else {}
     inherit = str(policy.get("inherit") or "all")
-    if any(str(k).upper() == "GIT_CONFIG_COUNT" for k in user_set):
+    if any(reserved(k) for k in user_set):
         return True
     for k, v in ((backend_options or {}).get("config") or {}).items():
         key = str(k).strip()
-        if key.upper() == "SHELL_ENVIRONMENT_POLICY.SET.GIT_CONFIG_COUNT":
+        if key.startswith("shell_environment_policy.set.") and reserved(key.rsplit(".", 1)[-1]):
             return True
         if key == "shell_environment_policy.inherit":
             inherit = str(v)
-    return inherit == "all" and any(k.upper() == "GIT_CONFIG_COUNT" for k in os.environ)
+    return inherit == "all" and any(reserved(k) for k in os.environ)
+
+
+def _git_env_args(cwd: str | None, extra_dirs: list[str] | None, network: bool) -> list[str]:
+    """Git runs as the Windows sandbox user. Trust only explicit pair paths,
+    independent of which directories the sandbox lets that user write."""
+    base = os.path.abspath(cwd or os.getcwd())
+    paths = [base, *(os.path.abspath(os.path.join(base, d)) for d in extra_dirs or [])]
+    entries = [("http.sslBackend", "openssl")] if network else []
+    entries.append(("core.excludesFile", ""))
+    entries.extend(("safe.directory", Path(p).as_posix()) for p in dict.fromkeys(paths) if "*" not in p)
+    args = _q_env("GIT_CONFIG_COUNT", str(len(entries)))
+    for i, (key, value) in enumerate(entries):
+        args += _q_env(f"GIT_CONFIG_KEY_{i}", key)
+        args += _q_env(f"GIT_CONFIG_VALUE_{i}", value)
+    return args
 
 
 def _workspace_write_settings(backend_options: dict[str, Any]) -> tuple[bool, list[str], list[str]]:
@@ -1265,17 +1282,15 @@ def sandbox_plan(level: str, backend_options: dict[str, Any] | None = None, *,
                                f"permission profile (remove it with pair_update(backend_options=…))")
         raw_args = kept_args
     env: list[str] = []
-    for var in _TEMP_VARS:
-        env += _q_env(var, str(scratch))
-    git_env = False
-    if network:
-        if _git_env_conflict(bo):
-            notes.append("your GIT_CONFIG_* variables are already in use, so git's HTTPS fix wasn't added — "
-                         "add http.sslBackend=openssl to them for git HTTPS in the sandbox")
-        else:
-            git_env = True
-            for var, value in _GIT_HTTPS_ENV:
-                env += _q_env(var, value)
+    if supported or kind != "read-only":
+        for var in _TEMP_VARS:
+            env += _q_env(var, str(scratch))
+    git_env = not _git_env_conflict(bo)
+    if git_env:
+        env += _git_env_args(cwd, extra_dirs, network)
+    else:
+        notes.append("your GIT_CONFIG_* variables are already in use, so the pair skipped safe.directory "
+                     "and core.excludesFile" + (" and the Git HTTPS setting http.sslBackend=openssl" if network else ""))
     if supported is None:
         return SandboxPlan([], kind, "unchecked", scratch, (), network, key, git_env, notes)
     if supported:
@@ -1298,7 +1313,7 @@ def sandbox_plan(level: str, backend_options: dict[str, Any] | None = None, *,
         return SandboxPlan(args, kind, "profile", scratch, tuple(deny), network, key, git_env, notes,
                            spawn_notes, writes, _cfg(raw_config), [str(a) for a in raw_args])
     if kind == "read-only":
-        return SandboxPlan(flags, kind, "legacy", None, (), False, key, False, notes, spawn_notes,
+        return SandboxPlan(flags + env, kind, "legacy", None, (), False, key, git_env, notes, spawn_notes,
                            config_args=_cfg(raw_config), extra_args=[str(a) for a in raw_args])
     args = flags + ["--add-dir", str(scratch), "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"]
     return SandboxPlan(args + env + net_legacy + add_dirs, kind, "legacy", scratch, (), network, key, git_env,
