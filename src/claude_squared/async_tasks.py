@@ -33,7 +33,7 @@ from claude_squared.models import AsyncTaskState, QueueEdit, SendResult
 from claude_squared.errors import (CANCELLED_WHILE_QUEUED, NOT_DELIVERED_MESSAGE, NOT_DELIVERED_PREFIX,
                                    InterruptFailed, TaskStopped)
 from claude_squared.registry import async_dir
-from claude_squared import process_identity
+from claude_squared import process_identity, reports
 
 
 logger = logging.getLogger(__name__)
@@ -745,6 +745,14 @@ def _finish_task(state: AsyncTaskState, event: threading.Event) -> None:
     try:
         if held is not None:
             _adopt_queue_state(state)
+        # Other processes can observe the terminal JSON immediately. Publish
+        # the reply first, even for recovered turns and stopped sends with text.
+        if isinstance(state.result, SendResult):
+            try:
+                reports.write_report(state)
+            except Exception as exc:
+                # A report failure must never strand a task in "running".
+                logger.warning("Could not save report for %s: %s", state.task_id, exc)
         _save(state)
     except (OSError, ValueError) as exc:
         with _states_guard:

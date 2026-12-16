@@ -25,6 +25,9 @@ class AppServerConfig:
     startup: list[str] = field(repr=False)
     thread: dict = field(repr=False)
     options: dict[str, str]
+    # Learned only after startup. Keep the requested config stable for
+    # warm-runtime comparisons and the sandbox evidence marker.
+    skip_git_env: bool = field(default=False, compare=False)
 
 
 def _config_file(path: Path) -> dict:
@@ -87,6 +90,15 @@ def validate_layers(response: dict, config: AppServerConfig):
         if kind not in ("user", "sessionFlags") and raw.get("mcp_servers"):
             raise ValueError(f"app-server cannot isolate inherited MCP servers in {kind} configuration")
     _check_layer(effective, selected)
+    if config.plan.git_env:
+        # Some responses expose the shell policy only in the raw layers.
+        # Disabled projects must not suppress the pair's defaults.
+        active = [effective, *(layer["config"] for layer in layers if not layer.get("disabledReason"))]
+        for settings in active:
+            policy = settings.get("shell_environment_policy") or settings.get("shellEnvironmentPolicy") or {}
+            if any(cx.git_config_variable(k) for k in policy.get("set") or {}):
+                config.skip_git_env = True
+                break
     features = effective.get("features") or {}
     if any(features.get(k) is not False for k in ("hooks", "plugins", "apps")):
         raise ValueError("app-server could not disable inherited hooks, plugins and apps")
@@ -289,7 +301,12 @@ def validate_settings(config, settings, method):
 
 def open_thread(call: Callable, config: AppServerConfig, thread_id=None, *, fork=False):
     """Apply the same policy on start, resume and fork. Never accept a silent downgrade."""
-    params = dict(turn_policy(config), model=config.options["model"], cwd=config.cwd, config=config.thread)
+    thread = config.thread
+    if config.skip_git_env:
+        policy = thread["shell_environment_policy"]
+        env = {k: v for k, v in policy["set"].items() if not cx.git_config_variable(k)}
+        thread = {**thread, "shell_environment_policy": {**policy, "set": env}}
+    params = dict(turn_policy(config), model=config.options["model"], cwd=config.cwd, config=thread)
     if thread_id:
         params["threadId"] = thread_id
         params["excludeTurns"] = True

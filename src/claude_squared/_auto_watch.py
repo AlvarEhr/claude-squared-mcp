@@ -597,10 +597,11 @@ def _notice(pairs, name, code, message, reader):
                                 if "pre_tokens" in res else "")
             continued = any(isinstance(o, dict) and o.get("continues_task") == t.get("task_id")
                             for o in tasks)
-            also.append(f"also finished meanwhile: {what} {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
+            also.append((t.get("task_id"),
+                        f"also finished meanwhile: {what} {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
                         f"{cut(str(text), 80) or '(empty)'}"
                         + (" (continued; pair_poll shows the report)" if continued else "")
-                        + f" — pair_poll('{t.get('task_id')}')")
+                        + f" — pair_poll('{t.get('task_id')}')"))
     else:
         chain = None
     notice = f"{name}: {outcomes.get(code, 'error')} (wait.py exit {code}); task {tid}; ctx {percent}{over}"
@@ -625,10 +626,15 @@ def _notice(pairs, name, code, message, reader):
         # v0.28: name the blocked calls (tool, command, why), not just a count.
         notice += (f"\n⛔ {len(denials)} blocked action(s); retry needs the USER's explicit "
                    f"authorization: " + "; ".join(brief(denials, 5, 60, 50)))
-    for line in also[-2:]:
+    for _, line in also[-2:]:
         notice += "\n" + line
     if len(also) > 2:
         notice += f"\n(+{len(also) - 2} more finished meanwhile)"
+    if reader.get("report_lines"):
+        ids = [tid] + ([t["task_id"] for t in chain["final"]] if chain else [])
+        ids.extend(other for other, _ in also[-2:])
+        for line in reader["report_lines"](pairs, name, ids):
+            notice += "\n" + line
     notice += (f"\npair_poll('{tid}') for the full report (the {chain.get('root_kind') or 'send'} "
                f"and its self-woken turns)." if chain else f"\npair_poll('{tid}') for full reply.")
     if code == 3:

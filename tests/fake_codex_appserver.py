@@ -123,9 +123,19 @@ for line in sys.stdin:
     elif method == "config/read":
         if scenario == "stalled":
             time.sleep(120)
-        reply(layers=[{"name": {"type": "user"}, "config": {}}],
-              config={"features": dict(hooks=False, plugins=False, apps=False)})
+        layers = [{"name": {"type": "user"}, "config": {}}]
+        effective = {"features": dict(hooks=False, plugins=False, apps=False)}
+        if scenario == "project-git":
+            project = {"shell_environment_policy": {"set": {
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "project"}}}
+            layers.append({"name": {"type": "project"}, "config": project})
+            effective.update(project)
+        reply(layers=layers, config=effective)
     elif method in ("thread/start", "thread/resume", "thread/fork"):
+        if scenario == "project-git":
+            env = p["config"]["shell_environment_policy"]["set"]
+            assert env["TEMP"] and env["OTHER"] == "keep"
+            assert not any(key.startswith("GIT_CONFIG_") for key in env)
         if scenario == "bad-resume" and method == "thread/resume":
             send(id=key, error=dict(code=-32603, message="Could not load saved permission profile"))
             continue
@@ -257,7 +267,11 @@ for line in sys.stdin:
         if prompt == "warnings":
             text("real answer")
             event("configWarning", summary="private-probe-value")
-            event("warning", message="private-probe-value")
+            event("configWarning", message="check config")
+            event("warning", message="check settings")
+            for _ in range(12):
+                event("guardianWarning", message="review unavailable")
+            event("guardianWarning", message="second review")
             done()
             continue
         if prompt == "plan-review":

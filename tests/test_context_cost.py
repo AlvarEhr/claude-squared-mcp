@@ -300,6 +300,20 @@ class ContextCostTests(unittest.TestCase):
         self.assertNotIn("PREMIUM MODEL", second)
         self.assertIn("No fields", update("scout", purpose=self.spec.purpose))
 
+    def test_metadata_reset_is_compared_at_merge(self):
+        # A concurrent request lands after the first snapshot but before
+        # the caller's explicit reset (initially a no-op) can be committed.
+        coerce = S._coerce_alert_at
+
+        def interleave(value):
+            R.update_pair("scout", purpose="B", context_alert_at=100000)
+            return coerce(value)
+
+        with patch.object(S, "_coerce_alert_at", interleave):
+            tool(S.pair_update)("scout", purpose="A", context_alert_at=0)
+        spec = R.get_pair("scout")
+        self.assertEqual((spec.purpose, spec.context_alert_at), ("A", None))
+
     def test_cwd_send_moves_claude_transcript_and_enqueues_after_update(self):
         adapter = ClaudeAdapter()
         old_path = adapter.transcript_path(self.spec)

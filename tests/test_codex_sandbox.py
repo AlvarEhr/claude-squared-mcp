@@ -11,10 +11,11 @@ The Windows behaviour is exercised on any OS by patching
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,9 @@ class SandboxCase(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ, {
             "CLAUDE_HOME": str(self.directory / "claude"), "CODEX_HOME": str(self.codex_home),
             "CLAUDE_PAIR_CODEX_DENY_READ": str(self.secret)}))
+        for key in list(os.environ):
+            if key.upper().startswith("GIT_CONFIG_"):
+                del os.environ[key]
         self.addCleanup(self.retire_activity)
         for module in (CX, CM):
             self.stack.enter_context(patch.object(module, "codex_home", return_value=self.codex_home))
@@ -217,6 +221,7 @@ class ProfileArgvTests(SandboxCase):
         argv = self.args(self.spec(permission_mode="unrestricted"))
         self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertFalse(any("default_permissions" in a or "TEMP" in a for a in argv))
+        self.assertFalse(any("GIT_CONFIG_" in a for a in argv))
         self.assertFalse(self.scratch().exists())
 
     def test_native_overrides_follow_the_effective_sandbox(self):
@@ -738,13 +743,34 @@ class BeltTests(SandboxCase):
 
 class NetworkAndOptionTests(SandboxCase):
 
+    def test_git_trust_uses_only_exact_pair_paths_even_at_read_only(self):
+        work = self.directory / "linked worktree"
+        sibling = self.directory / "second repo"
+        spec = self.spec(cwd=str(work), extra_dirs=["../second repo", str(sibling), "sub", "*"])
+        for supported in (True, False):
+            for level in ("workspace", "auto", "read-only", "plan"):
+                with self.subTest(supported=supported, level=level), \
+                        patch.object(CX, "profile_support", return_value=supported):
+                    cfg = config_values(self.args(spec, permission_mode=level))
+                    env = {k.split(".")[-1]: v for k, v in cfg.items() if "GIT_CONFIG_" in k}
+                    self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
+                    self.assertEqual([(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                                      for i in range(4)],
+                                     [("core.excludesFile", ""), ("safe.directory", work.as_posix()),
+                                      ("safe.directory", sibling.as_posix()),
+                                      ("safe.directory", (work / "sub").as_posix())])
+
     def test_network_profile_and_git_https(self):
         argv = self.args(self.spec(backend_options={"network": True}))
         cfg = config_values(argv)
         self.assertIs(cfg[f"permissions.{CX.PROFILE_NAME}.network.enabled"], True)
         self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_KEY_0"], "http.sslBackend")
         self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_VALUE_0"], "openssl")
-        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_COUNT"], "3")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_KEY_1"], "core.excludesFile")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_VALUE_1"], "")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_KEY_2"], "safe.directory")
+        self.assertEqual(cfg["shell_environment_policy.set.GIT_CONFIG_VALUE_2"], self.directory.as_posix())
 
     def test_network_legacy_key_without_profiles(self):
         with patch.object(CX, "profile_support", return_value=False):
@@ -753,6 +779,9 @@ class NetworkAndOptionTests(SandboxCase):
 
     def test_existing_git_config_is_not_clobbered(self):
         for cfg, env in (({"shell_environment_policy": {"set": {"GIT_CONFIG_COUNT": "2"}}}, {}),
+                         ({"shell_environment_policy": {"set": {"git_config_key_2": "user.name"}}}, {}),
+                         ({}, {"GIT_CONFIG_KEY_7": "user.name"}),
+                         ({}, {"GIT_CONFIG_VALUE_0": "existing"}),
                          ({}, {"GIT_CONFIG_COUNT": "1"})):
             with self.subTest(cfg=cfg, env=env):
                 with patch.object(CX, "_load_user_config", return_value=cfg), patch.dict(os.environ, env):
@@ -946,6 +975,31 @@ class InstructionTests(SandboxCase):
 # ---------------------------------------------------------------------------
 
 class PolicyRefusalTests(SandboxCase):
+
+    def test_guardian_ignores_parent_only_rollouts_but_keeps_partial_diagnostics(self):
+        spec = self.spec(permission_mode="auto")
+        messages = [None, "{}", '{"outcome":" ", "rationale":""}', '{"risk_level":"low"}',
+                    '{"rationale":"review pending"}', "incomplete review",
+                    '{"outcome":"deny","rationale":"outside scope"}']
+        with closing(sqlite3.connect(self.codex_home / "state_1.sqlite")) as db:
+            db.execute("create table threads (id text, rollout_path text, created_at integer, thread_source text)")
+            for i, message in enumerate(messages):
+                path = self.codex_home / f"guardian-{i}.jsonl"
+                rows = [{"type": "token_usage_record", "payload": {"session_id": spec.session_id}}]
+                if message is not None:
+                    rows.append({"type": "event_msg", "payload": {"type": "agent_message", "message": message}})
+                path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                db.execute("insert into threads values (?, ?, ?, 'guardian_review')", (str(i), str(path), i))
+            db.commit()
+        result = CX.CodexAdapter()._build_send_result(
+            spec, [{"type": "turn.completed", "usage": {}}], "", 0, 5, 0.0,
+            model_used="gpt-5.6-sol", permission_level="auto")
+        self.assertEqual(result.guardian_notes, ["? (risk low)", "? — review pending",
+                                                 "? — incomplete review", "deny — outside scope"])
+        self.assertEqual([d.tool_name for d in result.permission_denials], ["guardian-review"])
+        footer = S._fmt_send_result(result, verbose=True)
+        self.assertNotIn("🛡 guardian review: ?", footer.splitlines())
+        self.assertIn("🛡 guardian review: deny — outside scope", footer)
 
     def test_both_stderr_lines_become_denials(self):
         for line in (BLOCKED_LINE, NEVER_LINE):

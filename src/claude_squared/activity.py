@@ -789,6 +789,22 @@ _AV_CHAIN_SLACK_S = 120.0
 _AV_SUMMARY_RE = None
 
 
+def report_lines(pairs_dir, pair, task_ids):
+    """Only advertise published files. Older servers and reply-less tasks have none."""
+    lines = []
+    for tid in dict.fromkeys(tid for tid in task_ids if isinstance(tid, str)):
+        if not pair or not tid:
+            continue
+        try:
+            root = (Path(pairs_dir) / "reports").resolve()
+            path = (root / pair / (tid + ".md")).resolve()
+            if path.parent.parent == root and path.is_file():
+                lines.append("Report: " + str(path))
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+    return lines
+
+
 def task_recency(data):
     """Sort key for "a pair's newest task" (a task dict): started_at, then
     a running or queued task over a finished one, then the later

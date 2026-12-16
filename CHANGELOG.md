@@ -4,6 +4,22 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Tasks save full replies before publishing completion. Auto-watch, wait.py
+  and Codex completion notices include the report path. Summary polls refresh
+  the file with any later continuations and warn if a reader blocks the refresh.
+  `wait.py --each-turn` reports stops and failures that arrive after activity closes.
+- Codex app-server warnings include the message once per turn. Exec skips empty
+  guardian reviews. Git's warning about an unreadable global ignore file no longer
+  triggers a blocked-action notice, even when another command runs Git.
+- Windows sandboxed Codex pairs can run Git in their working directory and
+  `extra_dirs` without ownership errors or warnings about the global ignore file.
+- `pair_update` accepts purpose and context alert changes during a turn.
+  Lock timeouts now explain when to retry, including for local turns.
+
 ## [0.29.0] — 2026-12-15
 
 ### Added

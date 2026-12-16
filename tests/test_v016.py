@@ -530,16 +530,17 @@ class WaitScriptTests(V016Case):
         self.assertIn("final reply: pair_poll('sw'", out)
 
     def test_each_turn_returns_at_the_next_turn_end(self):
-        self.w.turn_opened("t1", "send")
+        self.w.turn_opened(None, "send")
         self.assertTrue(self.w.flush())
         proc = self.start(self.pair, "--each-turn", "--poll", "0.5", "--timeout", "60")
         time.sleep(1.5)
         self.w.background_started("b1", "local_bash")
-        self.w.turn_closed("t1", preview="placeholder")
+        self.w.turn_closed(None, preview="placeholder")
         self.assertTrue(self.w.flush())
         code, out, err = self.finish(proc)
         self.assertEqual(code, 0, out + err)
         self.assertIn("turn ended", out)
+        self.assertIn("(untracked)", out)
         self.assertIn("interim", out)
 
     def test_context_alert_fires_on_a_crossing_only(self):
@@ -1113,7 +1114,7 @@ class ReviewFixTests(ReviewHelpers):
         spec = PairSpec(name=self.pair, session_id=str(uuid.uuid4()), cwd=str(self.home))
         R.add_pair(spec)
         w = A.writer(self.pair)
-        w.turn_opened("t1", "send")
+        w.turn_opened(None, "send")
         w.note_context(400_000, 1_000_000, window_source="reported")
         self.assertTrue(w.flush())
         env = dict(os.environ, CLAUDE_HOME=str(self.home), PYTHONIOENCODING="cp1252:strict")
@@ -1121,7 +1122,7 @@ class ReviewFixTests(ReviewHelpers):
                                  "--poll", "0.5", "--timeout", "30"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         time.sleep(1.5)
-        w.turn_closed("t1", preview="done 🎉 → next: ✅")
+        w.turn_closed(None, preview="done 🎉 → next: ✅")
         self.assertTrue(w.flush())
         out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 0, (out + err).decode("utf-8", "replace"))
@@ -1343,14 +1344,16 @@ class ReReviewFixTests(ReviewHelpers):
         time.sleep(0.5)
         t, box = self.run_wait(mod, self.pair, "--each-turn", "--poll", "0.5", "--timeout", "30")
         time.sleep(1.0)  # inside the triage wait
-        w.turn_opened("t2", "send")
-        w.turn_closed("t2", preview="second")
+        task = AT.register_external_task(self.pair, "second")
+        w.turn_opened(task.task_id, "send")
+        w.turn_closed(task.task_id, preview="second")
+        AT.finalize_external_task(task, status="done")
         self.assertTrue(w.flush())
         t.join(15)
         out = box["out"].getvalue()
         self.assertEqual(box.get("code"), 0, out + box["err"].getvalue())
         self.assertIn("turn ended", out)
-        self.assertIn("t2", out)
+        self.assertIn(task.task_id, out)
 
 
 class RoundFourFixTests(ReviewHelpers):
