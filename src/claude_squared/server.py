@@ -3222,9 +3222,10 @@ def pair_send_async(
             with a hard timeout or a send queued behind it, and always says
             why when it queues instead. A queued send never interrupts the
             running turn, and the pair's background sub-agents keep running.
-            When a follow-up joins a Claude turn, the server asks Claude to move
-            foreground calls to the background after 60 seconds of runtime by
-            default if the follow-up is still unread. They keep running and report back.
+            A Claude steer goes through unchanged. While it is unread, the
+            server asks Claude to move foreground calls to the background
+            after 60 seconds of runtime by default. They keep running and
+            report back. The handle reports requests, main.log confirms moves.
             Set pair_settings_set(steer_background_after_seconds=0) to disable.
         cwd: Apply pair_update's cwd migration, then enqueue under the same
             pair lock. Refused while the pair is busy (whatever steer is) or
@@ -6536,6 +6537,8 @@ def pair_stop(
         executing = {tid: state for tid, state in states.items() if not state.queued}
         selected = states if drain_queue else executing
         local_ids = {tid for tid, state in executing.items() if state.owner_pid == os.getpid()}
+        if spec.backend == "claude" and isinstance(runtime_obj, runtime_mod.PairRuntime):
+            runtime_obj.begin_stop(local_ids)
         foreign_executing = False
         for tid, state in selected.items():
             if (async_tasks.is_self_woken_task(state) and state.owner_pid != os.getpid()):

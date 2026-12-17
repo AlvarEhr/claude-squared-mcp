@@ -172,18 +172,18 @@ def exercise(case, cwd, server, tasks, runtime, registry):
         return
     require(canary in answer, "missing canary")
     if not threshold:
-        require(not lines and "backgrounded" not in handle and "recheck" not in handle,
+        require(not lines and "background requested" not in handle and "recheck" not in handle,
                 "disabled case tried to background the ping")
         require(returned and not returned[0][1].get("is_error") and 42 <= returned[0][0] <= elapsed,
                 "expected the full foreground ping before the reply")
         require(delivered is None or delivered >= 42, "CLI started the steer before ping finished")
         return
     tag = rt._main_tool_counter.id_for(use_id)
-    moved = re.search(rf"\[steer-bg\] backgrounded {re.escape(tag)} Bash\({re.escape(PING)}\) after (\d+) s",
+    moved = re.search(rf"\[steer-bg\] backgrounded {re.escape(tag)} Bash after (\d+) s",
                       "\n".join(lines))
     require(moved, "no confirmed move for the foreground ping in main.log")
     if case == "immediate":
-        require(f"; backgrounded {tag}" in handle, "steer did not confirm the move")
+        require(f"; background requested for {tag} Bash" in handle, "steer did not request the move")
     else:
         require("will recheck" in handle and 9 <= int(moved[1]) <= 14, "expected delayed move near 10s")
     require(elapsed < 32, "canary too late for a 45s ping")

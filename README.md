@@ -468,14 +468,16 @@ insertion or ambiguous terminal result fails the task with an uncertainty
 notice and preserves available reply text. Check the transcript before
 resending. There is no automatic resend.
 
-On Claude, the CLI takes the message at its next input boundary.
+On Claude, the server writes the steer exactly as supplied, including a
+leading slash command. The CLI takes it at its next input boundary.
 If a foreground call such as a Bash wait has already run for **60 seconds**,
 the server asks Claude to move it to the background so the pair can read the
 steer. A younger call gets the same check at 60 seconds of runtime if the
 steer is still unread. Backgrounded work keeps running and reports back.
-The send handle shows the immediate outcome or planned check. Look for
-`[steer-bg]` in `main.log` for the outcome of a delayed check. If the CLI
-declines or times out, the steer still goes through and may have to wait.
+The handle reports a request (`background requested for T-1 Bash`) or a
+planned check. Look for `[steer-bg]` in `main.log` for confirmation.
+The CLI's tool result tells the pair about the move. If the CLI declines
+or times out, the steer is already on stdin and may have to wait.
 Set `pair_settings_set(steer_background_after_seconds=0)` to disable this
 for all Claude pairs, or pass a positive number of seconds to change the
 threshold. Queued sends and Codex are unaffected.

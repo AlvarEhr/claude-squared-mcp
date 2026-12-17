@@ -10,7 +10,9 @@ All notable changes to this project are documented here. Format follows
 
 - Steering a running Claude pair asks the CLI to move foreground calls to the
   background after 60 seconds of runtime if the steer is still unread. Work
-  keeps running and reports back. Adjust `steer_background_after_seconds`
+  keeps running and reports back. The steer goes through unchanged first,
+  preserving slash commands. The handle reports the request and `main.log`
+  records the outcome. Adjust `steer_background_after_seconds`
   with `pair_settings_set` or set it to zero to disable. Queued sends and
   Codex are unchanged.
 

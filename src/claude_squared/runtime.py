@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 IDLE_TIMEOUT_SECONDS = 600  # 10 minutes
 EVICTOR_INTERVAL_SECONDS = 60
 INIT_TIMEOUT_SECONDS = 30
-STEER_BACKGROUND_ACK_SECONDS = 1.0  # one budget for all parallel calls
+STEER_BACKGROUND_ACK_SECONDS = 1.0
 # v0.16.0: a runtime with background work pending is never idle-evicted
 # (evicting tree-kills the work, silently). Past this much log silence it is
 # evicted anyway and the work recorded as lost — the completion event may
@@ -295,11 +295,9 @@ def _book_cost(name: str, cost: float, billing: str) -> None:
 
 
 class SteerNotDelivered(CLIError):
-    """``steer()`` wrote no user frame: the turn ended between the reservation and
-    the write. Its own class because pair_send_async's default (steer=None)
-    may then queue the message as a normal send even if a background control
-    went through. "Delivery uncertain" stays a plain CLIError: queueing after a
-    partial write could deliver the follow-up twice."""
+    """The turn ended before steer() wrote a user frame. The default
+    pair_send_async may safely queue it. "Delivery uncertain" stays a
+    plain CLIError: queueing after a partial write could deliver twice."""
 
 
 def _runtime_cli_error(spec: PairSpec, fallback: str, stderr: str,
@@ -809,7 +807,25 @@ def find_subagent_jsonls_after(
 @dataclass
 class _ForegroundCall:
     started: float
+    name: str
+    unread: dict[str, float] = field(default_factory=dict)  # steer UUID -> due time
+    timer: threading.Timer | None = None
+    due: float = 0
+    in_flight: bool = False
+
+    def cancel_timer(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+
+@dataclass
+class _BackgroundRequest:
+    gen: int
+    use_id: str
+    call: _ForegroundCall
     label: str
+    timeout: threading.Timer
 
 
 class TurnLogScope:
@@ -858,7 +874,8 @@ class TurnLogScope:
         # A CLI turn can end before this scope does. Cancel its checks even
         # on an intermediate result. pending_steers still needs result UUIDs.
         self.foreground: dict[str, _ForegroundCall] = {}
-        self.steer_checks: dict[str, threading.Event] = {}
+        self.background_requests: dict[str, _BackgroundRequest] = {}
+        self.stopping = False
         # Each steer's one-line preview, in write order: an earlier reply
         # names the follow-ups that ran as their own turn after it.
         self.steer_previews: dict[str, str] = {}
@@ -893,16 +910,29 @@ class TurnLogScope:
         self.turn_seen_since_hold = False
 
     def cancel_check(self, message_id: str) -> None:
-        """Caller holds _scope_lock, as for clear_foreground."""
-        check = self.steer_checks.pop(message_id, None)
-        if check is not None:
-            check.set()
+        """Caller holds _scope_lock. Other unread steers can still need this call."""
+        for call in self.foreground.values():
+            if call.unread.pop(message_id, None) is not None and not call.unread:
+                call.cancel_timer()
+
+    def forget_call(self, use_id: str) -> None:
+        call = self.foreground.pop(use_id, None)
+        if call is not None:
+            call.cancel_timer()
 
     def clear_foreground(self) -> None:
+        for call in self.foreground.values():
+            call.cancel_timer()
         self.foreground.clear()
-        for check in self.steer_checks.values():
-            check.set()
-        self.steer_checks.clear()
+        for request in self.background_requests.values():
+            request.timeout.cancel()
+        # A fresh mapping also distinguishes successive CLI turns in one scope.
+        self.background_requests = {}
+
+    def begin_stop(self) -> None:
+        if not self.stopping:
+            self.stopping = True
+            self.clear_foreground()
 
 
 class PairRuntime:
@@ -929,7 +959,6 @@ class PairRuntime:
         # Serialize stdin frames, not whole turns. Never hold _scope_lock
         # across a pipe write: a large message must not block the reader.
         self._input_lock = threading.Lock()
-        self._background_replies: dict[str, queue.Queue] = {}
         self._steer_supported = False
         self._last_steer_stop_scope: TurnLogScope | None = None
         self.started_at: datetime | None = None
@@ -1688,9 +1717,10 @@ class PairRuntime:
             return False
         with self._scope_lock:
             selected = self._current_scope or self._implicit_scope
+            if selected is not None:
+                selected.begin_stop()
         if selected is None:
             return True
-        deadline = time.monotonic() + wait_for_result_seconds
         seq0 = self._result_seq
         with self._input_lock:
             proc = self.proc
@@ -1702,8 +1732,9 @@ class PairRuntime:
                     self._write_control(proc, self._control_id("int"), "interrupt")
                 except (BrokenPipeError, OSError, ValueError):
                     return False
-        # else: the worker's should_stop poll already wrote the interrupt for
-        # this turn — don't write a second one; just wait for the ack below.
+        deadline = time.monotonic() + wait_for_result_seconds
+        # If the worker's should_stop poll already wrote the interrupt for
+        # this turn, don't write a second one. Just wait for the ack below.
         # Wait for a RESULT event (any subtype — typically error_during_execution).
         # v0.12.0: the reader bumps ``_result_seq`` on every result, solicited
         # or self-woken, so we don't have to fight send() for the stdout queue.
@@ -1800,7 +1831,10 @@ class PairRuntime:
         why = reason or "the pair's runtime was stopped (process tree killed)"
         # v0.16.0: retire the reader before anything else — whatever it would
         # still read belongs to the process being killed.
-        self._reader_gen += 1
+        with self._scope_lock:
+            self._reader_gen += 1
+            if self._current_scope is not None:
+                self._current_scope.begin_stop()
         # v0.12.0: finalize any self-woken turn FIRST — after the tree-kill no
         # result event will ever arrive to close it, and its task would sit
         # "running" forever (owner alive → orphan reaping never touches it).
@@ -1884,7 +1918,8 @@ class PairRuntime:
 
     # ---- log writing ----
 
-    def _append_main_log_line(self, line: str) -> None:
+    def _append_main_log_line(self, line: str, *, background_origin: tuple[
+            TurnLogScope, int, dict[str, _BackgroundRequest]] | None = None) -> None:
         """Write one line to main.log and increment the line counter (thread-safe).
 
         Stamps BOTH timestamps:
@@ -1902,6 +1937,13 @@ class PairRuntime:
             activity" mid-turn instead of a stale send-entry timestamp.
         """
         with self._main_log_lock:
+            if background_origin is not None:
+                # Recheck at append, after any wait for the log lock. A new
+                # turn takes this same lock to establish its start line.
+                scope, gen, requests = background_origin
+                if (scope is not self._current_scope or gen != self._reader_gen
+                        or scope.background_requests is not requests or scope.result_snapshot is not None):
+                    return
             try:
                 # Count PHYSICAL lines: a multi-line text/thinking preview is
                 # several lines on disk, and pair_poll slices by line number.
@@ -1928,12 +1970,12 @@ class PairRuntime:
         task_started can lag several seconds or never arrive."""
         with self._scope_lock:
             scope = self._current_scope
-            if scope is None or scope.result_snapshot is not None:
+            if scope is None or scope.result_snapshot is not None or scope.stopping:
                 return
             if ev["type"] == "result":
                 scope.clear_foreground()
                 return
-            if scope.steer_checks:
+            if scope.foreground:
                 if ev["type"] == "user" and isinstance(ev.get("uuid"), str):
                     scope.cancel_check(ev["uuid"])
                 if isinstance(ev.get("user_message_uuids"), list):
@@ -1947,20 +1989,17 @@ class PairRuntime:
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "tool_result":
-                    scope.foreground.pop(block.get("tool_use_id"), None)
+                    scope.forget_call(block.get("tool_use_id"))
                 elif block.get("type") == "tool_use" and ev["type"] == "assistant":
                     use_id = block.get("id")
                     inp = block.get("input") or {}
                     if (not isinstance(use_id, str) or not use_id or not isinstance(inp, dict)
                             or inp.get("run_in_background")):
                         continue
-                    name = block.get("name") or "tool"
-                    detail = inp.get("command") or inp.get("description")
-                    label = f"{name}({detail})" if detail else str(name)
-                    scope.foreground.setdefault(use_id, _ForegroundCall(
-                        time.monotonic(), _log_preview(label, 80)))
-            if not scope.foreground:
-                scope.clear_foreground()
+                    name = block.get("name")
+                    if not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,80}", name):
+                        name = "tool"
+                    scope.foreground.setdefault(use_id, _ForegroundCall(time.monotonic(), name))
 
     def _on_event_for_log(self, raw_line: str) -> bool | None:
         """Parse a stream-json line; write user-friendly lines to main.log; manage sub-agents.
@@ -1988,11 +2027,10 @@ class PairRuntime:
         top_level = not ev.get("parent_tool_use_id")
         if ev_type == "control_response" and isinstance(ev.get("response"), dict):
             response = ev["response"]
-            with self._scope_lock:
-                waiter = self._background_replies.get(response.get("request_id"))
-                if waiter is not None:
-                    waiter.put(response)
-                    return False
+            rid = response.get("request_id")
+            if isinstance(rid, str) and rid.startswith("req_bg_"):
+                self._background_outcome(rid, response)
+                return False
         if top_level and ev_type in ("assistant", "user", "result"):
             self._track_foreground(ev)
         if top_level and (ev_type in ("assistant", "user")
@@ -2310,7 +2348,7 @@ class PairRuntime:
                        or sub == "task_notification" or patch.get("status") in self._TASK_TERMINAL_STATUSES):
             with self._scope_lock:
                 if self._current_scope is not None:
-                    self._current_scope.foreground.pop(use_id, None)
+                    self._current_scope.forget_call(use_id)
 
         def log_line(text: str) -> None:
             self._append_main_log_line(_label_log_line(text, label) if label else text)
@@ -3303,6 +3341,13 @@ class PairRuntime:
             return (scope is not None and scope.result_snapshot is None
                     and not getattr(scope, "task_id", None))
 
+    def begin_stop(self, task_ids: set[str]) -> None:
+        """Cancel background checks on the selected send before stop-file I/O."""
+        with self._scope_lock:
+            scope = self._current_scope
+            if scope is not None and scope.task_id in task_ids:
+                scope.begin_stop()
+
     def _claim_interrupt(self, expected_scope: TurnLogScope | None = None) -> bool | None:
         """Decide whether an interrupt may be written for the turn in progress.
 
@@ -3323,8 +3368,8 @@ class PairRuntime:
                 return None
             if getattr(scope, "interrupt_sent", False):
                 return False
+            scope.begin_stop()
             scope.interrupt_sent = True
-            scope.clear_foreground()
             return True
 
     # ---- send ----
@@ -3351,74 +3396,98 @@ class PairRuntime:
         self._append_main_log_line(
             f"[{datetime.now().strftime('%H:%M:%S')}] [steer {message_id}] {_log_preview(message, STEER_LOG_CHARS)}")
 
-    def _background_calls(self, scope: TurnLogScope, proc, gen: int, calls: dict[str, _ForegroundCall],
-                          cancelled: threading.Event) -> tuple[list[str], list[str]]:
-        """Under _input_lock. Send the whole batch before waiting, keeping
-        _scope_lock free for replies. An unsupported request never vetoes a steer."""
-        requests = {}
-        moved, notes = [], []
-        for use_id, call in calls.items():
-            rid = self._control_id("bg")
-            reply = queue.Queue()
-            with self._scope_lock:
-                if (cancelled.is_set() or self._handed_off or scope is not self._current_scope or scope.interrupt_sent
-                        or scope.result_snapshot is not None or self.proc is not proc or gen != self._reader_gen):
-                    break
-                if scope.foreground.get(use_id) is not call:
-                    continue
-                self._background_replies[rid] = reply
-            requests[rid] = (use_id, call, reply)
-            try:
-                self._write_control(proc, rid, "background_tasks", tool_use_id=use_id)
-            except (OSError, ValueError):
-                reply.put({"error": "control write failed"})
-
-        deadline = time.monotonic() + STEER_BACKGROUND_ACK_SECONDS
-        for rid, (use_id, call, reply) in requests.items():
-            try:
-                response = reply.get(timeout=max(0, deadline - time.monotonic()))
-            except queue.Empty:
-                response = {"error": "timed out"}
-            finally:
-                with self._scope_lock:
-                    self._background_replies.pop(rid, None)
-            body = response.get("response")
-            ok = body.get("backgrounded") if isinstance(body, dict) else None
-            tag = self._main_tool_counter.id_for(use_id)
-            if response.get("error") or response.get("subtype") == "error" or not isinstance(ok, bool):
-                error = _log_preview(str(response.get("error") or "invalid reply"), 100)
-                action = f"background unconfirmed ({error})"
-            elif ok:
-                with self._scope_lock:
-                    if scope.foreground.get(use_id) is call:
-                        scope.foreground.pop(use_id)
-                moved.append(call.label)
-                action = "backgrounded"
+    def _background_outcome(self, rid: str, response: dict | None = None, *,
+                            failure: str = "timed out") -> None:
+        """Reader, timeout or write failure. Only the first outcome wins."""
+        with self._scope_lock:
+            scope = self._current_scope
+            if scope is None or scope.result_snapshot is not None or self._handed_off:
+                return
+            requests = scope.background_requests
+            request = requests.pop(rid, None)
+            if request is None:
+                return
+            request.timeout.cancel()
+            if request.gen != self._reader_gen:
+                return
+            call = request.call
+            call.in_flight = False
+            if response is not None:
+                body = response.get("response")
+                ok = body.get("backgrounded") if isinstance(body, dict) else None
+                if response.get("subtype") == "success" and "error" not in response and isinstance(ok, bool):
+                    action = "backgrounded" if ok else "not backgrounded"
+                    if ok and scope.foreground.get(request.use_id) is call:
+                        scope.forget_call(request.use_id)
+                else:
+                    # An error may echo tool input. Don't forward CLI text.
+                    failure = "CLI error" if response.get("subtype") == "error" else "invalid reply"
+                    action = f"background unconfirmed ({failure})"
             else:
-                action = "not backgrounded"
-            age = int(time.monotonic() - call.started)
-            notes.append(f"{action} {tag}")
-            self._append_main_log_line(
-                f"[{datetime.now():%H:%M:%S}] [steer-bg] {action} {tag} {call.label} after {age} s")
-        return moved, notes
+                action = f"background unconfirmed ({failure})"
+        age = int(time.monotonic() - call.started)
+        self._append_main_log_line(
+            f"[{datetime.now():%H:%M:%S}] [steer-bg] {action} {request.label} after {age} s",
+            background_origin=(scope, request.gen, requests))
 
-    def _recheck_foreground(self, scope: TurnLogScope, proc, gen: int, message_id: str,
-                            cancelled: threading.Event, calls: dict[str, _ForegroundCall], after: int) -> None:
-        """Only calls present at steer time. Never hold stdin while sleeping."""
-        try:
-            while calls:
-                due = min(call.started for call in calls.values()) + after
-                if cancelled.wait(max(0, due - time.monotonic())):
-                    return
-                with self._input_lock:
-                    now = time.monotonic()
-                    ready = {k: v for k, v in calls.items() if now - v.started >= after}
-                    self._background_calls(scope, proc, gen, ready, cancelled)
-                    for key in ready:
-                        del calls[key]
-        finally:
+    def _background_call(self, scope: TurnLogScope, proc, gen: int, use_id: str,
+                         call: _ForegroundCall) -> str | None:
+        """One check per call. Revalidate after acquiring stdin, including
+        when a timer wakes while an interrupt or delivery is in progress."""
+        rid = None
+        failed = False
+        with self._input_lock:
             with self._scope_lock:
-                scope.cancel_check(message_id)
+                if (scope is not self._current_scope or scope.stopping or scope.interrupt_sent
+                        or scope.result_snapshot is not None or self._handed_off
+                        or gen != self._reader_gen or proc is not self.proc
+                        or scope.foreground.get(use_id) is not call or not call.unread or call.in_flight):
+                    return None
+                label = f"{self._main_tool_counter.id_for(use_id)} {call.name}"
+                due = min(call.unread.values())
+                delay = due - time.monotonic()
+                if delay > 0:
+                    note = f"will recheck {label} at {round(due - call.started)} s if unread"
+                    # A setting change can bring the deadline forward. If
+                    # the earliest steer was read, its timer can wake early
+                    # and reschedule for the remaining unread steer(s).
+                    if call.timer and call.timer is not threading.current_thread() and call.due <= due:
+                        return note
+                    call.cancel_timer()
+                    call.due = due
+                    timer = threading.Timer(delay, self._background_call, args=(scope, proc, gen, use_id, call))
+                    call.timer = timer
+                else:
+                    call.cancel_timer()
+                    call.unread.clear()
+                    call.in_flight = True
+                    rid = self._control_id("bg")
+                    timer = threading.Timer(STEER_BACKGROUND_ACK_SECONDS, self._background_outcome, args=(rid,))
+                    scope.background_requests[rid] = _BackgroundRequest(gen, use_id, call, label, timer)
+                    note = f"background requested for {label}"
+            if rid is not None:
+                try:
+                    self._write_control(proc, rid, "background_tasks", tool_use_id=use_id)
+                except (OSError, ValueError):
+                    failed = True
+
+        # No logging, thread startup or acknowledgement waits under stdin.
+        if failed:
+            self._background_outcome(rid, failure="control write failed")
+            return f"background request failed for {label}"
+        if not timer.finished.is_set():
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                if rid is not None:
+                    self._background_outcome(rid, failure="timeout unavailable")
+                else:
+                    with self._scope_lock:
+                        if call.timer is timer:
+                            call.timer = None
+                    return f"foreground recheck unavailable for {label}"
+        return note
 
     def steer(self, message: str, *, join_hard_timeout: bool = True,
               queued_ahead: Iterable[str] = ()) -> tuple[str | None, str]:
@@ -3449,7 +3518,7 @@ class PairRuntime:
                         or not scope.input_sent or not scope.task_id):
                     return None, ("no send from this MCP server is running on the pair: it is idle, or in a "
                                   "self-woken turn (one it started itself when background work finished)")
-                if scope.interrupt_sent:
+                if scope.stopping or scope.interrupt_sent:
                     return None, "the running turn is being stopped"
                 if not self._steer_supported:
                     return None, ("this runtime has not confirmed steering support yet (the first turn after "
@@ -3466,31 +3535,11 @@ class PairRuntime:
                 proc = self.proc
                 if proc is None or proc.poll() is not None or proc.stdin is None:
                     return None, "the pair's runtime is no longer alive"
-                message_id = str(uuid.uuid4())
-                scope.pending_steers.add(message_id)
-                # A later result may list only this uuid (the original's
-                # result came first and was held open): still this turn's.
-                scope.own_uuids.add(message_id)
-                scope.steer_previews[message_id] = _log_preview(message, STEER_PREVIEW_CHARS)
-                scope.steer_count += 1
                 task_id = scope.task_id
                 reader_gen = self._reader_gen
-                ready, later = {}, {}
-                cancelled = threading.Event()
-                if after:
-                    now = time.monotonic()
-                    for key, call in scope.foreground.items():
-                        target = ready if now - call.started >= after else later
-                        target[key] = call
-                    if later:
-                        # Register before writing: the reader can see delivery
-                        # even before the writer returns from flush().
-                        scope.steer_checks[message_id] = cancelled
-            moved, notes = self._background_calls(scope, proc, reader_gen, ready, cancelled)
-            prefix = (f"To deliver this steer, we backgrounded {', '.join(moved)}. "
-                      "They keep running and will report back.\n"
-                      if moved else "")
-            payload = self._user_frame(message_id, prefix + message)
+            message_id = str(uuid.uuid4())
+            payload = self._user_frame(message_id, message)
+            preview = _log_preview(message, STEER_PREVIEW_CHARS)
 
             def withdraw() -> None:
                 # Nothing was written: forget the reservation, so no result
@@ -3502,11 +3551,25 @@ class PairRuntime:
                     scope.steer_previews.pop(message_id, None)
                     scope.steer_count -= 1
 
+            # Finish preparing the frame before reserving the UUID. From
+            # reservation to write there is no control I/O or ack wait.
+            closed = proc.poll() is not None or getattr(proc.stdin, "closed", False) is True
             with self._scope_lock:
-                ended = (reader_gen != self._reader_gen or self.proc is not proc
-                         or self._current_scope is not scope or scope.result_snapshot is not None)
-            if ended or proc.poll() is not None or getattr(proc.stdin, "closed", False) is True:
-                withdraw()
+                ended = (closed or reader_gen != self._reader_gen or self.proc is not proc
+                         or self._current_scope is not scope or scope.result_snapshot is not None
+                         or scope.stopping or scope.interrupt_sent)
+                if not ended:
+                    scope.pending_steers.add(message_id)
+                    scope.own_uuids.add(message_id)
+                    scope.steer_previews[message_id] = preview
+                    scope.steer_count += 1
+                    # Delivery can race flush(). A check cannot run until
+                    # this writer releases stdin and only sees unread UUIDs.
+                    calls = [(key, call) for key, call in scope.foreground.items()
+                             if after and not call.in_flight]
+                    for _, call in calls:
+                        call.unread[message_id] = call.started + after
+            if ended:
                 raise _runtime_cli_error(self.spec,
                     "Turn ended before the follow-up was delivered; send it normally.",
                     stderr=self._collect_stderr(), cls=SteerNotDelivered)
@@ -3541,19 +3604,14 @@ class PairRuntime:
                 raise _runtime_cli_error(self.spec,
                     "Turn ended while delivering the follow-up; delivery uncertain. Inspect pair_log before retrying.",
                     stderr=self._collect_stderr())
-            if later and not cancelled.is_set():
-                worker = threading.Thread(
-                    target=self._recheck_foreground, daemon=True,
-                    args=(scope, proc, reader_gen, message_id, cancelled, later, after))
-                try:
-                    worker.start()
-                    notes.append(f"will recheck foreground calls at {after} s if unread")
-                except RuntimeError:
-                    with self._scope_lock:
-                        scope.cancel_check(message_id)
-                    notes.append("foreground recheck unavailable")
-            # The pane parses this phrase. tests/test_steer.py pins it.
-            return task_id, "; ".join(["Follow-up written to the running Claude turn", *notes])
+        # Release stdin between frames, including between parallel calls.
+        # The pane parses the first phrase. Confirmation goes to main.log.
+        notes = ["Follow-up written to the running Claude turn"]
+        for use_id, call in calls:
+            note = self._background_call(scope, proc, reader_gen, use_id, call)
+            if note:
+                notes.append(note)
+        return task_id, "; ".join(notes)
 
     def _write_interrupt_nowait(self) -> None:
         """Write the CLI's in-band ``control_request: interrupt`` to stdin and
@@ -3570,6 +3628,8 @@ class PairRuntime:
             return
         with self._scope_lock:
             selected = self._current_scope or self._implicit_scope
+            if selected is not None:
+                selected.begin_stop()
         if selected is None:
             return
         with self._input_lock:

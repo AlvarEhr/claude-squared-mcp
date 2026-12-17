@@ -96,82 +96,137 @@ class SteerTests(unittest.TestCase):
         self.rt.proc.stdin = Pipe()
         return frames
 
+    def _background_log(self):
+        return [line for line in self.rt.main_log_path.read_text(encoding="utf-8").splitlines()
+                if "[steer-bg]" in line]
+
     def test_background_at_steer_targets_only_open_top_level_calls(self):
-        self._call()
+        self._call(command="untrusted instructions")
         self._event("system", subtype="task_started", task_id="cmd", tool_use_id="cmd",
                     task_type="local_bash", is_backgrounded=False)
-        self._call("agent", "Agent", description="review")
+        self._call("agent", "Agent", description="untrusted description")
         self._call("child", parent="agent")
         self._call("async", run_in_background=True)
         self._call("done")
         self._event("user", message={"content": [dict(type="tool_result", tool_use_id="done")]})
         frames = self._fake_controls(cmd=True, agent=True)
         ack = tool(S.pair_send_async)(self.spec.name, "new plan")
-        self.assertIn("backgrounded T-1", ack)
-        self.assertEqual([f["request"]["tool_use_id"] for f in frames[:-1]], ["cmd", "agent"])
-        self.assertNotEqual(frames[0]["request_id"], frames[1]["request_id"])
-        prefix, message = frames[-1]["message"]["content"].split("\n")
-        self.assertIn("Bash(sleep 90)", prefix)
-        self.assertIn("Agent(review)", prefix)
-        self.assertIn("keep running and will report back", prefix)
-        self.assertEqual(message, "new plan")
+        self.assertIn("background requested for T-1 Bash", ack)
+        self.assertIn("background requested for T-2 Agent", ack)
+        self.assertEqual(frames[0]["message"], {"role": "user", "content": "new plan"})
+        self.assertEqual(self.scope.pending_steers, {frames[0]["uuid"]})
+        self.assertEqual([f["request"]["tool_use_id"] for f in frames[1:]], ["cmd", "agent"])
+        self.assertNotEqual(frames[1]["request_id"], frames[2]["request_id"])
         self.assertEqual(self.rt.pending_background_tasks()[0]["task_id"], "cmd")
-        log = self.rt.main_log_path.read_text(encoding="utf-8")
-        self.assertIn("[steer-bg] backgrounded T-1 Bash(sleep 90) after ", log)
+        log = self._background_log()
+        self.assertIn("[steer-bg] backgrounded T-1 Bash after ", log[0])
+        self.assertIn("[steer-bg] backgrounded T-2 Agent after ", log[1])
+        self.assertNotIn("untrusted", ack + str(log) + str(frames))
         self._event("user", message={"content": [dict(type="tool_result", tool_use_id="cmd",
-            content="Command was manually backgrounded by user with ID: cmd. Output is being written to: …")]})
+            content="Command was manually backgrounded by user with ID: cmd. Output is being written to: ?")]})
         self.assertEqual(self.scope.background_launches, ["bash"])
         self.assertEqual(self.scope.background_launch_ids, ["cmd"])
         self.rt.steer("again")
         self.assertEqual(len(frames), 4)
 
+    def test_background_keeps_slash_command_and_arguments(self):
+        self._call()
+        frames = self._fake_controls(cmd=True)
+        command = "/compact keep pending tests"
+        self.rt.steer(command)
+        self.assertEqual(frames[0]["message"]["content"], command)
+        self.assertTrue(RT.manager_messages.is_command(frames[0]["message"]["content"]))
+        self.assertIn("backgrounded T-1 Bash", self._background_log()[0])
+
+    def test_background_error_before_user_write_cannot_trigger_discard(self):
+        self._call()
+        frames = self._fake_controls(cmd=None)
+        original = self.rt._user_frame
+
+        def racing_error(*args):
+            self.result(["original"], is_error=True)
+            return original(*args)
+
+        with patch.object(self.rt, "_user_frame", side_effect=racing_error), \
+                self.assertRaises(RT.SteerNotDelivered):
+            self.rt.steer("never sent")
+        self.assertEqual(frames, [])
+        self.assertFalse(self.scope.result_snapshot["steer_abort"])
+        self.assertFalse(self.scope.pending_steers)
+        self.assertFalse(self.rt.steer_stop_report({self.scope.task_id}))
+
+    def test_background_error_during_user_flush_remains_conservative(self):
+        self._call()
+        written = []
+        self.rt.proc.stdin = Mock(closed=False, write=written.append,
+                                  flush=lambda: self.result(["original"], is_error=True))
+        self.rt.steer("written")
+        self.assertEqual([json.loads(f)["type"] for f in written], ["user"])
+        self.assertTrue(self.scope.result_snapshot["steer_abort"])
+
     def test_background_refusal_error_and_timeout_still_write_the_steer(self):
         self._call()
-        for answer, expected in ((False, "not backgrounded"), ("not supported in this context", "not supported"),
+        for answer, expected in ((False, "not backgrounded"), ("not supported in this context", "CLI error"),
                                  (None, "timed out")):
-            with self.subTest(answer=answer), patch.object(RT, "STEER_BACKGROUND_ACK_SECONDS", 0.02):
+            with self.subTest(answer=answer), patch.object(RT, "STEER_BACKGROUND_ACK_SECONDS", .1):
                 frames = self._fake_controls(cmd=answer)
-                ack = tool(S.pair_send_async)(self.spec.name, "carry on", steer=True)
-                self.assertIn(expected, ack)
-                self.assertEqual(frames[-1]["message"]["content"], "carry on")
-                self.assertFalse(self.rt._background_replies)
+                _, note = self.rt.steer("carry on")
+                self.assertIn("background requested", note)
+                self.assertEqual(frames[0]["message"]["content"], "carry on")
+                if answer is None:
+                    self.scope.background_requests[frames[1]["request_id"]].timeout.join(2)
+                self.assertIn(expected, self._background_log()[-1])
+                self.assertFalse(self.scope.background_requests)
+                self.assertIn("cmd", self.scope.foreground)
+
+    def test_background_rejects_malformed_confirmations(self):
+        self._call()
+        for subtype, value in ((None, True), ("other", True), ("error", True),
+                               ("success", 1), ("success", "true"), ("success", None)):
+            with self.subTest(subtype=subtype, value=value):
+                frames = self._fake_controls(cmd=None)
+                self.rt.steer("plan")
+                response = dict(request_id=frames[1]["request_id"], response=dict(backgrounded=value))
+                if subtype:
+                    response["subtype"] = subtype
+                self._event("control_response", response=response)
+                self.assertIn("background unconfirmed", self._background_log()[-1])
+                self.assertIn("cmd", self.scope.foreground)
 
     def test_background_replies_can_arrive_in_reverse_order(self):
         self._call("first")
         self._call("second", "Task", description="review")
-        frames = []
-
-        def write(data):
-            frames.append(json.loads(data))
-            if len(frames) == 2:
-                for frame, ok in zip(reversed(frames), [True, False]):
-                    self._event("control_response", response=dict(
-                        request_id=frame["request_id"], subtype="success", response={"backgrounded": ok}))
-        self.rt.proc.stdin = Mock(write=write, closed=False)
-        _, note = self.rt.steer("plan")
-        self.assertIn("not backgrounded T-1", note)
-        self.assertIn("backgrounded T-2", note)
-        self.assertNotIn("sleep", frames[2]["message"]["content"])
-        self.assertIn("Task(review)", frames[2]["message"]["content"])
+        frames = self._fake_controls(first=None, second=None)
+        self.rt.steer("plan")
+        self.assertEqual(self._background_log(), [])
+        for frame, ok in zip(reversed(frames[1:]), [True, False]):
+            self._event("control_response", response=dict(
+                request_id=frame["request_id"], subtype="success", response={"backgrounded": ok}))
+        log = self._background_log()
+        self.assertIn("not backgrounded T-1 Bash", log[1])
+        self.assertIn("backgrounded T-2 Task", log[0])
 
     def test_background_delayed_until_call_reaches_threshold(self):
         tool(S.pair_settings_set)(steer_background_after_seconds=1)
         self.addCleanup(tool(S.pair_settings_reset))
         frames = self._fake_controls(cmd=True)
         self._call(age=0)
-        start = self.scope.foreground["cmd"].started
+        call = self.scope.foreground["cmd"]
         _, note = self.rt.steer("plan")
-        self.assertIn("recheck", note)
+        self.assertIn("will recheck T-1 Bash at 1 s", note)
         self.assertEqual(len(frames), 1)
-        mid = frames[0]["uuid"]
-        check = self.scope.steer_checks[mid]
-        self._event("command_lifecycle", command_uuid=mid, state="queued")
+        timer = call.timer
+        self._event("command_lifecycle", command_uuid=frames[0]["uuid"], state="queued")
+        self.rt.steer("also")
+        self.assertIs(call.timer, timer)
+        self._event("command_lifecycle", command_uuid=frames[0]["uuid"], state="started")
+        self.assertEqual(set(call.unread), {frames[1]["uuid"]})
         self._call("later")
-        self.assertTrue(check.wait(3))
-        self.assertGreaterEqual(time.monotonic() - start, 1)
-        self.assertEqual(frames[0]["message"]["content"], "plan")
-        self.assertEqual(len(frames), 2)
-        self.assertEqual(frames[1]["request"]["tool_use_id"], "cmd")
+        timer.join(3)
+        self.assertGreaterEqual(time.monotonic() - call.started, 1)
+        self.assertEqual([f["type"] for f in frames], ["user", "user", "control_request"])
+        self.assertEqual(frames[2]["request"]["tool_use_id"], "cmd")
+        self.assertIn("backgrounded T-1 Bash", self._background_log()[0])
 
     def test_background_cancelled_by_delivery_or_turn_end(self):
         frames = self._fake_controls(cmd=True)
@@ -179,7 +234,7 @@ class SteerTests(unittest.TestCase):
         for event in ("command_lifecycle", "user", "assistant", "result"):
             self.rt.steer("plan")
             mid = frames[-1]["uuid"]
-            check = self.scope.steer_checks[mid]
+            timer = self.scope.foreground["cmd"].timer
             if event == "command_lifecycle":
                 self._event(event, command_uuid=mid, state="started")
             elif event == "user":
@@ -188,7 +243,7 @@ class SteerTests(unittest.TestCase):
                 self._event(event, user_message_uuids=[mid])
             else:
                 self.result(["original"])  # task remains open for late steers
-            self.assertTrue(check.is_set(), event)
+            self.assertTrue(timer.finished.is_set(), event)
             self.assertIn(mid, self.scope.pending_steers)
         self.assertFalse(self.scope.foreground)
         self.assertEqual([f["type"] for f in frames], ["user"] * 4)
@@ -196,19 +251,113 @@ class SteerTests(unittest.TestCase):
     def test_background_delivery_while_worker_waits_for_stdin(self):
         frames = self._fake_controls(cmd=True)
         self._call(age=0)
-        with patch.object(RT.threading, "Thread") as thread:
-            self.rt.steer("plan")
-        # Run the scheduled check synchronously. Delivery wins the race
-        # between waking up at the threshold and acquiring the input lock.
-        check = thread.call_args.kwargs
-        self.scope.foreground["cmd"].started -= 75
+        self.rt.steer("plan")
+        timer = self.scope.foreground["cmd"].timer
         gate = unittest.mock.MagicMock()
         gate.__enter__.side_effect = lambda: self._event(
             "command_lifecycle", command_uuid=frames[0]["uuid"], state="started")
         with patch.object(self.rt, "_input_lock", gate):
-            check["target"](*check["args"])
+            timer.function(*timer.args)
         gate.__enter__.assert_called_once()
         self.assertEqual(len(frames), 1)
+
+    def test_background_four_steers_then_pair_stop_does_not_wait_for_ack(self):
+        self._stop_task()
+        self._call(age=59)
+        self._call("younger", age=0)
+        frames = []
+        requested = threading.Event()
+
+        def write(data):
+            frame = json.loads(data)
+            frames.append(frame)
+            subtype = frame.get("request", {}).get("subtype")
+            if subtype == "background_tasks":
+                requested.set()  # CLI ignores the request
+            elif subtype == "interrupt":
+                self.result([f["uuid"] for f in frames if f["type"] == "user"], is_error=True)
+
+        self.rt.proc.stdin = Mock(write=write, closed=False)
+        call = self.scope.foreground["cmd"]
+        timers = []
+        for i in range(4):
+            self.rt.steer(f"plan {i}")
+            timers.append(call.timer)
+        self.assertEqual(len(set(timers)), 1)
+        later = self.scope.foreground["younger"].timer
+        with patch.object(RT, "STEER_BACKGROUND_ACK_SECONDS", 10):
+            self.assertTrue(requested.wait(3))
+        timeout = next(iter(self.scope.background_requests.values())).timeout
+        start = time.monotonic()
+        reply = tool(S.pair_stop)(self.spec.name)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertIn("pair stays alive", reply)
+        self.assertTrue(later.finished.is_set())
+        self.assertTrue(timeout.finished.is_set())
+        self.assertEqual([f["request"]["subtype"] for f in frames[4:]], ["background_tasks", "interrupt"])
+
+    def test_interrupt_cancels_check_before_waiting_for_stdin_and_gets_full_ack_budget(self):
+        self._call(age=0)
+        self.rt.steer("plan")
+        mid = self.frame()["uuid"]
+        timer = self.scope.foreground["cmd"].timer
+        gate = unittest.mock.MagicMock()
+
+        def wait_for_stdin():
+            self.assertTrue(timer.finished.is_set())
+            time.sleep(.25)  # longer than the whole acknowledgement budget
+
+        gate.__enter__.side_effect = wait_for_stdin
+        ack = threading.Timer(.03, self.result, args=([mid],))
+        self.rt.proc.stdin = Mock(write=lambda _: ack.start(), closed=False)
+        with patch.object(self.rt, "_input_lock", gate):
+            self.assertIs(self.rt.send_interrupt(wait_for_result_seconds=.2), True)
+        ack.join(1)
+
+    def test_background_late_reply_and_timeout_never_log_in_successor(self):
+        self._call()
+        frames = self._fake_controls(cmd=None)
+        self.rt.steer("plan")
+        rid = frames[1]["request_id"]
+        timer = self.scope.background_requests[rid].timeout
+        self.result([frames[0]["uuid"]])
+        self.assertTrue(timer.finished.is_set())
+        successor = RT.TurnLogScope(self.rt.main_log_path, self.scope.end_line + 1)
+        self.rt._current_scope = successor
+        self._event("control_response", response=dict(request_id=rid, subtype="success",
+                                                      response={"backgrounded": True}))
+        timer.function(*timer.args)
+        self.assertFalse(self._background_log())
+
+    def test_background_timeout_loses_race_at_log_append(self):
+        self._call()
+        frames = self._fake_controls(cmd=None)
+        self.rt.steer("plan")
+        timer = self.scope.background_requests[frames[1]["request_id"]].timeout
+        append = self.rt._append_main_log_line
+
+        def end_turn_before_append(line, **kwargs):
+            if "[steer-bg]" in line:
+                # The request matched before the log write. Even the same
+                # send scope may have crossed a CLI turn boundary meanwhile.
+                self.result(["original"])
+                self.assertIsNone(self.scope.result_snapshot)
+            append(line, **kwargs)
+
+        with patch.object(self.rt, "_append_main_log_line", side_effect=end_turn_before_append):
+            timer.function(*timer.args)
+        self.assertTrue(self.scope.earlier_responses)
+        self.assertFalse(self._background_log())
+
+    def test_background_retired_reader_cannot_confirm(self):
+        self._call()
+        frames = self._fake_controls(cmd=None)
+        self.rt.steer("plan")
+        self.rt._reader_gen += 1
+        self._event("control_response", response=dict(request_id=frames[1]["request_id"], subtype="success",
+                                                      response={"backgrounded": True}))
+        self.assertFalse(self._background_log())
+        self.assertIn("cmd", self.scope.foreground)
 
     def test_background_disabled_or_send_queued(self):
         self._call()
@@ -223,7 +372,7 @@ class SteerTests(unittest.TestCase):
         self.assertIn("steer_background_after_seconds = 0", tool(S.pair_settings_get)())
         tool(S.pair_send_async)(self.spec.name, "ordinary")
         self.assertEqual(len(self.rt.proc.stdin.getvalue().splitlines()), 1)
-        self.assertFalse(self.scope.steer_checks)
+        self.assertIsNone(self.scope.foreground["cmd"].timer)
 
     def result(self, ids=(), cost=1.0, **kwargs):
         ev = dict(type="result", subtype="success", result="final", duration_ms=100,
@@ -446,8 +595,7 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(self.rt.proc.stdin.getvalue(), b"")
 
     def _retire_before_write(self):
-        """The runtime retires between the steer's reservation and its write
-        (the frame is built in that gap)."""
+        """The runtime retires as the steer frame is being built."""
         frame = self.rt._user_frame
 
         def retire(*args):
@@ -892,7 +1040,7 @@ class SteerTests(unittest.TestCase):
             tool(S.pair_send_async)(self.spec.name, "follow-up", steer=True)
         self.assertEqual(self.scope.steer_error, "closed")
 
-    def test_ended_turn_between_reservation_and_write_is_not_delivered(self):
+    def test_ended_turn_before_write_is_not_delivered(self):
         pipe = self.rt.proc.stdin
         with self._retire_before_write(), \
                 patch.object(AT, "start_task", side_effect=AssertionError("No automatic resend")), \
