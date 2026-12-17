@@ -5332,7 +5332,7 @@ def pair_settings_set(
             backend_options.runtime. Applies on their next spawn.
         steer_background_after_seconds: On a Claude steer, ask the CLI to move
             each foreground call to the background once it has run this many
-            seconds, only while the steer is unread. Default 60, 0 disables.
+            seconds, only while the steer is unread. Default 60, maximum 3600, 0 disables.
             Applies to all Claude pairs on their next steer. Queued sends
             and Codex are unaffected.
         auto_update: Default True. When the installed code changes on disk (a

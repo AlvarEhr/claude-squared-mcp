@@ -3399,6 +3399,7 @@ class PairRuntime:
     def _background_outcome(self, rid: str, response: dict | None = None, *,
                             failure: str = "timed out") -> None:
         """Reader, timeout or write failure. Only the first outcome wins."""
+        recheck = None
         with self._scope_lock:
             scope = self._current_scope
             if scope is None or scope.result_snapshot is not None or self._handed_off:
@@ -3425,10 +3426,25 @@ class PairRuntime:
                     action = f"background unconfirmed ({failure})"
             else:
                 action = f"background unconfirmed ({failure})"
+            # A later steer may have a longer threshold. Keep the reader
+            # off stdin even if its deadline passed while awaiting this reply.
+            if call.unread and scope.foreground.get(request.use_id) is call:
+                recheck = self._recheck_timer(scope, self.proc, request.gen, request.use_id, call)
         age = int(time.monotonic() - call.started)
         self._append_main_log_line(
             f"[{datetime.now():%H:%M:%S}] [steer-bg] {action} {request.label} after {age} s",
             background_origin=(scope, request.gen, requests))
+        if recheck is not None:
+            self._start_background_timer(call, recheck)
+
+    def _recheck_timer(self, scope: TurnLogScope, proc, gen: int, use_id: str,
+                       call: _ForegroundCall) -> threading.Timer:
+        """Under _scope_lock. Start only after releasing the locks."""
+        call.cancel_timer()
+        call.due = min(call.unread.values())
+        call.timer = threading.Timer(max(0, call.due - time.monotonic()), self._background_call,
+                                     args=(scope, proc, gen, use_id, call))
+        return call.timer
 
     def _background_call(self, scope: TurnLogScope, proc, gen: int, use_id: str,
                          call: _ForegroundCall) -> str | None:
@@ -3445,21 +3461,18 @@ class PairRuntime:
                     return None
                 label = f"{self._main_tool_counter.id_for(use_id)} {call.name}"
                 due = min(call.unread.values())
-                delay = due - time.monotonic()
-                if delay > 0:
+                now = time.monotonic()
+                if due > now:
                     note = f"will recheck {label} at {round(due - call.started)} s if unread"
                     # A setting change can bring the deadline forward. If
                     # the earliest steer was read, its timer can wake early
                     # and reschedule for the remaining unread steer(s).
                     if call.timer and call.timer is not threading.current_thread() and call.due <= due:
                         return note
-                    call.cancel_timer()
-                    call.due = due
-                    timer = threading.Timer(delay, self._background_call, args=(scope, proc, gen, use_id, call))
-                    call.timer = timer
+                    timer = self._recheck_timer(scope, proc, gen, use_id, call)
                 else:
                     call.cancel_timer()
-                    call.unread.clear()
+                    call.unread = {mid: deadline for mid, deadline in call.unread.items() if deadline > now}
                     call.in_flight = True
                     rid = self._control_id("bg")
                     timer = threading.Timer(STEER_BACKGROUND_ACK_SECONDS, self._background_outcome, args=(rid,))
@@ -3475,6 +3488,12 @@ class PairRuntime:
         if failed:
             self._background_outcome(rid, failure="control write failed")
             return f"background request failed for {label}"
+        if not self._start_background_timer(call, timer, rid):
+            return f"foreground recheck unavailable for {label}"
+        return note
+
+    def _start_background_timer(self, call: _ForegroundCall, timer: threading.Timer,
+                                rid: str | None = None) -> bool:
         if not timer.finished.is_set():
             timer.daemon = True
             try:
@@ -3486,8 +3505,8 @@ class PairRuntime:
                     with self._scope_lock:
                         if call.timer is timer:
                             call.timer = None
-                    return f"foreground recheck unavailable for {label}"
-        return note
+                    return False
+        return True
 
     def steer(self, message: str, *, join_hard_timeout: bool = True,
               queued_ahead: Iterable[str] = ()) -> tuple[str | None, str]:
@@ -3559,16 +3578,17 @@ class PairRuntime:
                          or self._current_scope is not scope or scope.result_snapshot is not None
                          or scope.stopping or scope.interrupt_sent)
                 if not ended:
+                    calls = [(key, call, call.started + after)
+                             for key, call in scope.foreground.items() if after]
                     scope.pending_steers.add(message_id)
                     scope.own_uuids.add(message_id)
                     scope.steer_previews[message_id] = preview
                     scope.steer_count += 1
                     # Delivery can race flush(). A check cannot run until
                     # this writer releases stdin and only sees unread UUIDs.
-                    calls = [(key, call) for key, call in scope.foreground.items()
-                             if after and not call.in_flight]
-                    for _, call in calls:
-                        call.unread[message_id] = call.started + after
+                    for _, call, due in calls:
+                        if not call.in_flight or due > time.monotonic():
+                            call.unread[message_id] = due
             if ended:
                 raise _runtime_cli_error(self.spec,
                     "Turn ended before the follow-up was delivered; send it normally.",
@@ -3607,7 +3627,7 @@ class PairRuntime:
         # Release stdin between frames, including between parallel calls.
         # The pane parses the first phrase. Confirmation goes to main.log.
         notes = ["Follow-up written to the running Claude turn"]
-        for use_id, call in calls:
+        for use_id, call, _ in calls:
             note = self._background_call(scope, proc, reader_gen, use_id, call)
             if note:
                 notes.append(note)

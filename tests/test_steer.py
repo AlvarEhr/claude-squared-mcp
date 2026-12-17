@@ -228,6 +228,34 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(frames[2]["request"]["tool_use_id"], "cmd")
         self.assertIn("backgrounded T-1 Bash", self._background_log()[0])
 
+    def test_background_refusal_or_timeout_preserves_later_threshold(self):
+        self.addCleanup(tool(S.pair_settings_reset))
+
+        def fire(timer):
+            timer.function(*timer.args)
+
+        # Drive the timers explicitly so the first reply cannot race the second steer.
+        with patch.object(threading.Timer, "start"), patch.object(RT, "time", wraps=time) as clock:
+            for key, answer in (("refused", False), ("timeout", None)):
+                with self.subTest(key=key):
+                    frames = self._fake_controls(**{key: answer})
+                    clock.monotonic.return_value = 100
+                    self._call(key, age=0)
+                    call = self.scope.foreground[key]
+                    for threshold in (1, 2):
+                        tool(S.pair_settings_set)(steer_background_after_seconds=threshold)
+                        self.rt.steer("plan")
+                    clock.monotonic.return_value = 101
+                    fire(call.timer)
+                    if answer is None:
+                        fire(self.scope.background_requests[frames[-1]["request_id"]].timeout)
+                    self.assertEqual(call.unread, {frames[1]["uuid"]: 102})
+                    self.assertEqual(call.timer.interval, 1)
+                    clock.monotonic.return_value = 102
+                    fire(call.timer)
+                    self.assertEqual([f["request"]["tool_use_id"] for f in frames[2:]], [key, key])
+                    self.scope.clear_foreground()
+
     def test_background_cancelled_by_delivery_or_turn_end(self):
         frames = self._fake_controls(cmd=True)
         self._call(age=0)
@@ -358,6 +386,24 @@ class SteerTests(unittest.TestCase):
                                                       response={"backgrounded": True}))
         self.assertFalse(self._background_log())
         self.assertIn("cmd", self.scope.foreground)
+
+    def test_background_threshold_bound_and_oversized_saved_default(self):
+        self.addCleanup(tool(S.pair_settings_reset))
+        tool(S.pair_settings_set)(steer_background_after_seconds=3600)
+        for value in (3601, 10**330):
+            with self.assertRaises(PairError):
+                tool(S.pair_settings_set)(steer_background_after_seconds=value)
+        RT.settings.defaults_path().write_text(json.dumps({
+            "steer_background_after_seconds": 10**330, "manager_messages": False,
+        }), encoding="utf-8")
+        self.assertIs(RT.settings.load_defaults().manager_messages, False)
+        self._call(age=0)
+        self.rt.steer("plan")
+        call = self.scope.foreground["cmd"]
+        self.assertEqual(call.due, call.started + 3600)
+        self.result([self.frame()["uuid"]])
+        self.assertFalse(self.scope.pending_steers)
+        self.assertIsNotNone(self.scope.result_snapshot)
 
     def test_background_disabled_or_send_queued(self):
         self._call()

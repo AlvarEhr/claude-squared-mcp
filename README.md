@@ -479,7 +479,7 @@ planned check. Look for `[steer-bg]` in `main.log` for confirmation.
 The CLI's tool result tells the pair about the move. If the CLI declines
 or times out, the steer is already on stdin and may have to wait.
 Set `pair_settings_set(steer_background_after_seconds=0)` to disable this
-for all Claude pairs, or pass a positive number of seconds to change the
+for all Claude pairs, or pass 1 to 3600 seconds to change the
 threshold. Queued sends and Codex are unaffected.
 
 If the pair is already writing its final answer, there is no boundary left: the

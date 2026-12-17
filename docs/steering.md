@@ -314,7 +314,8 @@ is kept in `SendResult.earlier_responses`.
 ## Moving foreground calls to the background on a Claude steer
 
 `pair_settings_set(steer_background_after_seconds=N)` applies to every Claude
-pair on its next steer. The default is 60 seconds and zero disables it.
+pair on its next steer. The default is 60 seconds, the maximum is 3600
+and zero disables it. Older saved values above the maximum read as 3600.
 Only a steer that joins a running send triggers this, including the default
 join. A queue fallback, `steer=False` and Codex never trigger it.
 
@@ -344,7 +345,8 @@ the command was manually backgrounded also marks the reply as having
 launched background work.
 
 Each younger call shares one timer across steers. The earliest threshold
-among its unread steers determines when to check. A matching
+among its unread steers determines when to check. If the CLI declines
+or times out, later thresholds still get their own check. A matching
 `command_lifecycle` leaving `queued` (normally `started`), a user echo with
 the steer's UUID, or a matching `user_message_uuids` entry removes that
 steer from the check. Only results settle pending UUIDs for attribution.
