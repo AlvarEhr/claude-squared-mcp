@@ -301,7 +301,7 @@ is kept in `SendResult.earlier_responses`.
   would carry it. `steer=True` keeps it always. The Pairs pane passes
   `steer=True`, so its parsing is unaffected.
 - **(b) `SteerNotDelivered`.** `runtime.SteerNotDelivered(CLIError)` is raised
-  only where `steer()` wrote nothing ("Turn ended before the follow-up was
+  only where `steer()` wrote no user frame ("Turn ended before the follow-up was
   delivered; send it normally."). The default catches it and queues, with reason
   "the running turn ended before the follow-up was delivered"; `steer=True`
   still raises it. "Delivery uncertain" stays a plain `CLIError` and raises in
@@ -311,11 +311,59 @@ is kept in `SendResult.earlier_responses`.
   written into a running turn gets none. A `steer=True` send that falls back to
   queueing now gets the note too; it runs as its own turn.
 
+## Moving foreground calls to the background on a Claude steer
+
+`pair_settings_set(steer_background_after_seconds=N)` applies to every Claude
+pair on its next steer. The default is 60 seconds, the maximum is 3600
+and zero disables it. Older saved values above the maximum read as 3600.
+Only a steer that joins a running send triggers this, including the default
+join. A queue fallback, `steer=False` and Codex never trigger it.
+
+The reader times each top-level `tool_use` from its arrival on stdout with
+a monotonic clock. A Bash `task_started` can arrive several seconds later.
+Calls with `run_in_background`, calls inside sub-agents, completed calls and
+calls already moved to the background are excluded. The parent Agent or Task
+call itself qualifies. The manager's live smoke at `2614320` confirmed
+that a foreground Agent moved and returned “Async agent launched successfully”.
+
+The server writes and flushes the original user frame first. No command
+text or tool description is added to the message, so a slash command
+keeps its meaning. Each eligible call gets a `background_tasks` request
+with its own `tool_use_id`. Omitting that ID would affect every foreground
+task. The server releases stdin between frames and never holds it waiting
+for an acknowledgement. The handle says `background requested for T-1 Bash`
+or announces a delayed check.
+
+The stdout reader matches `control_response` by request ID. Only a
+`success` response with a literal boolean `response.response.backgrounded`
+confirms or declines a move. Errors, malformed replies and a one-second
+timeout count as unconfirmed. The `[steer-bg]` outcome in `main.log` names
+only the server tag and tool. Late outcomes from a closed turn or retired
+reader are discarded. The CLI's tool result tells the model about the move.
+`task_updated` tracks work that outlives the turn. The Bash result saying
+the command was manually backgrounded also marks the reply as having
+launched background work.
+
+Each younger call shares one timer across steers. The earliest threshold
+among its unread steers determines when to check. If the CLI declines
+or times out, later thresholds still get their own check. A matching
+`command_lifecycle` leaving `queued` (normally `started`), a user echo with
+the steer's UUID, or a matching `user_message_uuids` entry removes that
+steer from the check. Only results settle pending UUIDs for attribution.
+The timer rechecks the scope, process, generation and call identity when
+it gets stdin. A stop cancels checks before waiting for stdin. Every CLI
+result cancels them too, even if the send stays open for a late steer.
+
+Run `python -u tests/smoke_live_steer_background.py` on Windows with a
+signed-in plan to check immediate and delayed moves, probe a foreground
+Agent and verify zero disables the feature.
+
 ## Bookkeeping and locks
 
-`_input_lock` serializes complete stdin frames (send, steer, interrupt). It is
-never held by the stdout reader. A steer reserves its UUID under `_scope_lock`,
-then releases that lock before pipe I/O. The original send marks `input_sent`
+`_input_lock` serializes complete stdin frames (send, steer, background, interrupt). It is
+never held by the stdout reader. A steer prepares its frame, revalidates
+the turn and reserves its UUID under `_scope_lock` immediately before
+releasing that lock for the write. The original send marks `input_sent`
 only after its write, preventing a steer from overtaking it. Steering never
 takes the turn-long pair/send locks or the promotion lock. Existing lock order
 is unchanged; new order is input → scope → activity leaf.
@@ -353,8 +401,9 @@ The original send's hard timeout still bounds this task; steering does not
 restart or extend it. The synchronous send's wait limit is unchanged too.
 
 The reader publishes a task-scoped discard decision before the worker stops
-the runtime. `send_interrupt` waits within its existing deadline for the stop's
-outcome, returning a hard-stop description instead of a soft-stop ACK; if the
+the runtime. `send_interrupt` starts its acknowledgement deadline after
+the interrupt write. It waits within that deadline for the stop's outcome,
+returning a hard-stop description instead of a soft-stop ACK. If the
 worker has not finished, it reports a hard stop in progress. `pair_stop` also
 checks the selected task's report if the worker finished before inspection,
 including the recorded count of lost background tasks. No second kill is
@@ -371,6 +420,10 @@ both. No schema-version change and no pane edits.
 `tests/test_steer.py` checks existing-task reuse, explicit fallbacks, correlation
 cap, stop/error and write failure handling, multiple follow-ups, result-vs-write
 races, cost/duration aggregation, and the actual send loop with synthetic events.
+Its fake control replies cover successful and refused moves, malformed replies,
+timeouts and turn changes during logging. Tests also cover unchanged commands,
+delivery before the threshold, shared timers, stopping during a missing
+acknowledgement and disabling the feature.
 It sets isolated homes before importing the package and is listed in
 `scripts/run_offline_tests.py`.
 

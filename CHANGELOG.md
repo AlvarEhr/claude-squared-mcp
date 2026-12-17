@@ -4,6 +4,18 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Steering a running Claude pair asks the CLI to move foreground calls to the
+  background after 60 seconds of runtime if the steer is still unread. Work
+  keeps running and reports back. The steer goes through unchanged first,
+  preserving slash commands. The handle reports the request and `main.log`
+  records the outcome. Adjust `steer_background_after_seconds`
+  with `pair_settings_set` or set it to zero to disable. Queued sends and
+  Codex are unchanged.
+
 ## [0.29.1] — 2026-12-16
 
 ### Fixed

@@ -47,6 +47,8 @@ from claude_squared.models import (
 from claude_squared.registry import pairs_dir
 
 logger = logging.getLogger(__name__)
+DEFAULT_STEER_BACKGROUND_SECONDS = 60
+MAX_STEER_BACKGROUND_SECONDS = 3600
 
 
 class PairDefaults(BaseModel):
@@ -109,6 +111,8 @@ class PairDefaults(BaseModel):
     # telling it how to SendMessage this server's manager session mid-turn
     # (manager_messages). None = on; False = never. Applies to ALL pairs.
     manager_messages: bool | None = None
+    # Read on each Claude steer, including for existing pairs. Zero disables.
+    steer_background_after_seconds: int | None = Field(default=None, ge=0, le=MAX_STEER_BACKGROUND_SECONDS)
     # v0.27: quiet self-update (self_update). None = on; False = every server
     # keeps the code it loaded until restarted. Server-wide, read per check.
     auto_update: bool | None = None
@@ -193,6 +197,10 @@ def _load_unlocked() -> PairDefaults:
         return PairDefaults()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
+        # Older setters allowed arbitrarily large integers. Keep other defaults intact.
+        after = data.get("steer_background_after_seconds") if isinstance(data, dict) else None
+        if isinstance(after, int) and after > MAX_STEER_BACKGROUND_SECONDS:
+            data["steer_background_after_seconds"] = MAX_STEER_BACKGROUND_SECONDS
         return PairDefaults.model_validate(data)
     except (json.JSONDecodeError, ValueError, OSError) as e:
         logger.warning(
