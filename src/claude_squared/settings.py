@@ -47,6 +47,7 @@ from claude_squared.models import (
 from claude_squared.registry import pairs_dir
 
 logger = logging.getLogger(__name__)
+DEFAULT_STEER_BACKGROUND_SECONDS = 60
 
 
 class PairDefaults(BaseModel):
@@ -109,6 +110,8 @@ class PairDefaults(BaseModel):
     # telling it how to SendMessage this server's manager session mid-turn
     # (manager_messages). None = on; False = never. Applies to ALL pairs.
     manager_messages: bool | None = None
+    # Read on each Claude steer, including for existing pairs. Zero disables.
+    steer_background_after_seconds: int | None = Field(default=None, ge=0)
     # v0.27: quiet self-update (self_update). None = on; False = every server
     # keeps the code it loaded until restarted. Server-wide, read per check.
     auto_update: bool | None = None

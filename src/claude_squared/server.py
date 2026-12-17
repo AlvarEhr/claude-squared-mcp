@@ -2630,6 +2630,7 @@ _HARDCODED_DEFAULTS = {
     "context_advisory_at": DEFAULT_CONTEXT_ADVISORY_AT,
     # v0.25: the manager note on pair_send_async (manager_messages).
     "manager_messages": True,
+    "steer_background_after_seconds": settings_mod.DEFAULT_STEER_BACKGROUND_SECONDS,
     # v0.27: an outdated server exits at its next idle moment (self_update).
     "auto_update": True,
     "codex_runtime": "exec",
@@ -3221,6 +3222,10 @@ def pair_send_async(
             with a hard timeout or a send queued behind it, and always says
             why when it queues instead. A queued send never interrupts the
             running turn, and the pair's background sub-agents keep running.
+            When a follow-up joins a Claude turn, the server asks Claude to move
+            foreground calls to the background after 60 seconds of runtime by
+            default if the follow-up is still unread. They keep running and report back.
+            Set pair_settings_set(steer_background_after_seconds=0) to disable.
         cwd: Apply pair_update's cwd migration, then enqueue under the same
             pair lock. Refused while the pair is busy (whatever steer is) or
             has pending background work, even if the requested cwd is
@@ -3307,7 +3312,7 @@ def pair_send_async(
                     task_id, reason = rt.steer(message, **({} if strict else {
                         "join_hard_timeout": False, "queued_ahead": _live_queued(running)}))
                 except runtime_mod.SteerNotDelivered:
-                    # Nothing was written, so queueing cannot deliver it twice.
+                    # No user frame was written, so queueing cannot deliver it twice.
                     # "Delivery uncertain" is a plain CLIError and still raises.
                     if strict:
                         raise
@@ -5151,7 +5156,8 @@ def pair_settings_get(verbose: bool = False) -> str:
 
     1. **Writable defaults** (mutable via ``pair_settings_set``): model, effort,
        permission_mode, persistent, extra_dirs, plus the all-pairs settings
-       (triage, context advisory, manager_messages, auto_update). Each shows the configured value
+       (triage, context advisory, manager_messages, steer_background_after_seconds
+       for Claude steers, auto_update). Each shows the configured value
        OR ``"(unset → hardcoded fallback X)"`` for fields you haven't set.
     2. **File paths**: locations of registry, defaults file, logs, async tasks,
        and per-pair session JSONLs root. Useful for direct inspection or backup.
@@ -5211,6 +5217,9 @@ def pair_settings_get(verbose: bool = False) -> str:
     lines.append(f"    context_advisory_at = {_show('context_advisory_at', defaults.context_advisory_at, DEFAULT_CONTEXT_ADVISORY_AT)} (fraction; 0 disables)")
     lines.append(f"    manager_messages = {_show('manager_messages', defaults.manager_messages, True)} "
                  "(Claude pairs told how to message you mid-turn)")
+    bg_key = "steer_background_after_seconds"
+    lines.append(f"    {bg_key} = {_show(bg_key, defaults.steer_background_after_seconds, _HARDCODED_DEFAULTS[bg_key])} "
+                 "(Claude foreground runtime before backgrounding on steer, 0 disables)")
     lines.append(f"    auto_update     = {_show('auto_update', defaults.auto_update, True)} "
                  "(an outdated server exits when idle; the next call starts the new code)")
     pending = self_update.status_line()
@@ -5243,7 +5252,8 @@ def pair_settings_get(verbose: bool = False) -> str:
 
 # Settings read at use time for every pair, not copied into new pairs.
 _ALL_PAIRS_SETTINGS = frozenset({"interim_triage", "context_alert_headroom", "context_advisory_at",
-                                 "manager_messages", "auto_update", "codex_runtime"})
+                                 "manager_messages", "auto_update", "codex_runtime",
+                                 "steer_background_after_seconds"})
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True})
@@ -5265,13 +5275,14 @@ def pair_settings_set(
     manager_messages: bool | None = None,
     auto_update: bool | None = None,
     codex_runtime: str | None = None,
+    steer_background_after_seconds: int | None = None,
 ) -> str:
     """Set per-user defaults for new pairs (writable subset of pair_settings_get).
 
     Per-call args ALWAYS override defaults — these only fill in fields you don't
     explicitly pass on ``pair_create``. Creation defaults apply only to NEW
-    pairs; the triage/context settings below apply
-    immediately to ALL pairs. Pass any field to set; omit to leave unchanged. To clear,
+    pairs. Triage, context and steering settings also cover existing
+    pairs. Pass any field to set or omit to leave unchanged. To clear,
     use ``pair_settings_reset`` or edit ``defaults.json`` by hand.
 
     Args:
@@ -5318,6 +5329,11 @@ def pair_settings_set(
             commands, pair_send or Codex pairs. False turns it off for ALL pairs.
         codex_runtime: "exec" (default) or "appserver" for Codex pairs without
             backend_options.runtime. Applies on their next spawn.
+        steer_background_after_seconds: On a Claude steer, ask the CLI to move
+            each foreground call to the background once it has run this many
+            seconds, only while the steer is unread. Default 60, 0 disables.
+            Applies to all Claude pairs on their next steer. Queued sends
+            and Codex are unaffected.
         auto_update: Default True. When the installed code changes on disk (a
             merge into an editable install, a reinstall), each server under
             Claude Code exits at its first fully idle moment (nothing for 5
@@ -5358,6 +5374,8 @@ def pair_settings_set(
         fields["context_advisory_at"] = context_advisory_at
     if manager_messages is not None:
         fields["manager_messages"] = bool(manager_messages)
+    if steer_background_after_seconds is not None:
+        fields["steer_background_after_seconds"] = steer_background_after_seconds
     if codex_runtime is not None:
         fields["codex_runtime"] = codex_runtime
     if auto_update is not None:
@@ -5401,11 +5419,13 @@ def pair_settings_set(
         lines.append("Creation defaults affect only NEW pairs (use pair_update for existing pairs).")
     if "codex_runtime" in fields:
         lines.append("Unpinned Codex pairs use this runtime on their next spawn. Running turns continue.")
-    if fields.keys() & (_ALL_PAIRS_SETTINGS - {"manager_messages", "auto_update", "codex_runtime"}):
+    if fields.keys() & {"interim_triage", "context_alert_headroom", "context_advisory_at"}:
         lines.append("Triage/context settings apply to ALL pairs when next read; context_advisory_at "
                      "does not change context_alert_at or standalone wait.py alerts.")
     if "manager_messages" in fields:
         lines.append("manager_messages applies to ALL Claude pairs from their next pair_send_async.")
+    if "steer_background_after_seconds" in fields:
+        lines.append("steer_background_after_seconds applies to ALL Claude pairs on their next steer (0 disables).")
     if "auto_update" in fields:
         lines.append("auto_update applies to every claude-squared server at its next check (~1 min).")
     return "\n".join(lines)

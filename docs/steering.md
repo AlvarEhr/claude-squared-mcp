@@ -301,7 +301,7 @@ is kept in `SendResult.earlier_responses`.
   would carry it. `steer=True` keeps it always. The Pairs pane passes
   `steer=True`, so its parsing is unaffected.
 - **(b) `SteerNotDelivered`.** `runtime.SteerNotDelivered(CLIError)` is raised
-  only where `steer()` wrote nothing ("Turn ended before the follow-up was
+  only where `steer()` wrote no user frame ("Turn ended before the follow-up was
   delivered; send it normally."). The default catches it and queues, with reason
   "the running turn ended before the follow-up was delivered"; `steer=True`
   still raises it. "Delivery uncertain" stays a plain `CLIError` and raises in
@@ -311,9 +311,45 @@ is kept in `SendResult.earlier_responses`.
   written into a running turn gets none. A `steer=True` send that falls back to
   queueing now gets the note too; it runs as its own turn.
 
+## Moving foreground calls to the background on a Claude steer
+
+`pair_settings_set(steer_background_after_seconds=N)` applies to every Claude
+pair on its next steer. The default is 60 seconds and zero disables it.
+Only a steer that joins a running send triggers this, including the default
+join. A queue fallback, `steer=False` and Codex never trigger it.
+
+The reader times each top-level `tool_use` from its arrival on stdout with
+a monotonic clock. A Bash `task_started` can arrive several seconds later.
+Calls with `run_in_background`, calls inside sub-agents, completed calls and
+calls already moved to the background are excluded. The parent Agent or Task
+call itself qualifies. Whether the CLI can move it needs live verification.
+
+After reserving the steer UUID, the writer sends one `background_tasks`
+control request per eligible call at or over the threshold. It always sets
+`tool_use_id`. Omitting it would move every foreground task. The reader
+routes `control_response` by request ID. The batch shares one second to
+wait for replies. Only `response.response.backgrounded == true` adds a
+line to the model's message naming the calls that keep running and will
+report back. False, unsupported, malformed or missing replies leave the
+steer intact. The send handle summarizes the outcome and `[steer-bg]` in
+`main.log` records each attempt. The usual `task_updated` path tracks work
+that outlives the turn. The Bash tool result saying the command was manually
+backgrounded also marks the reply as having launched background work.
+
+For younger calls the handle announces a delayed check. A worker waits
+outside the input lock and checks only those original calls at their own
+thresholds. No second user message is sent. The CLI's tool result tells
+the model about the move. A matching `command_lifecycle` leaving `queued`
+(normally `started`), a user echo with the steer's UUID, or a matching
+`user_message_uuids` entry cancels the check. The worker also rechecks
+the scope, process, reader generation and outstanding tool ID under the
+stdin lock. Interrupts and every CLI result cancel checks, even when the
+send stays open for a late steer. On older CLIs without delivery signals,
+the tool result and turn end still bound the check.
+
 ## Bookkeeping and locks
 
-`_input_lock` serializes complete stdin frames (send, steer, interrupt). It is
+`_input_lock` serializes complete stdin frames (send, steer, background, interrupt). It is
 never held by the stdout reader. A steer reserves its UUID under `_scope_lock`,
 then releases that lock before pipe I/O. The original send marks `input_sent`
 only after its write, preventing a steer from overtaking it. Steering never
@@ -371,6 +407,8 @@ both. No schema-version change and no pane edits.
 `tests/test_steer.py` checks existing-task reuse, explicit fallbacks, correlation
 cap, stop/error and write failure handling, multiple follow-ups, result-vs-write
 races, cost/duration aggregation, and the actual send loop with synthetic events.
+Its fake control replies cover successful and refused moves, errors, timeouts,
+delayed checks, delivery before the threshold, turn end and disabling the feature.
 It sets isolated homes before importing the package and is listed in
 `scripts/run_offline_tests.py`.
 

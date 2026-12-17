@@ -362,7 +362,7 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 
 ### Per-user defaults
 - `pair_settings_get()` — show writable defaults + file paths + read-only env knobs + the permission-level table + Codex models listed for your plan
-- `pair_settings_set(model?, effort?, permission_mode?, backend?, codex_runtime?, context_window?, persistent?, ultracode?, fallback_model?, extra_dirs?, allowed_invocations?)` — fill defaults for new pairs (per-call args ALWAYS override defaults); the server-wide `auto_update` (Updates, above) and the all-pairs triage/context/`manager_messages` settings are set here too
+- `pair_settings_set(model?, effort?, permission_mode?, backend?, codex_runtime?, context_window?, persistent?, ultracode?, fallback_model?, extra_dirs?, allowed_invocations?, steer_background_after_seconds?)` — fill defaults for new pairs. The server-wide `auto_update` (Updates, above) and the all-pairs triage, context, steering and `manager_messages` settings are set here too.
 - `pair_settings_reset()` — delete defaults file → fall back to hardcoded fallbacks (claude / `opus`, high, auto, default window)
 
 > **Ultracode (v0.9.10+, Claude)**: Anthropic's "Ultracode" mode (xhigh effort + dynamic workflows) is surfaced via `--settings '{"ultracode": true}'`, **not** `--effort ultracode` — merged with any `backend_options.settings` into one `--settings` flag and passed on every spawn path (0.17.0). Use `pair_create(ultracode=True)` or `pair_settings_set(ultracode=True)`. On Codex the equivalent opt-in is `effort="ultra"` (maximum reasoning + automatic task delegation).
@@ -469,6 +469,17 @@ notice and preserves available reply text. Check the transcript before
 resending. There is no automatic resend.
 
 On Claude, the CLI takes the message at its next input boundary.
+If a foreground call such as a Bash wait has already run for **60 seconds**,
+the server asks Claude to move it to the background so the pair can read the
+steer. A younger call gets the same check at 60 seconds of runtime if the
+steer is still unread. Backgrounded work keeps running and reports back.
+The send handle shows the immediate outcome or planned check. Look for
+`[steer-bg]` in `main.log` for the outcome of a delayed check. If the CLI
+declines or times out, the steer still goes through and may have to wait.
+Set `pair_settings_set(steer_background_after_seconds=0)` to disable this
+for all Claude pairs, or pass a positive number of seconds to change the
+threshold. Queued sends and Codex are unaffected.
+
 If the pair is already writing its final answer, there is no boundary left: the
 CLI ends the original turn and runs the follow-up as a turn of its own. The same
 task waits for that result, and its reply becomes the task's response. The first
