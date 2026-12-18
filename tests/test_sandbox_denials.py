@@ -71,7 +71,9 @@ class ClassifyTests(unittest.TestCase):
     def test_outside_and_inside_the_writable_folders(self):
         b = self.block(PS_WRITE)
         self.assertEqual(b["reason"], "sandbox blocked access to C:\\other\\out.txt")
-        self.assertEqual(b["hint"], "outside the pair's writable folders: add it with extra_dirs")
+        # Hedged (round 2): the block may have been a read.
+        self.assertEqual(b["hint"], "outside the pair's writable folders: if it was a write, add the folder "
+                                    "with extra_dirs; a refused read there is the OS's own permission")
         inside = str(Path(HOME.name) / "shared" / "f.txt")
         b = self.block(f"Set-Content : Access to the path '{inside}' is denied.")
         self.assertIn("inside the pair's writable folders", b["hint"])
@@ -146,6 +148,32 @@ class ClassifyTests(unittest.TestCase):
         verbose = S._fmt_send_result(res, verbose=True)
         self.assertNotIn("• sandbox:", verbose)
         self.assertIn("To retry, the USER must explicitly authorize", verbose)
+        # Round 2: extra_dirs is dropped at read-only; the remedy is a level change.
+        self.assertIn(f"pair_update('{self.spec.name}', permission_mode='workspace')", verbose)
+        self.assertNotIn("adds writable roots", verbose)
+
+    def test_relative_paths_stay_whole_and_earlier_slash_words_dont_win(self):
+        b = self.block("error: unable to create file src/foo.txt: Permission denied")
+        self.assertEqual(b["path"], "src/foo.txt")
+        self.assertIn("inside the pair's writable folders", b["hint"])  # resolved against the cwd
+        self.assertEqual(self.block("read/write failed for /data/x: Permission denied")["path"], "/data/x")
+        self.assertEqual(self.block("error: open C:\\Program Files\\x\\y.txt: Permission denied")["path"],
+                         "C:\\Program Files\\x\\y.txt")
+
+    def test_no_path_read_only_reason_has_one_parenthetical(self):
+        self.assertEqual(self.block("Access is denied.", "read-only")["reason"],
+                         "sandbox blocked access (OS permission error, read-only pair)")
+
+    def test_no_sandbox_means_no_sandbox_block(self):
+        spec = self.spec.model_copy(update={"backend_options": {"sandbox": "danger-full-access"}})
+        res = CX.CodexAdapter()._build_send_result(  # noqa: SLF001
+            spec, [command("Set-Content x", PS_WRITE), MSG, TURN], "", 0, 1, time.time(),
+            model_used="gpt-5.5", permission_level="workspace")
+        self.assertEqual(res.permission_denials, [])
+        res = CX.CodexAdapter()._build_send_result(  # noqa: SLF001
+            self.spec, [command("Set-Content x", PS_WRITE), MSG, TURN], "", 0, 1, time.time(),
+            model_used="gpt-5.5", permission_level="workspace")
+        self.assertEqual([d.kind for d in res.permission_denials], ["sandbox"])
 
 
 class DisplayTests(unittest.TestCase):

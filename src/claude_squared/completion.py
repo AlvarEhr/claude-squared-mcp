@@ -507,10 +507,14 @@ def _notice(r, states, view, attention):
     # count only before. Quoted as the pair's words (a label, every line
     # prefixed, an end line), never as a request.
     quotes, final = [], None
+    quoted = set()
     for t in states:
         tid, text = _final_reply(t)
-        block = quote_block(reply_excerpt(text), "Final reply of " + tid) if tid else []
+        # A sent-now send and the task it joined often share one record
+        # (0.31 review): both resolve to the same reply; quote it once.
+        block = quote_block(reply_excerpt(text), "Final reply of " + tid) if tid and tid not in quoted else []
         if block:
+            quoted.add(tid)
             final = tid
             quotes.append("\n" + "\n".join(block))
     ids = list(r["tasks"])

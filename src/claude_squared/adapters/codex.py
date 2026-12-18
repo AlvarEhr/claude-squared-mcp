@@ -333,8 +333,13 @@ _DENIED_PATH_RES = (
     re.compile(r"\[Errno (?:1|13)\] (?:Permission denied|Operation not permitted): '(?P<p>[^'\r\n]+)'"),
     re.compile(r"^\s*(?:\S*/)?(?:bash|sh|zsh|dash)(?:: line \d+)?: (?P<p>[^:\r\n]+): "
                r"(?:Permission denied|Operation not permitted)"),
-    re.compile(r"(?P<p>(?:[A-Za-z]:|\.{1,2})?[\\/][^:'\"\r\n]*?)\s*:\s*"
-               r"(?:Permission denied|Operation not permitted)"),
+    # A drive path may hold spaces ("C:\Program Files\x"); any other bare
+    # path is the one token before the error, kept whole with a leading
+    # relative segment ("src/foo.txt", resolved against the cwd) — a word
+    # with a slash earlier in the line ("read/write failed for /data/x")
+    # can't take over (0.31 review).
+    re.compile(r"(?P<p>[A-Za-z]:[\\/][^:'\"\r\n]*?)\s*:\s*(?:Permission denied|Operation not permitted)"),
+    re.compile(r"(?:^|\s)(?P<p>[^\s:'\"]*[\\/][^\s:'\"]*):\s*(?:Permission denied|Operation not permitted)"),
 )
 # Folders Codex's sandbox keeps read-only even inside a writable root
 # (measured 2026-10-25 on Windows, codex-cli 0.164: no profile key or
@@ -372,11 +377,13 @@ def sandbox_block(spec: PairSpec, output: str, match: "re.Match[str]", level: st
         if m and m.group("p").strip():
             path = m.group("p").strip().rstrip(".")
             break
-    reason = f"sandbox blocked access to {path}" if path else "sandbox blocked access (OS permission error)"
     if sandbox_kind(level, spec.backend_options) == "read-only":
-        return {"kind": "read-only", "path": path, "reason": reason + " (read-only pair)",
+        reason = (f"sandbox blocked access to {path} (read-only pair)" if path
+                  else "sandbox blocked access (OS permission error, read-only pair)")
+        return {"kind": "read-only", "path": path, "reason": reason,
                 "hint": (f"the pair is read-only (permission level '{level}'): giving it more access is the "
                          "USER's decision")}
+    reason = f"sandbox blocked access to {path}" if path else "sandbox blocked access (OS permission error)"
     hint = "if the path is outside the pair's writable folders, add it with extra_dirs"
     if path:
         parts = {p.lower() for p in re.split(r"[\\/]+", path)}
@@ -395,7 +402,10 @@ def sandbox_block(spec: PairSpec, output: str, match: "re.Match[str]", level: st
             hint = ("inside the pair's writable folders, so the file's own permissions (or a file in use) "
                     "refused it, not the folder list")
         else:
-            hint = "outside the pair's writable folders: add it with extra_dirs"
+            # Hedged (0.31 review): the block may have been a read, which
+            # extra_dirs would not change.
+            hint = ("outside the pair's writable folders: if it was a write, add the folder with extra_dirs; "
+                    "a refused read there is the OS's own permission")
     return {"kind": "sandbox", "path": path, "reason": reason, "hint": hint}
 
 
@@ -3579,7 +3589,9 @@ class CodexAdapter(PairAdapter):
         # denied" / "Operation not permitted" (POSIX). Inside a workspace-
         # write sandbox that is the sandbox speaking — report it as a denial
         # so the PAIR HANDOFF fires instead of a silent "BLOCKED" reply.
-        if permission_level != "unrestricted":
+        # No sandbox at all (unrestricted, or backend_options' danger-full-
+        # access): an OS error is the OS speaking, not a sandbox block.
+        if permission_level != "unrestricted" and sandbox_kind(permission_level, spec.backend_options) != "none":
             for e in events:
                 if e.get("type") != "item.completed":
                     continue
