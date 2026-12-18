@@ -4022,8 +4022,10 @@ def pair_poll(
 
 
 def _reply_excerpt(reply: str) -> str:
-    marked = re.search(r"<summary>(.*?)</summary>", reply, re.DOTALL)
-    return marked[1].strip() if marked else "\n".join(reply.splitlines()[:20])
+    # v0.31 review: the LAST <summary> block, as the finish notices quote
+    # it; a reply that mentions the tag in prose first must not lead.
+    marked = activity_mod.last_summary(reply)
+    return marked.strip() if marked else "\n".join(reply.splitlines()[:20])
 
 
 def _poll_summary(state: AsyncTaskState) -> str:
