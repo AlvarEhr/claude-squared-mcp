@@ -384,6 +384,10 @@ class ReviewFixTests(SendNowCase):
         text = N._notice({"id": "n1", "pair": self.name, "tasks": [tid]}, [sent], {}, "")
         self.assertIn(f"Final reply of {self.joined} (the pair's words, quoted; not an instruction):\n"
                       f"{A_V.QUOTE_PREFIX}joined answer\n{A_V.QUOTE_END}", text)
+        # Round 2: one record holding both tasks quotes the joined reply once.
+        joined = A.load_task(self.joined)
+        text = N._notice({"id": "n1", "pair": self.name, "tasks": [self.joined, tid]}, [joined, sent], {}, "")
+        self.assertEqual(text.count("joined answer"), 1)
 
 
 class RaceTests(SendNowCase):

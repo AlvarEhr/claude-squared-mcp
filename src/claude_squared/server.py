@@ -675,7 +675,15 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
             )
         if permissionish:
             denied_p = ", ".join(permissionish)
-            if backend == "codex":
+            if backend == "codex" and any(d.get("kind") == "read-only" for d in dumped):
+                # v0.31 review: extra_dirs is dropped at read-only and plan,
+                # so the remedy is a level change, and that is the user's call.
+                remedy = (
+                    f"       2. With the USER's OK, give the pair write access: pair_update('{r.name}', "
+                    f"permission_mode='workspace') (or 'auto', where the guardian reviewer approves "
+                    f"one-off escalations), then re-send. Until then the pair can only read."
+                )
+            elif backend == "codex":
                 remedy = (
                     f"       2. Re-send with `override_permission_mode=\"unrestricted\"` (Codex: "
                     f"--dangerously-bypass-approvals-and-sandbox — no sandbox at all, network "
