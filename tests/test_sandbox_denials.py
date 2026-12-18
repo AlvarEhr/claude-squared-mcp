@@ -69,8 +69,10 @@ class ClassifyTests(unittest.TestCase):
         self.assertIn("permission_mode='auto'", b["hint"])
 
     def test_outside_and_inside_the_writable_folders(self):
-        b = self.block(PS_WRITE)
-        self.assertEqual(b["reason"], "sandbox blocked access to C:\\other\\out.txt")
+        # An absolute path outside the cwd on this OS ("C:\\other" is relative on POSIX).
+        outside = "C:\\other\\out.txt" if os.name == "nt" else "/other/out.txt"
+        b = self.block(f"Set-Content : Access to the path '{outside}' is denied.")
+        self.assertEqual(b["reason"], f"sandbox blocked access to {outside}")
         # Hedged (round 2): the block may have been a read.
         self.assertEqual(b["hint"], "outside the pair's writable folders: if it was a write, add the folder "
                                     "with extra_dirs; a refused read there is the OS's own permission")
