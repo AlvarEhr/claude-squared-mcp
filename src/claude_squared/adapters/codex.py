@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from claude_squared.adapters.base import PairAdapter
-from claude_squared import connectors
+from claude_squared import codex_plan, connectors
 from claude_squared.adapters.appserver import AppServerClient, error_kind
 from claude_squared.codex_models import (
     CODEX_1M_CONFIG,
@@ -1853,6 +1853,13 @@ def read_last_token_count(rollout: Path | None) -> dict[str, Any] | None:
     in chunks and returns at the first valid token_count; a long old thread
     must not stall exec supervision on every ten-second sample. None for a
     compressed rollout (unreadable until Codex restores it)."""
+    record = read_last_token_count_record(rollout)
+    return record["payload"] if record else None
+
+
+def read_last_token_count_record(rollout: Path | None) -> dict[str, Any] | None:
+    """``read_last_token_count``'s whole rollout line: its ``timestamp`` says
+    when the payload was written (v0.31: the plan-usage figure's age)."""
     if rollout is None or is_compressed_rollout(rollout):
         return None
     try:
@@ -1866,7 +1873,7 @@ def read_last_token_count(rollout: Path | None) -> dict[str, Any] | None:
                     continue
                 pl = d.get("payload") if isinstance(d, dict) else None
                 if isinstance(pl, dict) and d.get("type") == "event_msg" and pl.get("type") == "token_count":
-                    return pl
+                    return d
     except OSError:
         pass
     return None
@@ -3425,7 +3432,12 @@ class CodexAdapter(PairAdapter):
         # Context: prefer the rollout's token_count (effective window + last
         # call size); fall back to turn usage vs the cache's window.
         rollout = self.transcript_path(spec)
-        tc = read_last_token_count(rollout)
+        tc_record = read_last_token_count_record(rollout)
+        tc = tc_record["payload"] if tc_record else None
+        # v0.31: the account's plan position, stamped with the rollout line's
+        # own time (a turn that wrote no token_count leaves an older one).
+        codex_plan.record((tc or {}).get("rate_limits"), camel=False,
+                          seen_at=(tc_record or {}).get("timestamp"))
         info = (tc or {}).get("info") or {}
         window = int(info.get("model_context_window") or 0)
         if not window:

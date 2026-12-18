@@ -185,6 +185,10 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_send_now.py", "-v",
     ]))
+    commands.append(("codex_plan", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_codex_plan.py", "-v",
+    ]))
     commands.append(("self_update", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_self_update.py", "-v",

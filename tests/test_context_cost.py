@@ -226,6 +226,40 @@ class ContextCostTests(unittest.TestCase):
         verbose = json.loads(tool(S.pair_list)(cwd=str(self.home), prefix="scout", verbose=True))
         self.assertEqual(verbose["pairs"][0]["purpose"], "z" * 300)
 
+    def test_list_line_shows_the_working_folder_shortened(self):
+        R.add_pair(self.spec.model_copy(update={"name": "wt-pair", "cwd": str(self.home / "repo-wt-feature")}))
+        line = next(l for l in tool(S.pair_list)(prefix="wt-pair").splitlines() if "wt-pair (" in l)
+        self.assertRegex(line, r"\) in .*repo-wt-feature")
+        self.assertNotIn("\\", line.split(" in ", 1)[1])
+        verbose = json.loads(tool(S.pair_list)(prefix="wt-pair", verbose=True))
+        self.assertEqual(verbose["pairs"][0]["cwd"], str(self.home / "repo-wt-feature"))
+        home = os.path.expanduser("~")
+        self.assertEqual(S._short_cwd(os.path.join(home, "code", "x")), "~/code/x")
+        self.assertEqual(S._short_cwd(home), "~")
+        long = os.path.join(home, *(["deep-folder-name"] * 6), "parent", "leaf")
+        self.assertEqual(S._short_cwd(long), "…/parent/leaf")
+        self.assertEqual(S._short_cwd(None), "?")
+
+    def test_cwd_filter_matches_worktrees_not_prefix_siblings(self):
+        R.add_pair(self.spec.model_copy(update={"name": "wt-main", "cwd": str(self.home / "repo")}))
+        R.add_pair(self.spec.model_copy(update={"name": "wt-feat", "cwd": str(self.home / "repo-wt-feat")}))
+        R.add_pair(self.spec.model_copy(update={"name": "wt-sub", "cwd": str(self.home / "repo-wt-feat" / "src")}))
+        listing = tool(S.pair_list)(cwd=str(self.home / "repo-wt-feat"), prefix="wt-")
+        self.assertIn("wt-feat (", listing)
+        self.assertIn("wt-sub (", listing)
+        self.assertNotIn("wt-main (", listing)
+        # A trailing separator and forward slashes name the same folder.
+        listing = tool(S.pair_list)(cwd=(self.home / "repo").as_posix() + "/", prefix="wt-")
+        self.assertIn("1 pair:", listing)
+        self.assertIn("wt-main (", listing)
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths are case-insensitive")
+    def test_cwd_filter_is_case_insensitive_on_windows(self):
+        R.add_pair(self.spec.model_copy(update={"name": "wt-case", "cwd": str(self.home / "Repo-WT-Case")}))
+        for typed in (str(self.home / "repo-wt-case").upper(), str(self.home / "REPO-wt-CASE").lower()):
+            with self.subTest(typed=typed):
+                self.assertIn("wt-case (", tool(S.pair_list)(cwd=typed, prefix="wt-case"))
+
     def test_cwd_filter_skips_adopted_pair_without_cwd(self):
         R.add_pair(self.spec.model_copy(update={"name": "adopted", "cwd": None}))
         self.assertIn("adopted", tool(S.pair_list)())

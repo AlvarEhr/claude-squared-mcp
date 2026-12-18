@@ -101,6 +101,8 @@ class AppServerTests(unittest.TestCase):
             self.assertIn("1.2.3-test", tool)
             self.assertIn("1.2.4-test", tool)
         self.assertIn("warm codex app-server", call("status", self.name))
+        # v0.31: account/rateLimits/updated is stored account-wide.
+        self.assertIn("Codex plan: 19% of 5h limit, seen just now (account-wide)", call("status", self.name))
         self.assertEqual(self.rt.writer._state["context"]["used"], 555)
         self.assertEqual(registry.get_pair(self.name).turn_count, 1)
         self.assertIsNone(state.events_path)

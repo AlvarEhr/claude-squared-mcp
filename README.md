@@ -167,6 +167,15 @@ display it. See [Windows launch verification](docs/windows-hidden-spawn.md).
 | Permission enforcement | permission-mode classifier | OS sandbox (`read-only` / `workspace-write`) + the `codex-auto-review` "guardian" for escalations at `auto` |
 | Footer extras | cost in USD | `📊 plan usage` (weekly quota %), `🛡 guardian review` verdicts |
 
+**Codex plan usage (0.31).** The plan's rate-limit position belongs to the
+whole account, so the server keeps the newest figure any Codex pair reported
+(exec rollouts and the app-server's rate-limit updates) in
+`~/.claude/pairs/codex_plan.json`, with its reset time and when it was seen.
+`pair_status` and `pair_list` show it for Codex pairs, e.g. `Codex plan: 90%
+of 7-day limit, resets Dec 22 14:14, seen 2 h ago`. At 85% or above of a
+window that has not reset yet, `pair_send_async` and `pair_send` to a Codex
+pair add a warning line; the send is never blocked.
+
 **Floating vs pinned models.** A family/tier alias (`opus`, `sol`) follows whatever generation the backend currently resolves it to — a 5.6 → 5.7 bump upgrades the pair automatically. A numbered id (`claude-opus-5`, `gpt-5.6-sol`) stays pinned; you get a one-time `🆕` nudge when a newer generation of that tier is listed. Codex deprecation notices from the cache (e.g. `gpt-5.4-mini` retiring) surface the same way.
 
 **Context window for Codex.** The default window is what Codex itself uses (~258k usable tokens). `context_window="1m"` passes `model_context_window=1000000` (what the Codex app writes); the server clamps it to the model's ceiling — 828,400 usable on the 5.6 family — and the auto-compact threshold is set to 90% of that effective window (the documented 900,000 would sit above the clamp and never fire). It costs more tokens per turn. **If the pair will scour large files or whole repos, pick `1m`** — a compaction (manual or automatic) costs a full-context turn and loses detail, so the window is the budget. `pair_create` says so when a Codex pair is created with the default window.
@@ -338,7 +347,7 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_queue(name, task_id?, message?, cancel?, send_now?)` — list a pair's queued (not yet delivered) sends, replace one's text, cancel it, or steer it into the running turn now (see "Editing or cancelling queued sends")
 
 ### Inspection
-- `pair_list(cwd?, prefix?, verbose?)` — filter by cwd subtree and name prefix; purposes limited to 80 characters unless verbose
+- `pair_list(cwd?, prefix?, verbose?)` — one line per pair with its working folder (shortened; full in verbose); filter by cwd subtree (case-insensitive on Windows) and name prefix; purposes limited to 80 characters unless verbose
 - `pair_info(name)` — full details + transcript path (Claude: billing and cost too)
 - `pair_transcript(name, last_n=10)` — tail recent turns (Claude JSONL or Codex rollout)
 - `pair_status(name)` — liveness (active / slow / likely-hung; Codex: in-flight process)
@@ -811,8 +820,14 @@ exactly as on the call's `[T-N] [tool_use]` line.
 server process per pair/model.
 
 `pair_list(cwd="/repo", prefix="build-")` selects pairs at or below that path
-and matching that name prefix. Purposes are limited to 80 characters unless
-`verbose=True`. Adopted pairs without a cwd do not match a cwd filter.
+and matching that name prefix. Paths are compared resolved, and on Windows
+case-insensitively; a sibling that only shares the prefix (`/repo-wt-x` next to
+`/repo`) does not match, so `cwd="/repo-wt-x"` lists the pairs working in one
+worktree. Each line shows the pair's working folder (`~` for your home folder,
+only the last two folders when long; `verbose=True` has the full `cwd`).
+Purposes are limited to 80 characters unless `verbose=True`. Adopted pairs
+without a cwd do not match a cwd filter. When a Codex pair is listed, one more
+line shows the Codex plan usage last seen (see "Codex plan usage").
 `pair_send_async(..., cwd="/repo/worktree", extra_dirs=["/repo"])`
 applies `pair_update` semantics for either or both path arguments, then enqueues
 the send under one lock. `extra_dirs` replaces the existing list; `[]` clears it.

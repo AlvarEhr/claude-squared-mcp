@@ -32,7 +32,7 @@ from claude_squared import codex_models, codex_appserver_process
 from claude_squared.codex_appserver import AppServerAdapter, AppServerRuntime, prepare_external_writer
 from claude_squared import connectors, reports
 from claude_squared import manager_messages
-from claude_squared import completion
+from claude_squared import codex_plan, completion
 from claude_squared import self_update
 from claude_squared import claude_handoff
 from claude_squared import registry as reg_mod
@@ -3133,7 +3133,8 @@ async def pair_send(
         codex_caller = ("hint" not in notification_context or notification_context["hint"] is not None)
         guidance = notification or ("Inspect pair_status or pair_poll for any background continuation."
                                     if codex_caller else None)
-        return _fmt_send_result(final.result, tool="pair_send", notification=guidance)
+        return _with_codex_plan_warning(send_spec, _fmt_send_result(final.result, tool="pair_send",
+                                                                    notification=guidance))
 
     if final.status == "failed":
         detail = final.error or "(no error message)"
@@ -3175,8 +3176,9 @@ async def pair_send(
             f"Sync wait timed out at {rpc_hold_s}s (pair '{name}' still working "
             f"under hard_timeout={hard_str})."
         )
-    return _format_async_handle(state.task_id, framing, pair_name=name, tool="pair_send",
-                                notification=completion.arm(state, ctx, notification_context))
+    return _with_codex_plan_warning(send_spec, _format_async_handle(
+        state.task_id, framing, pair_name=name, tool="pair_send",
+        notification=completion.arm(state, ctx, notification_context)))
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False})
@@ -3327,13 +3329,13 @@ def pair_send_async(
                         raise
                     task_id, reason = None, "the running turn ended before the follow-up was delivered"
                 if task_id is not None:
-                    return _format_async_handle(task_id,
+                    return _with_codex_plan_warning(spec, _format_async_handle(task_id,
                         f"{reason}; continuing the existing task; pair_poll('{task_id}')",
                         pair_name=name, exact_task=True,
                         model_hint=_ack_model(spec, override_model),
                         notification=notification_context.get("hint") if "hint" in notification_context else (
                             "No new completion notification was armed for this steer; "
-                            "follow the original task with pair_poll."))
+                            "follow the original task with pair_poll.")))
         # The Pairs pane (v0.24) parses "Not steered: <reason>. Instead it was
         # queued as a normal send"; tests/test_steer.py pins it. By default the
         # note appears only when the pair is busy (a running or queued task on
@@ -3365,9 +3367,18 @@ def pair_send_async(
     state = async_tasks.start_task(name, message, runner, queued=True, editable=True, overrides=_override_names(
         hard_timeout_seconds=hard_timeout_seconds, override_model=override_model,
         override_effort=override_effort, override_permission_mode=override_permission_mode))
-    return _format_async_handle(state.task_id, steer_note.strip(), pair_name=name,
-                                model_hint=_ack_model(spec, override_model),
-                                notification=completion.arm(state, ctx, notification_context))
+    return _with_codex_plan_warning(spec, _format_async_handle(
+        state.task_id, steer_note.strip(), pair_name=name, model_hint=_ack_model(spec, override_model),
+        notification=completion.arm(state, ctx, notification_context)))
+
+
+def _with_codex_plan_warning(spec: PairSpec, text: str) -> str:
+    """A send's reply plus the Codex plan warning (v0.31) when the account's
+    last-seen usage is at codex_plan.WARN_AT percent or above. Never blocks."""
+    if spec.backend != "codex":
+        return text
+    warning = codex_plan.warning()
+    return f"{text}\n{warning}" if warning else text
 
 
 def _override_names(**values: Any) -> list[str]:
@@ -4012,25 +4023,77 @@ def _poll_summary(state: AsyncTaskState) -> str:
 # Inspection
 # ============================================================================
 
+_LIST_CWD_CHARS = 48
+
+
+def _path_key(path: str) -> str:
+    """A path in the form two paths are compared in: resolved where it can
+    be (a junction or symlink and its target compare equal), absolute,
+    normalized, and case-folded on Windows (os.path.normcase), with no
+    trailing separator."""
+    try:
+        resolved = str(Path(path).resolve())
+    except (OSError, RuntimeError, ValueError):
+        resolved = os.path.abspath(path)
+    key = os.path.normcase(os.path.normpath(resolved))
+    return key.rstrip("\\/") or key
+
+
+def _path_within(path: str, root_key: str) -> bool:
+    """``path`` is ``root_key``'s folder or inside it (a sibling that only
+    shares the prefix, e.g. repo-wt-x next to repo, is not)."""
+    key = _path_key(path)
+    return key == root_key or key.startswith(root_key + os.sep) or (
+        root_key.endswith(os.sep) and key.startswith(root_key))
+
+
+def _short_cwd(path: str | None) -> str:
+    """A pair's working folder for its pair_list line: ``~`` for the home
+    folder, forward slashes, and only the last two folders when it is
+    still longer than _LIST_CWD_CHARS (the full path is in verbose)."""
+    if not path:
+        return "?"
+    text = os.path.normpath(path)
+    home = os.path.normpath(os.path.expanduser("~"))
+    if os.path.normcase(text) == os.path.normcase(home):
+        text = "~"
+    elif os.path.normcase(text).startswith(os.path.normcase(home) + os.sep):
+        text = "~" + text[len(home):]
+    text = text.replace("\\", "/")
+    if len(text) > _LIST_CWD_CHARS:
+        parts = [p for p in text.split("/") if p]
+        tail = "/".join(parts[-2:])
+        text = "…/" + (tail if len(tail) <= _LIST_CWD_CHARS - 2 else "…" + tail[-(_LIST_CWD_CHARS - 3):])
+    return text
+
+
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True})
 def pair_list(verbose: bool = False, cwd: str | None = None, prefix: str | None = None) -> str:
     """List registered pairs, optionally filtered by cwd subtree and name prefix.
 
-    Default: one line per pair, purposes limited to 80 characters.
-    Pass verbose=True for the full JSON list, with the same filters.
+    Default: one line per pair — name, model, turns, last active, working
+    folder (``~`` for home, the last two folders when long) and purpose
+    (up to 80 characters).
+    Pass verbose=True for the full JSON list (full cwd), with the same filters.
+
+    ``cwd``: only pairs whose working folder is that folder or inside it,
+    e.g. ``cwd="~/code/repo-wt-feature"`` for the pairs working in one
+    worktree. Matched on resolved paths, case-insensitively on Windows; a
+    sibling folder sharing the prefix (``repo`` vs ``repo-wt-x``) does not
+    match.
     """
     reg = reg_mod.load()
-    root = Path(_normalize_path(cwd)).resolve() if cwd and _normalize_path(cwd) else None
+    root = _path_key(_normalize_path(cwd)) if cwd and _normalize_path(cwd) else None
     reg.pairs = {name: spec for name, spec in reg.pairs.items()
                  if (prefix is None or name.startswith(prefix))
-                 and (root is None or (spec.cwd is not None and Path(spec.cwd).resolve().is_relative_to(root)))}
+                 and (root is None or (spec.cwd is not None and _path_within(spec.cwd, root)))}
     if not reg.pairs:
         return "(no pairs registered)"
     if verbose:
         items = [
             PairListItem(
                 name=s.name, purpose=s.purpose, model=s.model, backend=s.backend,
-                last_active_at=s.last_active_at, turn_count=s.turn_count,
+                last_active_at=s.last_active_at, turn_count=s.turn_count, cwd=s.cwd,
             ).model_dump(mode="json")
             for s in reg.pairs.values()
         ]
@@ -4045,7 +4108,13 @@ def pair_list(verbose: bool = False, cwd: str | None = None, prefix: str | None 
             model_disp += ", API billing"  # v0.18.0: visible wherever pairs are listed
         if s.context_window == "1m":
             model_disp += " [1m]"
-        lines.append(f"  {s.name} ({model_disp}, {s.turn_count} turns, last {last}){purpose}")
+        lines.append(f"  {s.name} ({model_disp}, {s.turn_count} turns, last {last}) in "
+                     f"{_short_cwd(s.cwd)}{purpose}")
+    # v0.31: the Codex plan figure is account-wide: one line, not one per pair.
+    if any(s.backend == "codex" for s in reg.pairs.values()):
+        plan = codex_plan.summary()
+        if plan:
+            lines.append(f"  {plan} (account-wide: every Codex pair)")
     # v0.14.0: entries this process could not validate are preserved on disk
     # but unreachable — say so, or they'd look silently gone.
     for qname, why in reg_mod.quarantined().items():
@@ -7263,6 +7332,7 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
             "recent_log_lines": recent_lines,
             "persistent": spec.persistent,
             "rollout_compressed": bool(compressed),
+            "codex_plan": codex_plan.summary(),
         }, indent=2, default=str)
     lines = [f"Pair '{name}' status (codex):"]
     if warm:
@@ -7270,6 +7340,9 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
     else:
         lines.append(f"  turn process: {'running' if info else 'none'}")
     lines.append(f"  liveness: {heuristic}")
+    plan = codex_plan.summary()
+    if plan:
+        lines.append(f"  {plan} (account-wide)")
     if compressed:
         lines.append(f"  rollout: {compressed}")
     lines.extend(_activity_status_lines(name))

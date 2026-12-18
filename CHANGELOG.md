@@ -14,6 +14,15 @@ All notable changes to this project are documented here. Format follows
   `done` with `sent_now_into`, so watchers point at the joined task. Claude
   pairs and Codex app-server pairs; a refusal starts `Not sent:` and the send
   stays queued.
+- Codex plan usage is kept account-wide (last figure seen, its reset time and
+  age) and shown by `pair_status` and `pair_list` for Codex pairs. Sends to a
+  Codex pair warn at 85% or above; they are never blocked.
+- `pair_list` lines show each pair's working folder, shortened.
+
+### Fixed
+
+- `pair_list(cwd=…)` compares resolved paths case-insensitively on Windows
+  explicitly, and the tool description says how the subtree filter matches.
 
 ## [0.30.0] — 2026-12-17
 

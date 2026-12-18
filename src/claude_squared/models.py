@@ -852,6 +852,7 @@ class PairListItem(BaseModel):
     backend: Backend
     last_active_at: datetime
     turn_count: int
+    cwd: str | None = None  # v0.31
 
 
 class PairInfo(PairSpec):
