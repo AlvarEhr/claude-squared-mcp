@@ -34,7 +34,14 @@ export type ConvItem = {
   // past 3, how many in all.
   continued?: string[]; continued_count?: number;
   to?: string; tag?: string; label?: string;
+  // Reader 0.5.0: `text` is main.log's preview, cut at the log's cap (a send's 300
+  // characters, a [text] line's 400, a steer's 2000); the full text is read when the
+  // item opens, from `ref`'s task record (the turn's 8-char task) or the transcript.
+  more?: boolean; ref?: string | null;
 }
+// An older conversation item's full text, read when it opens, by "pair|item key".
+// `text` null with a `note`: only the preview exists (`retry`: the read itself failed).
+export type FullView = { loading: boolean; text?: string | null; note?: string | null; retry?: boolean }
 export type ConvFilter = 'all' | 'messages'
 // A card's Details sections the person opened or closed; absent = the default.
 export type SectionsView = { conversation?: boolean; tools?: boolean; subagents?: boolean }
@@ -83,6 +90,8 @@ export type ControlView = {
   // save or cancel is in flight.
   editing?: { task: string; foreign?: boolean } | null;
   loadingEdit?: string | null; queueArmed?: string | null; queueBusy?: string | null;
+  // 0.5.0: the queued send whose Send now is in flight.
+  sendingNow?: string | null;
 }
 
 declare module 'claude-code' {
@@ -90,6 +99,7 @@ declare module 'claude-code' {
     'pairs-pane': { view: PairsView; all: boolean; expanded: string[]; idle: boolean;
       replies: string[]; logs: string[]; transcript: Shaped<TranscriptView | null>;
       entry: EntryView | null; focus: Record<string, number>; controls: Record<string, ControlView>;
-      conv: Record<string, ConvFilter>; sections: Record<string, SectionsView>; items: Record<string, string[]> }
+      conv: Record<string, ConvFilter>; sections: Record<string, SectionsView>; items: Record<string, string[]>;
+      fulls: Record<string, FullView> }
   }
 }
