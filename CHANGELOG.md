@@ -4,6 +4,43 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `pair_queue(name, task_id, send_now=True)` steers a queued send into the
+  running turn now, as `pair_send_async(steer=True)` would. The reply starts
+  `Sent now:` and names the running task it joined; the queued task ends
+  `done` with `sent_now_into`, so watchers point at the joined task. Claude
+  pairs and Codex app-server pairs; a refusal starts `Not sent:` and the send
+  stays queued.
+- Codex plan usage is kept account-wide (last figure seen, its reset time and
+  age) and shown by `pair_status` and `pair_list` for Codex pairs. Sends to a
+  Codex pair warn at 85% or above; they are never blocked.
+- `pair_list` lines show each pair's working folder, shortened.
+
+### Changed
+
+- Codex commands the sandbox blocked with an OS permission error read
+  "sandbox blocked a write to <path>" with a hint (`extra_dirs`, or why it
+  won't help for `.git`) instead of "retry needs the USER's explicit
+  authorization", in `pair_poll`, `pair_status`, `wait.py`, the auto-watch
+  notice and the Codex completion callback. Approval and guardian denials
+  keep that wording.
+- Finish notices (auto-watch hook, `wait.py`, Codex completion callback)
+  quote the final reply's `<summary>` block in full, else its first ~600
+  characters (was one ~120-character line; the callback quoted nothing). The
+  hook notice starts with a line saying it is a finish notice, not an error,
+  since Claude Code labels every async hook's output "Stop hook blocking
+  error".
+- When a notice lists several report files, the one holding the final answer
+  reads `Report (final): …`.
+
+### Fixed
+
+- `pair_list(cwd=…)` compares resolved paths case-insensitively on Windows
+  explicitly, and the tool description says how the subtree filter matches.
+
 ## [0.30.0] — 2026-12-17
 
 ### Added

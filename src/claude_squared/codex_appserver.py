@@ -15,7 +15,7 @@ import uuid
 import threading
 import time
 
-from claude_squared import activity, async_tasks, runtime, codex_appserver_writer, codex_appserver_evidence as evidence
+from claude_squared import activity, async_tasks, codex_plan, runtime, codex_appserver_writer, codex_appserver_evidence as evidence
 from claude_squared.adapters import codex as cx
 from claude_squared.codex_appserver_config import build_config, initialize_params, open_thread, turn_policy, validate_layers, validate_settings
 from claude_squared.codex_appserver_events import Turn, DECLINE, quota_text
@@ -216,6 +216,9 @@ class AppServerRuntime:
             return
         if method == "account/rateLimits/updated":
             self.quota = quota_text(params.get("rateLimits") or {}) or self.quota
+            # v0.31: the account-wide figure pair_status/pair_list show (one
+            # small file write, skipped while the figure is unchanged).
+            codex_plan.record(params.get("rateLimits"), camel=True)
             return
         if method == "thread/settings/updated":
             self._settings_updated(params)

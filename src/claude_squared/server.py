@@ -32,7 +32,7 @@ from claude_squared import codex_models, codex_appserver_process
 from claude_squared.codex_appserver import AppServerAdapter, AppServerRuntime, prepare_external_writer
 from claude_squared import connectors, reports
 from claude_squared import manager_messages
-from claude_squared import completion
+from claude_squared import codex_plan, completion
 from claude_squared import self_update
 from claude_squared import claude_handoff
 from claude_squared import registry as reg_mod
@@ -404,6 +404,27 @@ def _denial_brief(denials: list, *, limit: int = 5, width: int = 80,
             activity_mod.denial_lines(items, limit=limit, width=width, reason_width=reason_width)]
 
 
+def _denial_block(denials: list, auth_header: "Callable[[int], str]", sandbox_where: str = "",
+                  indent: str = "") -> list[str]:
+    """The denied calls of a result, in two groups (v0.31): those whose
+    retry needs the user's authorization (``auth_header(count)`` heads
+    them) and the Codex sandbox's blocks — an OS permission error on a
+    write, which no authorization lets through: "⛔ <where>the Codex
+    sandbox blocked N write(s) … — <hint>" with "sandbox blocked a write
+    to <path>" per call. Shared by pair_send/pair_poll, the continuation
+    lines and pair_status; wait.py and the hook split the same way."""
+    items = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in denials or []]
+    auth, sandbox = activity_mod.split_denials(items)
+    out: list[str] = []
+    if auth:
+        out.append(indent + auth_header(len(auth)))
+        out.extend(indent + line for line in _denial_brief(auth))
+    if sandbox:
+        out.append(f"{indent}⛔ {sandbox_where}{activity_mod.sandbox_denial_header(sandbox)}:")
+        out.extend(indent + line for line in _denial_brief(sandbox))
+    return out
+
+
 def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str | None = None,
                      *, verbose: bool = False) -> str:
     # Visual separator so the agent can clearly see where the pair's response
@@ -563,9 +584,9 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
     if ctx and ctx.warning:
         lines.append(f"⚠ {ctx.warning}")
     if r.permission_denials and not verbose:
-        lines.append(f"⛔ PAIR HANDOFF: {len(r.permission_denials)} blocked action(s); retry needs the USER's "
-                     f"explicit authorization; pair_poll('{r.name}', verbose=True) for detail:")
-        lines.extend(_denial_brief(r.permission_denials))
+        lines.extend(_denial_block(r.permission_denials, lambda n: (
+            f"⛔ PAIR HANDOFF: {n} blocked action(s); retry needs the USER's explicit authorization; "
+            f"pair_poll('{r.name}', verbose=True) for detail:")))
     if r.permission_denials and verbose:
         from collections import Counter
         counts = Counter(d.tool_name for d in r.permission_denials)
@@ -592,7 +613,11 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
         guardian = [t for t in counts if t == "guardian-review"]
         # v0.19: Codex refused these BEFORE running them (approval never).
         policy = [t for t in counts if t in _CODEX_POLICY_REFUSALS]
-        permissionish = [t for t in counts if t not in HEADLESS_INCOMPATIBLE_TOOLS and t != "guardian-review"
+        # v0.31: the OS refused these inside the Codex sandbox; not approvals.
+        dumped = [d.model_dump(mode="json") for d in r.permission_denials]
+        sandboxed = [d for d in dumped if activity_mod.denial_is_sandbox(d)]
+        others = Counter(d["tool_name"] for d in dumped if not activity_mod.denial_is_sandbox(d))
+        permissionish = [t for t in others if t not in HEADLESS_INCOMPATIBLE_TOOLS and t != "guardian-review"
                          and t not in _CODEX_POLICY_REFUSALS]
 
         lines.append(
@@ -637,6 +662,15 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
                 f"     Remedies: ask the pair to rephrase (plain `Remove-Item` without -Force works); "
                 f"or, with the user's OK, pair_update('{r.name}', permission_mode='auto') so escalations "
                 f"go to Codex's auto-reviewer; or make the commit yourself."
+            )
+        if sandboxed:
+            lines.append(
+                f"\n   • sandbox: {activity_mod.sandbox_denial_header(sandboxed)}. The command failed on a "
+                f"file the OS refused inside the sandbox; no authorization or approval would let it "
+                f"through, so this is not a call to ask the user about. Widen what the sandbox may write: "
+                f"pair_update('{r.name}', extra_dirs=[...]) for a folder outside the pair's writable "
+                f"ones (a protected .git/.codex/.agents folder needs permission_mode='auto', where the "
+                f"pair can ask to run the command outside the sandbox, or do that step yourself)."
             )
         if permissionish:
             denied_p = ", ".join(permissionish)
@@ -3102,12 +3136,20 @@ async def pair_send(
         on_event=progress_cb,
     )
 
-    state = async_tasks.start_task(name, message, runner, queued=True, editable=True)
+    state = async_tasks.start_task(name, message, runner, queued=True, editable=True, overrides=_override_names(
+        hard_timeout_seconds=hard_timeout_seconds, override_model=override_model,
+        override_effort=override_effort, override_permission_mode=override_permission_mode))
     final = async_tasks.wait_for_task(state.task_id, timeout_s=float(rpc_hold_s))
 
     if final is None:
         # Should be impossible — we just created the task
         raise PairError(f"Internal: task {state.task_id} disappeared after creation.")
+
+    if final.status == "done" and final.sent_now_into:
+        # v0.31: pair_queue(send_now=True) delivered it into the running turn.
+        return (f"pair_send to '{name}' was sent now as a steer into running task {final.sent_now_into} "
+                f"(pair_queue, task {state.task_id}); its reply arrives on that task: "
+                f"pair_poll('{final.sent_now_into}').")
 
     if final.status == "done" and final.result is not None:
         # A placeholder is an inline reply, but background work has not ended.
@@ -3125,7 +3167,8 @@ async def pair_send(
         codex_caller = ("hint" not in notification_context or notification_context["hint"] is not None)
         guidance = notification or ("Inspect pair_status or pair_poll for any background continuation."
                                     if codex_caller else None)
-        return _fmt_send_result(final.result, tool="pair_send", notification=guidance)
+        return _with_codex_plan_warning(send_spec, _fmt_send_result(final.result, tool="pair_send",
+                                                                    notification=guidance))
 
     if final.status == "failed":
         detail = final.error or "(no error message)"
@@ -3167,8 +3210,9 @@ async def pair_send(
             f"Sync wait timed out at {rpc_hold_s}s (pair '{name}' still working "
             f"under hard_timeout={hard_str})."
         )
-    return _format_async_handle(state.task_id, framing, pair_name=name, tool="pair_send",
-                                notification=completion.arm(state, ctx, notification_context))
+    return _with_codex_plan_warning(send_spec, _format_async_handle(
+        state.task_id, framing, pair_name=name, tool="pair_send",
+        notification=completion.arm(state, ctx, notification_context)))
 
 
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False})
@@ -3261,6 +3305,10 @@ def pair_send_async(
     arriving as a ``<cross-session-message>``. Only on a send that is queued,
     never on a follow-up written into a running turn.
     Off: pair_settings_set(manager_messages=False).
+
+    Codex pairs: the reply warns when the account's last-seen plan usage is
+    at 85% or more of a limit (it never blocks). A queued send can be steered
+    into the running turn later with pair_queue(name, task_id, send_now=True).
     """
     if cwd is not None or extra_dirs is not None:
         if steer is True:
@@ -3319,13 +3367,13 @@ def pair_send_async(
                         raise
                     task_id, reason = None, "the running turn ended before the follow-up was delivered"
                 if task_id is not None:
-                    return _format_async_handle(task_id,
+                    return _with_codex_plan_warning(spec, _format_async_handle(task_id,
                         f"{reason}; continuing the existing task; pair_poll('{task_id}')",
                         pair_name=name, exact_task=True,
                         model_hint=_ack_model(spec, override_model),
                         notification=notification_context.get("hint") if "hint" in notification_context else (
                             "No new completion notification was armed for this steer; "
-                            "follow the original task with pair_poll."))
+                            "follow the original task with pair_poll.")))
         # The Pairs pane (v0.24) parses "Not steered: <reason>. Instead it was
         # queued as a normal send"; tests/test_steer.py pins it. By default the
         # note appears only when the pair is busy (a running or queued task on
@@ -3354,10 +3402,27 @@ def pair_send_async(
         # so it carries the manager note like any other.
         manager_note=True,
     )
-    state = async_tasks.start_task(name, message, runner, queued=True, editable=True)
-    return _format_async_handle(state.task_id, steer_note.strip(), pair_name=name,
-                                model_hint=_ack_model(spec, override_model),
-                                notification=completion.arm(state, ctx, notification_context))
+    state = async_tasks.start_task(name, message, runner, queued=True, editable=True, overrides=_override_names(
+        hard_timeout_seconds=hard_timeout_seconds, override_model=override_model,
+        override_effort=override_effort, override_permission_mode=override_permission_mode))
+    return _with_codex_plan_warning(spec, _format_async_handle(
+        state.task_id, steer_note.strip(), pair_name=name, model_hint=_ack_model(spec, override_model),
+        notification=completion.arm(state, ctx, notification_context)))
+
+
+def _with_codex_plan_warning(spec: PairSpec, text: str) -> str:
+    """A send's reply plus the Codex plan warning (v0.31) when the account's
+    last-seen usage is at codex_plan.WARN_AT percent or above. Never blocks."""
+    if spec.backend != "codex":
+        return text
+    warning = codex_plan.warning()
+    return f"{text}\n{warning}" if warning else text
+
+
+def _override_names(**values: Any) -> list[str]:
+    """The per-call options a send passes (pair_queue's send_now refuses
+    them: a steer joins the running turn on its terms)."""
+    return [key for key, value in values.items() if value is not None]
 
 
 def _live_queued(running: dict[str, bool]) -> list[str]:
@@ -3457,7 +3522,8 @@ def _drop_absent_link_fields(data: dict) -> dict:
     when they are unset — most tasks — so verbose output gains no nulls.
     pair_queue's fields likewise."""
     for key in ("woken_by", "continues_task", "queue_editable", "original_message", "message_edits",
-                "cancelled_at", "continuation_index", "codex_runtime"):
+                "cancelled_at", "continuation_index", "codex_runtime", "send_overrides",
+                "sent_now_into", "sent_now_at"):
         if data.get(key) is None:
             data.pop(key, None)
     result = data.get("result")
@@ -3558,10 +3624,9 @@ def _continuation_lines(state: AsyncTaskState, outcome: dict,
                     f"{_turn_range(t)} ━━━")
         body.append(excerpt(text) if excerpt else text)
     denied = [d for t in turns for d in t.get("denials") or []]
-    if denied:
-        body.append(f"⛔ PAIR HANDOFF: {len(denied)} blocked action(s) in the self-woken turns; retry "
-                    f"needs the USER's explicit authorization:")
-        body.extend(_denial_brief(denied))
+    body.extend(_denial_block(denied, lambda n: (
+        f"⛔ PAIR HANDOFF: {n} blocked action(s) in the self-woken turns; retry needs the USER's "
+        f"explicit authorization:"), "in the self-woken turns, "))
     still = (f" This chain still has background work out; wait.py {state.pair_name} follows it."
              if more else "")
     if outcome.get("report_in_send"):
@@ -3824,7 +3889,11 @@ def pair_poll(
         # CompactResult; pair_send / pair_send_async with a SendResult. Pick
         # the matching formatter via isinstance — Pydantic smart-union has
         # already disambiguated them by unique-field signature during load.
-        if state.result is None:
+        if state.sent_now_into:
+            headline = (f"sent now: pair_queue(send_now=True) delivered this queued send as a steer into "
+                        f"running task {state.sent_now_into} at {_local_clock(state.sent_now_at)}; its reply "
+                        f"arrives on that task: pair_poll('{state.sent_now_into}')")
+        elif state.result is None:
             headline = "done (no result captured)"
         elif isinstance(state.result, CompactResult):
             headline = _fmt_compact_result(state.result)
@@ -3991,25 +4060,77 @@ def _poll_summary(state: AsyncTaskState) -> str:
 # Inspection
 # ============================================================================
 
+_LIST_CWD_CHARS = 48
+
+
+def _path_key(path: str) -> str:
+    """A path in the form two paths are compared in: resolved where it can
+    be (a junction or symlink and its target compare equal), absolute,
+    normalized, and case-folded on Windows (os.path.normcase), with no
+    trailing separator."""
+    try:
+        resolved = str(Path(path).resolve())
+    except (OSError, RuntimeError, ValueError):
+        resolved = os.path.abspath(path)
+    key = os.path.normcase(os.path.normpath(resolved))
+    return key.rstrip("\\/") or key
+
+
+def _path_within(path: str, root_key: str) -> bool:
+    """``path`` is ``root_key``'s folder or inside it (a sibling that only
+    shares the prefix, e.g. repo-wt-x next to repo, is not)."""
+    key = _path_key(path)
+    return key == root_key or key.startswith(root_key + os.sep) or (
+        root_key.endswith(os.sep) and key.startswith(root_key))
+
+
+def _short_cwd(path: str | None) -> str:
+    """A pair's working folder for its pair_list line: ``~`` for the home
+    folder, forward slashes, and only the last two folders when it is
+    still longer than _LIST_CWD_CHARS (the full path is in verbose)."""
+    if not path:
+        return "?"
+    text = os.path.normpath(path)
+    home = os.path.normpath(os.path.expanduser("~"))
+    if os.path.normcase(text) == os.path.normcase(home):
+        text = "~"
+    elif os.path.normcase(text).startswith(os.path.normcase(home) + os.sep):
+        text = "~" + text[len(home):]
+    text = text.replace("\\", "/")
+    if len(text) > _LIST_CWD_CHARS:
+        parts = [p for p in text.split("/") if p]
+        tail = "/".join(parts[-2:])
+        text = "…/" + (tail if len(tail) <= _LIST_CWD_CHARS - 2 else "…" + tail[-(_LIST_CWD_CHARS - 3):])
+    return text
+
+
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True})
 def pair_list(verbose: bool = False, cwd: str | None = None, prefix: str | None = None) -> str:
     """List registered pairs, optionally filtered by cwd subtree and name prefix.
 
-    Default: one line per pair, purposes limited to 80 characters.
-    Pass verbose=True for the full JSON list, with the same filters.
+    Default: one line per pair — name, model, turns, last active, working
+    folder (``~`` for home, the last two folders when long) and purpose
+    (up to 80 characters).
+    Pass verbose=True for the full JSON list (full cwd), with the same filters.
+
+    ``cwd``: only pairs whose working folder is that folder or inside it,
+    e.g. ``cwd="~/code/repo-wt-feature"`` for the pairs working in one
+    worktree. Matched on resolved paths, case-insensitively on Windows; a
+    sibling folder sharing the prefix (``repo`` vs ``repo-wt-x``) does not
+    match.
     """
     reg = reg_mod.load()
-    root = Path(_normalize_path(cwd)).resolve() if cwd and _normalize_path(cwd) else None
+    root = _path_key(_normalize_path(cwd)) if cwd and _normalize_path(cwd) else None
     reg.pairs = {name: spec for name, spec in reg.pairs.items()
                  if (prefix is None or name.startswith(prefix))
-                 and (root is None or (spec.cwd is not None and Path(spec.cwd).resolve().is_relative_to(root)))}
+                 and (root is None or (spec.cwd is not None and _path_within(spec.cwd, root)))}
     if not reg.pairs:
         return "(no pairs registered)"
     if verbose:
         items = [
             PairListItem(
                 name=s.name, purpose=s.purpose, model=s.model, backend=s.backend,
-                last_active_at=s.last_active_at, turn_count=s.turn_count,
+                last_active_at=s.last_active_at, turn_count=s.turn_count, cwd=s.cwd,
             ).model_dump(mode="json")
             for s in reg.pairs.values()
         ]
@@ -4024,7 +4145,13 @@ def pair_list(verbose: bool = False, cwd: str | None = None, prefix: str | None 
             model_disp += ", API billing"  # v0.18.0: visible wherever pairs are listed
         if s.context_window == "1m":
             model_disp += " [1m]"
-        lines.append(f"  {s.name} ({model_disp}, {s.turn_count} turns, last {last}){purpose}")
+        lines.append(f"  {s.name} ({model_disp}, {s.turn_count} turns, last {last}) in "
+                     f"{_short_cwd(s.cwd)}{purpose}")
+    # v0.31: the Codex plan figure is account-wide: one line, not one per pair.
+    if any(s.backend == "codex" for s in reg.pairs.values()):
+        plan = codex_plan.summary()
+        if plan:
+            lines.append(f"  {plan} (account-wide: every Codex pair)")
     # v0.14.0: entries this process could not validate are preserved on disk
     # but unreachable — say so, or they'd look silently gone.
     for qname, why in reg_mod.quarantined().items():
@@ -6340,7 +6467,8 @@ def _queue_listing(name: str) -> str:
         lines.append(f"- {state.task_id} | age {_queue_age(state.started_at)} | owner {owner} | "
                      f"{editable} | edits {len(state.message_edits or [])} | {preview}")
     lines.append(f"Edit: pair_queue('{name}', task_id, message='...'). "
-                 f"Cancel: pair_queue('{name}', task_id, cancel=True).")
+                 f"Cancel: pair_queue('{name}', task_id, cancel=True). "
+                 f"Steer into the running turn now: pair_queue('{name}', task_id, send_now=True).")
     return "\n".join(lines)
 
 
@@ -6370,14 +6498,111 @@ def _refuse_queue_change(name: str, tid: str, state: AsyncTaskState | None) -> N
                         "delivered and will read NOT DELIVERED. Send it again instead.")
 
 
+def _send_now_target(spec: PairSpec) -> tuple[Any, str | None]:
+    """(runtime, None) when this MCP server holds a runtime that can take a
+    steer for the pair, else (None, why not). The same gates as
+    pair_send_async's steer; the runtime itself still refuses a pair that
+    is idle or in a turn that can't be steered."""
+    rt = runtime_mod.registry().get_or_none(spec.name)
+    appserver = isinstance(rt, AppServerRuntime)
+    if (spec.backend == "codex" and _codex_runtime(spec) == "exec"
+            and not (appserver and rt.active_task_ids())):
+        return None, ("Codex exec pairs can't be steered (only the app-server runtime can: "
+                      "backend_options.runtime='appserver')")
+    if (rt is None or rt.spec.session_id != spec.session_id
+            or not (spec.backend == "claude" or appserver)):
+        return None, ("this MCP server isn't running a turn for the pair: it is idle here, or another "
+                      "session's MCP server runs it (send_now from that session)")
+    return rt, None
+
+
+def _send_queued_now(name: str, tid: str, found: bool) -> str:
+    """pair_queue(send_now=True): steer queued send ``tid`` into the running
+    turn, exactly as pair_send_async(steer=True) would, and close its task.
+
+    The steer is written under the control lock, the one promotion takes
+    (``mark_task_executing``) and every pair_queue change takes: the send
+    is either still queued when it is written — then its record reads done
+    (``sent_now_into``) before anything can promote it, and the promotion
+    that follows finds it terminal — or it was promoted first and is
+    refused as already delivered. Never both. The lock order allows it:
+    control -> _input_lock -> _scope_lock, and steer() takes no pair or
+    promote lock (it never waits on an acknowledgement under stdin; the
+    app-server waits up to 10 s for turn/steer's reply)."""
+    spec = reg_mod.get_pair(name)
+
+    def refuse(why: str, queued: bool = True) -> str:
+        return f"Not sent: {why}" + (f" Queued send {tid} stays queued." if queued else "")
+
+    rt, why = _send_now_target(spec)
+    if why:
+        return refuse(why[0].upper() + why[1:] + ".")
+    lock = async_tasks.control_lock(name)
+    try:
+        lock.acquire(timeout=_QUEUE_LOCK_TIMEOUT_S)
+    except FileLockTimeout:
+        return refuse(f"pair '{name}' is busy: a stop or a delivery holds its queue lock. Try again.")
+    try:
+        state = async_tasks.load_task(tid) if found else None
+        try:
+            _refuse_queue_change(name, tid, state)
+        except PairError as exc:
+            return refuse(str(exc), queued=False)
+        if state.send_overrides is None:
+            return refuse(f"task {tid} was queued by an MCP server from before send_now (pid "
+                          f"{state.owner_pid}), which would not keep the outcome; restart that server, or "
+                          f"cancel it and use pair_send_async.")
+        if state.send_overrides:
+            return refuse(f"task {tid} was queued with {', '.join(state.send_overrides)}, which a steer "
+                          f"into the running turn cannot keep; it runs as its own turn.")
+        if not state.message.strip():
+            return refuse("the queued message is empty; a steer needs text.")
+        try:
+            joined, reason = rt.steer(state.message)
+        except runtime_mod.SteerNotDelivered:
+            joined, reason = None, "the running turn ended before it could be delivered"
+        except CLIError as exc:
+            # A write that may have partly reached the pair: withdraw the
+            # queued send so it can't be delivered twice (pair_send_async
+            # raises here for the same reason).
+            try:
+                async_tasks.withdraw_queued_task(state, datetime.utcnow(), async_tasks.SEND_NOW_UNCERTAIN)
+                withdrawn = f"Queued send {tid} was withdrawn so it can't be delivered twice"
+            except (OSError, ValueError) as save_exc:
+                withdrawn = (f"Queued send {tid} could not be withdrawn ({save_exc}): it may also be "
+                             f"delivered as its own turn — cancel it with pair_queue('{name}', '{tid}', "
+                             f"cancel=True)")
+            runtime_mod.append_main_log_line(name, runtime_mod.queue_cancel_log_line(tid))
+            raise PairError(f"Delivery uncertain: {exc}. {withdrawn}; check pair_log('{name}') before "
+                            "resending.") from exc
+        if joined is None:
+            return refuse(f"{reason}.")
+        now = datetime.utcnow()
+        try:
+            async_tasks.send_queued_now(state, joined, now)
+            closed = f"its task reads done (sent now into {joined}), so no watcher waits on it"
+        except (OSError, ValueError) as exc:
+            # The steer is written; only the record is behind. Its worker
+            # was stopped anyway (local flag, cancel file), so the text is
+            # not delivered again; the record may read stopped.
+            closed = (f"but its task record could not be updated ({exc}); its worker was stopped, so it "
+                      f"won't be delivered again")
+        runtime_mod.append_main_log_line(name, runtime_mod.queue_send_now_log_line(tid, joined))
+    finally:
+        lock.release()
+    return (f"Sent now: queued send {tid} joined running task {joined} as a steer ({reason}). Its reply "
+            f"arrives on that task: pair_poll('{joined}'); {closed}.")
+
+
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False})
 def pair_queue(
     name: str,
     task_id: str | None = None,
     message: str | None = None,
     cancel: bool = False,
+    send_now: bool = False,
 ) -> str:
-    """List, edit or cancel a pair's queued sends: those not yet delivered.
+    """List, edit, cancel or send now (``send_now``) a pair's queued sends: those not yet delivered.
 
     A send queues while the pair is busy (its turn, another send, a
     compaction) and is delivered when it takes the pair's lock.
@@ -6391,26 +6616,40 @@ def pair_queue(
     - ``pair_queue(name, task_id, cancel=True)``: drop it. Its task ends
       ``stopped`` with error "cancelled while queued" and is never delivered;
       wait.py and the auto-watch hook report it like any stop.
+    - ``pair_queue(name, task_id, send_now=True)``: take it out of the queue
+      and steer it into the running turn now, as
+      ``pair_send_async(steer=True)`` would (long foreground calls are moved
+      to the background the same way). Claude pairs and Codex app-server
+      pairs. The reply starts ``Sent now:`` and names the running task it
+      joined, whose reply carries the answer; the queued task reads done
+      (``sent_now_into``), so wait.py, the hook and pair_poll don't wait on
+      it. A refusal starts ``Not sent:`` with the reason and leaves the send
+      queued: Codex exec pairs, no steerable turn running in this MCP
+      server (idle, self-woken, first turn after a start, being stopped,
+      another session's server), a send queued with per-call overrides or
+      by a server from before send_now, or the turn ending just then.
 
     ``task_id`` takes a full id or a unique prefix. Works for Claude and
     Codex pairs, and for a send queued by another MCP server (its owner
-    reads the change when the send reaches the lock). Each edit or cancel
-    adds one main.log line (``[queue-edit <task>] <preview>`` /
-    ``[queue-cancel <task>]``).
+    reads the change when the send reaches the lock). Each edit, cancel or
+    send-now adds one main.log line (``[queue-edit <task>] <preview>`` /
+    ``[queue-cancel <task>]`` / ``[queue-send-now <task> -> <joined>]``).
 
     Refused: once the send has been delivered (to add to the running turn
     use ``pair_send_async``, which joins it by default), a steer (it has no
     task of its own), compactions and self-woken turns, a send whose MCP
-    server has exited, an empty message, and message with cancel.
+    server has exited, an empty message, and more than one of message,
+    cancel and send_now.
     """
     spec = reg_mod.get_pair(name)
-    if message is not None and cancel:
-        raise PairError("Pass message (to replace the text) or cancel=True (to drop the send), not both.")
+    if sum((message is not None, bool(cancel), bool(send_now))) > 1:
+        raise PairError("Pass one of message (to replace the text), cancel=True (to drop the send) or "
+                        "send_now=True (to steer it into the running turn).")
     if task_id is None:
-        if message is not None or cancel:
+        if message is not None or cancel or send_now:
             raise PairError("Pass the queued send's task_id; pair_queue(name) lists them.")
         return _queue_listing(spec.name)
-    if message is None and not cancel:
+    if message is None and not cancel and not send_now:
         raise PairError("Pass message='...' to replace the queued send's text or cancel=True to drop it; "
                         "pair_queue(name) lists the queue.")
     if message is not None:
@@ -6424,6 +6663,8 @@ def pair_queue(
         raise PairError(f"Task ID prefix '{task_id}' is ambiguous; matches {len(candidates)} tasks: "
                         f"{', '.join(c[:12] for c in candidates[:5])}. Provide more characters.")
     tid = candidates[0] if candidates else task_id
+    if send_now:
+        return _send_queued_now(spec.name, tid, bool(candidates))
     # The control lock alone: promotion re-reads the record under it, so an
     # edit lands wholly before delivery or is refused after it. Never the
     # pair lock (the send being edited holds it while a turn runs) and
@@ -6751,6 +6992,12 @@ def pair_status(name: str, last_n_log: int = 5, verbose: bool = False) -> str:
       is no pair_send behind it. ``pair_poll(name, wait_seconds=N)`` or the
       wait.py watcher waits for it like any other task.
 
+    Also lists the calls denied in the latest task: those whose retry needs
+    the user's authorization, and apart from them the Codex sandbox's blocks
+    ("sandbox blocked a write to <path>", with a hint: extra_dirs, or why it
+    won't help). Codex pairs show the account's last-seen plan usage
+    ("Codex plan: 90% of 7-day limit, resets …, seen 2 h ago").
+
     Args:
         name: Pair to inspect.
         last_n_log: How many recent main.log lines to include. Default 5.
@@ -7047,9 +7294,9 @@ def _denied_status_lines(name: str) -> list[str]:
     label, denials = _latest_denials(name)
     if not denials:
         return []
-    return ([f"  ⛔ {len(denials)} blocked action(s) in the {label}; retry needs the USER's "
-             f"explicit authorization:"]
-            + ["  " + line for line in _denial_brief(denials)])
+    return _denial_block(denials, lambda n: (
+        f"⛔ {n} blocked action(s) in the {label}; retry needs the USER's explicit authorization:"),
+        f"in the {label}, ", indent="  ")
 
 
 def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
@@ -7128,6 +7375,7 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
             "recent_log_lines": recent_lines,
             "persistent": spec.persistent,
             "rollout_compressed": bool(compressed),
+            "codex_plan": codex_plan.summary(),
         }, indent=2, default=str)
     lines = [f"Pair '{name}' status (codex):"]
     if warm:
@@ -7135,6 +7383,9 @@ def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:
     else:
         lines.append(f"  turn process: {'running' if info else 'none'}")
     lines.append(f"  liveness: {heuristic}")
+    plan = codex_plan.summary()
+    if plan:
+        lines.append(f"  {plan} (account-wide)")
     if compressed:
         lines.append(f"  rollout: {compressed}")
     lines.extend(_activity_status_lines(name))

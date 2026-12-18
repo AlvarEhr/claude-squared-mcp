@@ -517,6 +517,14 @@ def queue_cancel_log_line(task_id: str) -> str:
     return f"[{datetime.now().strftime('%H:%M:%S')}] [queue-cancel {task_id}]"
 
 
+def queue_send_now_log_line(task_id: str, joined: str) -> str:
+    """``[HH:MM:SS] [queue-send-now <task_id> -> <joined>]`` (v0.31):
+    pair_queue sent a queued send now as a steer into the running task
+    ``joined``; the steer's own line follows the usual ``[steer]`` form,
+    and the queued send never gets a ``[send]`` line."""
+    return f"[{datetime.now().strftime('%H:%M:%S')}] [queue-send-now {task_id} -> {joined}]"
+
+
 SEND_FAILED_REASON_CHARS = 200
 
 

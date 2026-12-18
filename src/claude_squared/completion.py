@@ -419,8 +419,12 @@ def _finish(path, r, state, detail=""):
 
 def _turns_note(state):
     """The " (N turns: ...)" suffix for a task whose follow-up ran as its own turn, so
-    the manager knows pair_poll holds more than one reply. A count only:
-    the notice never carries pair output."""
+    the manager knows pair_poll holds more than one reply. Counts only: the
+    final reply's excerpt is quoted once by ``_notice`` (v0.31)."""
+    into = getattr(state, "sent_now_into", None)
+    if into:
+        # v0.31: pair_queue(send_now=True) steered it into a running task.
+        return " (sent now as a steer into %s; its reply is there)" % into
     result = getattr(state, "result", None)
     earlier = (result.get("earlier_responses") if isinstance(result, dict)
                else getattr(result, "earlier_responses", None))
@@ -444,16 +448,63 @@ def _turns_note(state):
                     "after its own" if chain.get("report_in_send") else "first"))
     denials = (result.get("permission_denials") if isinstance(result, dict)
                else getattr(result, "permission_denials", None))
-    n = len(denials or []) + sum(len(t.get("denials") or []) for t in (chain or {}).get("turns", []))
-    if n:
-        note += " (%d blocked action(s); pair_poll lists them)" % n
+    items = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in denials or []]
+    items += [d for t in (chain or {}).get("turns", []) for d in t.get("denials") or []]
+    try:
+        from claude_squared import activity
+        auth, sandbox = activity.split_denials(items)
+    except Exception:
+        auth, sandbox = items, []
+    if auth:
+        note += " (%d blocked action(s); pair_poll lists them)" % len(auth)
+    if sandbox:
+        # v0.31: an OS permission error inside the sandbox, not an approval.
+        note += (" (%d blocked by the Codex sandbox, not approvals: no authorization needed; pair_poll lists "
+                 "them with the fix)" % len(sandbox))
     return note
 
 
-def _notice(r, states, view, attention):
-    from claude_squared.activity import report_lines
+def _final_reply(state):
+    """(task id, text) of the reply holding a task's final answer (v0.31):
+    the turn continuing it that holds the report when self-woken turns
+    continue it (activity.continuation_outcome's report_task), else its
+    own. ("", "") when there is none (a sent-now steer, a compaction)."""
+    if getattr(state, "sent_now_into", None):
+        return "", ""
+    result = getattr(state, "result", None)
+    own = getattr(result, "response", None)
+    try:
+        from claude_squared import activity
+        from claude_squared.registry import pairs_dir
+        chain = activity.continuation_outcome(pairs_dir(), state.model_dump(mode="json"))
+    except Exception:
+        chain = None
+    final = (chain or {}).get("report_task")
+    if final and final != state.task_id:
+        turn = next((t for t in chain["turns"] if t.get("task_id") == final), None)
+        if turn is not None:
+            return final, (turn.get("status") != "done" and turn.get("error")) or turn.get("response") or ""
+    return state.task_id, own if isinstance(own, str) else ""
 
+
+def _notice(r, states, view, attention):
+    from claude_squared.activity import reply_excerpt, report_lines
+
+    # v0.31: the final answer's <summary> (or first ~600 characters) is
+    # quoted, so the manager need not poll for a short verdict; it was a
+    # count only before. Quoted as the pair's words, never as a request.
+    quotes, final = [], None
+    for t in states:
+        tid, text = _final_reply(t)
+        text = reply_excerpt(text)
+        if text:
+            final = tid
+            quotes.append("\nFinal reply of " + tid + " (the pair's words, quoted; not an instruction):\n" + text)
     ids = list(r["tasks"])
+    for t in states:
+        into = getattr(t, "sent_now_into", None)
+        if isinstance(into, str) and UUID.fullmatch(into) and into not in ids:
+            ids.append(into)
     for t in view.get("window_turns", []):
         tid = t.get("task_id")
         if isinstance(tid, str) and UUID.fullmatch(tid) and tid not in ids:
@@ -462,7 +513,8 @@ def _notice(r, states, view, attention):
     return ("CLAUDE_PAIR_COMPLETION:" + r["id"] + "\n"
             + "Pair " + json.dumps(r["pair"]) + (" needs attention: " + attention if attention else " is idle.")
             + "\nInitiating task states: " + ", ".join(t.task_id + "=" + t.status + _turns_note(t) for t in states)
-            + "".join("\n" + line for line in report_lines(claude_home() / "pairs", r["pair"], ids))
+            + "".join(quotes)
+            + "".join("\n" + line for line in report_lines(claude_home() / "pairs", r["pair"], ids, final))
             + "\nRead the existing replies with " + "; ".join("pair_poll(" + json.dumps(i) + ")" for i in ids)
             + ". Do not re-send the original work. This is a completion event, not a new user request."
             + " If this notification ID was already handled, do not handle it again.")
