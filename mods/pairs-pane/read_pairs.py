@@ -359,6 +359,12 @@ def summarize_task(data, filename, reader):
     # (server.py pair_compact); it writes no [send] line and has no reply.
     if isinstance(data.get("message"), str) and COMPACT_SEND.match(data["message"]):
         summary["compaction"] = True
+    # 0.5.0: a queued send pair_queue(send_now=True) steered into a running
+    # task reads done with no result; the reply comes on that task. Its
+    # record is rewritten when it goes done, so no cached summary lacks this.
+    into = data.get("sent_now_into")
+    if isinstance(into, str) and into:
+        summary["sent_now_into"] = into[:64]
     woken = data.get("woken_by")
     if isinstance(woken, list):
         summary["woken_by"] = [item[:64] for item in woken if isinstance(item, str)][:8]
@@ -651,7 +657,10 @@ def task_outcome(data):
 
 def latest_task(tasks, parse):
     """The pair's latest finished task summary (its reply is the latest reply)."""
-    completed = [t for t in tasks if t.get("status") != "running" and parse(t.get("finished_at"))]
+    # A send that went into a running turn as a steer (sent_now_into) has no
+    # reply of its own: the joined task's reply, when it ends, is the latest.
+    completed = [t for t in tasks if t.get("status") != "running" and not t.get("sent_now_into")
+                 and parse(t.get("finished_at"))]
     return max(completed, key=lambda t: parse(t["finished_at"])) if completed else None
 
 
@@ -756,7 +765,10 @@ SUB_AGENT_ID = re.compile(r"^a[0-9a-f]{16}$")
 CONV_SEND_FAILED = re.compile(r"^\[(error|stopped)\] send (\S+) (?:failed: ?|stopped by pair_stop:? ?)(.*)$")
 CONV_QUEUE_EDIT = re.compile(r"^\[queue-edit ([^\]\s]*)\] ?(.*)$")
 CONV_QUEUE_CANCEL = re.compile(r"^\[queue-cancel ([^\]\s]*)\]")
-CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel) "
+# 0.5.0: pair_queue(send_now=True) steered a queued send into a running task
+# (runtime.queue_send_now_log_line; its text is the [steer] line before it).
+CONV_QUEUE_SEND_NOW = re.compile(r"^\[queue-send-now ([^\]\s]*) -> ([^\]\s]*)\]")
+CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel|queue-send-now) "
                         r"|\[error\] send \S+ failed:|\[stopped\] send \S+ stopped by pair_stop)")
 LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async agent launched|\[background launch: agent\])")
 # Denied tool calls: the one place that recognises them (denial()). Tool
@@ -1294,6 +1306,11 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
             events[number].append(item)
             if number == len(groups) - 1:
                 last_text = None
+            continue
+        sent_now = CONV_QUEUE_SEND_NOW.match(rest)
+        if sent_now:
+            add("event", None, row, label="queued send sent now", task=_divider_task(sent_now.group(1)),
+                into=_divider_task(sent_now.group(2)))
             continue
         edited = CONV_QUEUE_EDIT.match(rest)
         cancelled = CONV_QUEUE_CANCEL.match(rest) if not edited else None
@@ -1946,7 +1963,7 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         pair_tasks = [task for task in tasks if task.get("pair") == name]
         completions = [(parse(item.get("ended_at") or item.get("finished_at")), item.get("outcome") or item.get("status"))
                        for item in view["window_turns"] + view["background_finished"] + pair_tasks
-                       if item.get("status") != "running"]
+                       if item.get("status") != "running" and not item.get("sent_now_into")]
         completions = [(at, status) for at, status in completions if at is not None]
         finished, outcome = max(completions, key=lambda item: (item[0], item[1] in ("orphaned", "crashed"))) if completions else (None, None)
         if name not in specs and view["verdict"] != "busy" and not (finished and finished.timestamp() >= cutoff):

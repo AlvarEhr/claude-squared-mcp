@@ -281,6 +281,22 @@ class SnapshotTests(unittest.TestCase):
         self.activity(backend="claude", turn=None, context=None, compactions=[{"at": self.now.isoformat()}])
         self.assertIsNone(P.snapshot(self.home)["rows"][0]["context"]["used"])
 
+    def test_a_send_sent_now_is_not_the_latest_reply_or_the_rows_finish(self):
+        # pair_queue(send_now=True) closes the queued send's task as done with
+        # no result while the task it joined runs on: the card keeps the
+        # previous reply, and the row's finish isn't the send's.
+        self.activity()
+        older = self.ago(100, naive=True)
+        self.task("older", "Earlier work", status="done", finished_at=older, result={"response": "The earlier reply."})
+        self.task("task", "Run the tests")
+        self.task("sentnow", "Also the docs", status="done", finished_at=self.ago(10, naive=True),
+                  sent_now_into="task", sent_now_at=self.ago(10, naive=True))
+        row = P.snapshot(self.home, expanded=["scout"])["rows"][0]
+        self.assertEqual(row["status"], "busy")
+        self.assertEqual(row["detail"]["reply"], "The earlier reply.")
+        self.assertIsNone(row["detail"]["note"])
+        self.assertEqual(_parse(row["finished_at"]), _parse(older))
+
     def test_idle_owner_context_and_failed_status_come_from_activity(self):
         self.activity(turn=None, window_turns=[{"started_at": self.started, "ended_at": self.now.isoformat(),
                                                "status": "failed"}])
@@ -1940,6 +1956,27 @@ class ConversationTests(unittest.TestCase):
             ("reply", 2, None, None, None),  # the latest task's own turn: no second divider or event
             ("turn", 3, None, None, None), ("event", 3, "failed", None, "no task id")])
         self.assertEqual(P.own_logs(P._entries("\n".join(lines))), ["[10:03:01] [error] stream disconnected"])
+
+    def test_send_now_line_is_a_quiet_event_in_the_joined_turn(self):
+        # runtime.queue_send_now_log_line (v0.31): the steer's [steer] line, then
+        # [queue-send-now <task> -> <joined>]. Neither is tool activity.
+        lines = ["[10:00:00] [send 11111111-aaaa] Build it",
+                 "[10:00:05] [steer m-1] Also the docs",
+                 "[10:00:05] [queue-send-now 22222222-bbbb -> 11111111-aaaa]",
+                 '[10:00:06] [T-1] [tool_use] Bash({"command": "pytest"})']
+        conv = self.build(lines)
+        self.assertEqual([(item["kind"], item["turn"], item.get("label"), item.get("task"), item.get("into"), item["text"])
+                          for item in conv], [
+            ("turn", 1, None, "11111111", None, None), ("send", 1, None, None, None, "Build it"),
+            ("steer", 1, None, None, None, "Also the docs"),
+            ("event", 1, "queued send sent now", "22222222", "11111111", None)])
+        self.assertEqual(P.own_logs(P._entries("\n".join(lines))), ['[10:00:06] [T-1] [tool_use] Bash({"command": "pytest"})'])
+
+    def test_latest_task_skips_a_send_that_went_into_a_running_turn(self):
+        older = {"task_id": "older", "status": "done", "finished_at": _utc(10, 0, 0)}
+        sent = {"task_id": "sent", "status": "done", "finished_at": _utc(10, 5, 0), "sent_now_into": "joined"}
+        self.assertIs(P.latest_task([older, sent], _parse), older)
+        self.assertIsNone(P.latest_task([sent], _parse))
 
     def test_dates_in_the_servers_formats(self):
         # The lines as the server writes them (its main.log tests): a DATE line

@@ -221,7 +221,7 @@ export function dividerLine(item: ConvItem, today = localDay()): string {
   return `── ${parts.filter(Boolean).join(' · ')} ──`
 }
 
-const QUEUE_EVENTS = new Set(['queued send edited', 'queued send cancelled'])
+const QUEUE_EVENTS = new Set(['queued send edited', 'queued send cancelled', 'queued send sent now'])
 
 // The Messages switch keeps who said what to whom; the pair's own narration and events go.
 const MESSAGE_KINDS = new Set(['turn', 'send', 'steer', 'reply', 'to_session', 'from_session'])
@@ -1003,7 +1003,10 @@ async function queueDone($: EngineInterface, name: string, task: string, action:
 // starts "Not sent:" with the reason (as an error result, or an ok one). A
 // server without send_now ignores the argument and asks for a message or a
 // cancel; one without pair_queue doesn't know the tool.
-export type SendNowOutcome = { kind: 'sent' | 'refused' | 'unsupported' | 'error'; line: string }
+// A write that may have partly reached the pair raises "Delivery uncertain: …"
+// (the server withdraws the queued send so it is never delivered twice): neither
+// sent nor refused. `detail`: the server's own first line, for the manager's note.
+export type SendNowOutcome = { kind: 'sent' | 'refused' | 'uncertain' | 'unsupported' | 'error'; line: string; detail?: string }
 
 export const SEND_NOW_UNSUPPORTED = 'Sending a queued send now needs claude-squared 0.31'
 
@@ -1012,20 +1015,32 @@ export function sendNowOutcome(reply: string, ok: boolean, task: string): SendNo
   const lines = reply.split('\n').map(line => line.trim().replace(/^(?:Error calling tool '?pair_queue'?:\s*|Error:\s*)/i, ''))
   const first = lines.find(Boolean) || ''
   const sent = /^Sent now:\s*/i.exec(first)
-  if (sent) return { kind: 'sent', line: oneLine(`Queued send ${id} sent now: ${first.slice(sent[0].length)}`, 300) }
+  if (sent) {
+    const joined = /joined running task (\S+?)(?=[\s,;.]|$)/.exec(first)?.[1]
+    return { kind: 'sent', detail: first, line: joined ? `Queued send ${id} sent now into running task ${joined.slice(0, 8)}`
+      : oneLine(`Queued send ${id} sent now: ${first.slice(sent[0].length)}`, 300) }
+  }
+  const uncertain = /^Delivery uncertain:\s*/i.exec(first)
+  if (uncertain) return { kind: 'uncertain', detail: first, line: oneLine(`Delivery of ${id} uncertain: the text may have `
+    + `reached the pair. ${first.slice(uncertain[0].length)}`, 400) }
   const refused = /^Not sent:\s*/i.exec(first)
   if (refused) return { kind: 'refused', line: oneLine(`Not sent: ${first.slice(refused[0].length) || 'the server refused'}`, 300) }
   if (/unknown tool|no such tool|tool\b[^\n]*\bnot (found|available|exist)|not a known tool/i.test(reply)
     || /^Pass message=|unexpected keyword argument|extra (inputs|fields) (are )?not permitted/i.test(first)) {
     return { kind: 'unsupported', line: SEND_NOW_UNSUPPORTED }
   }
-  if (ok && first) return { kind: 'sent', line: oneLine(`Queued send ${id} sent now: ${first}`, 300) }
+  if (ok && first) return { kind: 'sent', detail: first, line: oneLine(`Queued send ${id} sent now: ${first}`, 300) }
   return { kind: 'error', line: oneLine(first ? `Not sent: ${first}` : 'Not sent: the call failed', 300) }
 }
 
-export function sendNowNote(name: string, task: string, line: string, foreign = false): string {
-  return `The user sent queued send ${task} to ${name} now from the Pairs pane: ${line.replace(/\.$/, '')}.`
-    + (foreign ? ` ${FOREIGN_SEND}` : '')
+// The manager's note keeps the server's words: the joined task to poll, or
+// why delivery is uncertain.
+export function sendNowNote(name: string, task: string, outcome: SendNowOutcome, foreign = false): string {
+  const said = (outcome.detail || outcome.line).replace(/\.$/, '')
+  const head = outcome.kind === 'uncertain'
+    ? `The user tried to send queued send ${task} to ${name} now from the Pairs pane; the server says: ${said}.`
+    : `The user sent queued send ${task} to ${name} now from the Pairs pane: ${said}.`
+  return head + (foreign ? ` ${FOREIGN_SEND}` : '')
 }
 
 function sendNowShown(): boolean {
@@ -1061,8 +1076,9 @@ async function sendQueuedNow($: EngineInterface, name: string, task: string, for
     if (since !== epoch) return
     if (outcome.kind === 'unsupported') sendNowRefused = true
     await setControl($, name, value => ({ ...value, sendingNow: value.sendingNow === task ? null : value.sendingNow,
-      reply: { text: outcome.line, error: outcome.kind !== 'sent' } }), since)
-    if (outcome.kind === 'sent') tellManager($, sendNowNote(name, task, outcome.line, foreign), since)
+      reply: { text: outcome.line, error: outcome.kind !== 'sent' && outcome.kind !== 'uncertain',
+        ...(outcome.kind === 'uncertain' ? { warning: true } : {}) } }), since)
+    if (outcome.kind === 'sent' || outcome.kind === 'uncertain') tellManager($, sendNowNote(name, task, outcome, foreign), since)
     requestRefresh($)
   } finally { queueing.delete(key) }
 }
@@ -1435,7 +1451,9 @@ export const register: Register = (on, configured) => {
       if (item.kind === 'from_session') return { who: `from ${item.label || item.to || 'session'}`, body }
       if (item.kind === 'event' && QUEUE_EVENTS.has(item.label || '')) {
         // pair_queue's own changes (reader 0.4.0): bookkeeping, not trouble.
-        const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${item.label === 'queued send edited' ? 'edited' : 'cancelled'}`
+        const how = item.label === 'queued send edited' ? 'edited' : item.label === 'queued send cancelled' ? 'cancelled'
+          : `sent now${item.into ? ` into ${item.into.slice(0, 8)}` : ''}`
+        const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${how}`
         return { who: body ? `${what}: ${body}` : what, body: '', quiet: true }
       }
       // A compaction's token counts ("150k → 30k tokens (auto)"): bookkeeping too.
@@ -1626,7 +1644,8 @@ export const register: Register = (on, configured) => {
         {c.queueArmed && <Text {...cap} dimColor wrap="wrap">Confirm within 3 s to drop queued send {c.queueArmed.slice(0, 8)}; the task ends stopped.</Text>}
         {c.queueArmed && foreign && <Text {...cap} color="warning" wrap="wrap">{FOREIGN_QUEUED}</Text>}
         {c.hint && <Text {...cap} color="warning" wrap="wrap">{c.hint}</Text>}
-        {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : undefined} dimColor={!c.reply.error}>{c.reply.text}</Text>}
+        {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : c.reply.warning ? 'warning' : undefined}
+          dimColor={!c.reply.error && !c.reply.warning}>{c.reply.text}</Text>}
       </Box>
     }
 

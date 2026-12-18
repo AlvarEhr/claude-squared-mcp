@@ -38,6 +38,8 @@ export type ConvItem = {
   // characters, a [text] line's 400, a steer's 2000); the full text is read when the
   // item opens, from `ref`'s task record (the turn's 8-char task) or the transcript.
   more?: boolean; ref?: string | null;
+  // The event 'queued send sent now' (reader 0.5.0): the running task's 8-char id it joined.
+  into?: string | null;
 }
 // An older conversation item's full text, read when it opens, by "pair|item key".
 // `text` null with a `note`: only the preview exists (`retry`: the read itself failed).
@@ -82,7 +84,8 @@ export type TranscriptView = { pair: string; end: number | null; history: (numbe
 export type ControlView = {
   composing?: boolean; draft?: string; sending?: boolean;
   armed?: { steered: boolean } | null; stopping?: boolean;
-  hint?: string | null; reply?: { text: string; error: boolean } | null;
+  // warning (0.5.0): neither done nor refused, as a Send now whose delivery is uncertain.
+  hint?: string | null; reply?: { text: string; error: boolean; warning?: boolean } | null;
   // 0.4.0 queued sends: the send box edits this task instead of sending
   // (shown without the pane prefix; saved with it, whoever wrote the original);
   // `foreign`: another session manages the pair, so the note says it was likely its send;
