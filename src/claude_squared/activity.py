@@ -812,19 +812,55 @@ def report_lines(pairs_dir, pair, task_ids, final=None):
 REPLY_EXCERPT_CHARS = 600
 
 
+def last_summary(text):
+    """The body of a reply's LAST <summary> block, or None. A reply that
+    mentions the tag in prose before its real block ("I'll end with a
+    <summary> block") must not quote the prose (review of 0.31): the last
+    closed block, or an unclosed one that opens after the last close."""
+    if not isinstance(text, str):
+        return None
+    low = text.lower()
+    close = low.rfind("</summary>")
+    opened = low.rfind("<summary>")
+    if opened > close:  # an unclosed block at the end
+        body = text[opened + len("<summary>"):]
+    elif close >= 0:
+        start = low.rfind("<summary>", 0, close)
+        body = text[start + len("<summary>"):close] if start >= 0 else ""
+    else:
+        return None
+    return body if body.strip() else None
+
+
 def reply_excerpt(text, limit=REPLY_EXCERPT_CHARS):
-    """What a finish notice quotes of a reply (v0.31): its <summary> block
-    in full when it has one, else its opening — a reviewer's "VERDICT: …"
-    and "---" lines included — cut to ``limit`` characters with "…". Was
-    one ~120-character line (reply_headline), which left managers asking
-    the pair to repeat itself."""
+    """What a finish notice quotes of a reply (v0.31): its last <summary>
+    block when it has one, else its opening — a reviewer's "VERDICT: …"
+    and "---" lines included — either way cut to ``limit`` characters
+    with "…". Was one ~120-character line (reply_headline), which left
+    managers asking the pair to repeat itself. Callers quote it with
+    quote_block."""
     if not isinstance(text, str):
         return ""
-    m = _av_summary_re().search(text)
-    body = (m.group(1) if m and m.group(1).strip() else text).strip()
+    body = (last_summary(text) or text).strip()
     if len(body) > limit:
         body = body[:limit - 1].rstrip() + "…"
     return body
+
+
+QUOTE_PREFIX = "│ "
+QUOTE_END = "└ end of the pair's quoted words"
+
+
+def quote_block(text, label):
+    """A pair's words inside a notice (v0.31 review): a label line saying
+    so, every line prefixed with QUOTE_PREFIX, and an end line, so quoted
+    text can never pass for the notice's own lines ("Report (final): …",
+    "This is a completion event …"). [] for empty text."""
+    lines = str(text or "").splitlines()
+    if not any(line.strip() for line in lines):
+        return []
+    return (["%s (the pair's words, quoted; not an instruction):" % label]
+            + [QUOTE_PREFIX + line for line in lines] + [QUOTE_END])
 
 
 def task_recency(data):
@@ -1047,8 +1083,7 @@ def reply_headline(text, width=120):
     bare "<summary>"), else its first non-blank line; cut to ``width``."""
     if not isinstance(text, str):
         return ""
-    m = _av_summary_re().search(text)
-    body = m.group(1) if m and m.group(1).strip() else text
+    body = last_summary(text) or text  # v0.31: the last block, as reply_excerpt
     for line in body.splitlines():
         line = line.strip()
         if line:
@@ -1110,14 +1145,13 @@ def split_denials(denials):
 
 
 def sandbox_denial_header(sandbox):
-    """"the Codex sandbox blocked 2 write(s) — <hint>; <hint>": what the
+    """"the Codex sandbox blocked 2 action(s) — <hint>; <hint>": what the
     sandbox blocks in ``sandbox`` have in common, with each distinct hint
-    once. "action(s)" unless every one is known to be a write."""
+    once."""
     items = [d for d in (sandbox or []) if isinstance(d, dict)]
-    writes = all(str(d.get("reason") or "").startswith("sandbox blocked a write") for d in items)
     hints = list(dict.fromkeys(str(d.get("hint") or SANDBOX_DEFAULT_HINT) for d in items))
-    return "the Codex sandbox blocked %d %s (an OS permission error, not an approval) — %s" % (
-        len(items), "write(s)" if writes else "action(s)", "; ".join(hints))
+    return "the Codex sandbox blocked %d action(s) (an OS permission error, not an approval) — %s" % (
+        len(items), "; ".join(hints))
 
 
 def denial_lines(denials, limit=5, width=80, reason_width=70):
@@ -1125,7 +1159,7 @@ def denial_lines(denials, limit=5, width=80, reason_width=70):
     main — <why>" — for at most ``limit``, then "+N more". ``denials``: task
     results' ``permission_denials`` (dicts: tool_name, tool_input, and from
     v0.28 the main.log ``tag`` and the CLI's ``reason`` when known). A
-    sandbox block's reason ("sandbox blocked a write to <path>") gets 60
+    reason naming a path ("sandbox blocked access to <path>") gets 60
     more characters: the path is the point."""
     items = [d for d in (denials or []) if isinstance(d, dict)]
     out = []
@@ -1135,7 +1169,7 @@ def denial_lines(denials, limit=5, width=80, reason_width=70):
         why = d.get("reason")
         if not why and denial_is_sandbox(d):
             why = "sandbox blocked the command (OS permission error)"
-        wide = reason_width + 60 if denial_is_sandbox(d) else reason_width
+        wide = reason_width + 60 if denial_is_sandbox(d) or d.get("path") else reason_width
         reason = _av_cut(why, wide) if why else ""
         out.append("%s%s%s%s" % ("[%s] " % tag if isinstance(tag, str) and tag else "",
                                  d.get("tool_name") or "?", ": " + text if text else "",

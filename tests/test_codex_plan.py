@@ -105,6 +105,47 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(P.summary())
         self.assertIsNone(P.warning())
 
+    def test_odd_times_never_break_summary_or_warning(self):
+        # 0.31 review: an out-of-range resets_at made fromtimestamp raise
+        # (OSError on Windows), which took pair_list and pair_status down.
+        P.record(exec_limits(90.0, resets=1e300), camel=False, seen_at=NOW)
+        self.assertIn("90% of 7-day limit, seen", P.summary(NOW))
+        self.assertNotIn("resets", P.summary(NOW))
+        P.path().write_text(json.dumps({"buckets": {"codex": {"seen_at": NOW, "windows": [
+            {"used_percent": 90, "window_minutes": "x", "resets_at": -5},
+            {"used_percent": True, "window_minutes": 300, "resets_at": 1e300}]}}}), encoding="utf-8")
+        self.assertEqual(P.summary(NOW), "Codex plan: 90% of limit, seen just now")
+        self.assertIn("90% of limit", P.warning(NOW))
+        with patch.object(P, "_summary", side_effect=OSError("boom")), \
+                patch.object(P, "_warning", side_effect=ValueError("boom")):
+            self.assertIsNone(P.summary(NOW))
+            self.assertIsNone(P.warning(NOW))
+
+    def test_record_runs_under_a_file_lock_and_skips_when_busy(self):
+        P.record(exec_limits(10.0), camel=False, seen_at=NOW)
+        lock = P.FileLock(str(P.path()) + ".lock")
+        with lock, patch.object(P, "_LOCK_TIMEOUT_S", 0.05):
+            P._recent.clear()
+            P.record(exec_limits(20.0), camel=False, seen_at=NOW + 10)  # skipped, never raises
+        self.assertIn("10% of 7-day", P.summary(NOW + 10))
+        P.record(exec_limits(20.0), camel=False, seen_at=NOW + 10)
+        self.assertIn("20% of 7-day", P.summary(NOW + 10))
+
+    def test_replace_retries_while_a_reader_holds_the_file(self):
+        calls = []
+        real = P.os.replace
+
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) < 3:
+                raise PermissionError("in use")
+            real(src, dst)
+
+        with patch.object(P.os, "replace", flaky), patch.object(P.time, "sleep"):
+            P.record(exec_limits(33.0), camel=False, seen_at=NOW)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("33% of 7-day", P.summary(NOW))
+
     def test_rollout_record_carries_its_timestamp(self):
         rollout = Path(HOME.name) / f"rollout-{uuid.uuid4().hex}.jsonl"
         line = {"timestamp": "2026-12-18T11:31:48.841Z", "type": "event_msg",
@@ -163,6 +204,21 @@ class ToolTests(unittest.TestCase):
         P._recent.clear()
         P.record(exec_limits(40.0, resets=time.time() + 86400), camel=False, seen_at=time.time() + 1)
         self.assertNotIn("Codex plan", tool(S.pair_send_async)(self.codex, "go"))
+
+    def test_the_warning_is_computed_before_the_send_starts_and_cannot_fail_it(self):
+        # 0.31 review: computed after start_task, a raising warning made a
+        # running send read as an error a manager might resend.
+        seen = []
+
+        def spy():
+            seen.append(len(A.list_running_task_ids_for_pair(self.codex)))
+            raise RuntimeError("boom")
+
+        with patch.object(S.codex_plan, "warning", spy):
+            out = tool(S.pair_send_async)(self.codex, "go")
+            self.assertIn("Async task:", out)
+            self.assertNotIn("boom", out)
+        self.assertEqual(seen, [0])
 
 
 if __name__ == "__main__":

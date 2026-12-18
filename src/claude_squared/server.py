@@ -408,9 +408,10 @@ def _denial_block(denials: list, auth_header: "Callable[[int], str]", sandbox_wh
                   indent: str = "") -> list[str]:
     """The denied calls of a result, in two groups (v0.31): those whose
     retry needs the user's authorization (``auth_header(count)`` heads
-    them) and the Codex sandbox's blocks — an OS permission error on a
-    write, which no authorization lets through: "⛔ <where>the Codex
-    sandbox blocked N write(s) … — <hint>" with "sandbox blocked a write
+    them) and the Codex sandbox's blocks on a pair that can write — an OS
+    permission error that extra_dirs (or the file itself) decides, not an
+    approval; a read-only pair's blocks stay in the first group: "⛔ <where>the Codex
+    sandbox blocked N action(s) … — <hint>" with "sandbox blocked access
     to <path>" per call. Shared by pair_send/pair_poll, the continuation
     lines and pair_status; wait.py and the hook split the same way."""
     items = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in denials or []]
@@ -666,11 +667,11 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
         if sandboxed:
             lines.append(
                 f"\n   • sandbox: {activity_mod.sandbox_denial_header(sandboxed)}. The command failed on a "
-                f"file the OS refused inside the sandbox; no authorization or approval would let it "
-                f"through, so this is not a call to ask the user about. Widen what the sandbox may write: "
-                f"pair_update('{r.name}', extra_dirs=[...]) for a folder outside the pair's writable "
-                f"ones (a protected .git/.codex/.agents folder needs permission_mode='auto', where the "
-                f"pair can ask to run the command outside the sandbox, or do that step yourself)."
+                f"file the OS refused inside the sandbox; no approval was asked or refused. For a folder "
+                f"outside the pair's writable ones: pair_update('{r.name}', extra_dirs=[...]). A protected "
+                f".git/.codex/.agents folder needs permission_mode='auto', where the pair can ask to run "
+                f"the command outside the sandbox (raising the level is the USER's decision), or do that "
+                f"step yourself."
             )
         if permissionish:
             denied_p = ", ".join(permissionish)
@@ -3123,6 +3124,7 @@ async def pair_send(
     send_spec = reg_mod.get_pair(name)
     _check_model_backend(send_spec, override_model)
     notification_context = completion.prepare(ctx, send_spec)
+    plan_warning = _codex_plan_warning(send_spec)
 
     # Build the same runner the async path uses, but with the MCP progress callback
     # wired in so live events surface to the host UI during the sync wait window.
@@ -3167,7 +3169,7 @@ async def pair_send(
         codex_caller = ("hint" not in notification_context or notification_context["hint"] is not None)
         guidance = notification or ("Inspect pair_status or pair_poll for any background continuation."
                                     if codex_caller else None)
-        return _with_codex_plan_warning(send_spec, _fmt_send_result(final.result, tool="pair_send",
+        return _with_codex_plan_warning(plan_warning, _fmt_send_result(final.result, tool="pair_send",
                                                                     notification=guidance))
 
     if final.status == "failed":
@@ -3210,7 +3212,7 @@ async def pair_send(
             f"Sync wait timed out at {rpc_hold_s}s (pair '{name}' still working "
             f"under hard_timeout={hard_str})."
         )
-    return _with_codex_plan_warning(send_spec, _format_async_handle(
+    return _with_codex_plan_warning(plan_warning, _format_async_handle(
         state.task_id, framing, pair_name=name, tool="pair_send",
         notification=completion.arm(state, ctx, notification_context)))
 
@@ -3322,6 +3324,7 @@ def pair_send_async(
     spec = reg_mod.get_pair(name)
     _check_model_backend(spec, override_model)
     notification_context = completion.prepare(ctx, spec)
+    plan_warning = _codex_plan_warning(spec)
     steer_note = ""
     # steer=None (the default) tries to join a running turn and otherwise
     # queues, never refusing a send that cannot join (an uncertain delivery
@@ -3367,7 +3370,7 @@ def pair_send_async(
                         raise
                     task_id, reason = None, "the running turn ended before the follow-up was delivered"
                 if task_id is not None:
-                    return _with_codex_plan_warning(spec, _format_async_handle(task_id,
+                    return _with_codex_plan_warning(plan_warning, _format_async_handle(task_id,
                         f"{reason}; continuing the existing task; pair_poll('{task_id}')",
                         pair_name=name, exact_task=True,
                         model_hint=_ack_model(spec, override_model),
@@ -3405,17 +3408,25 @@ def pair_send_async(
     state = async_tasks.start_task(name, message, runner, queued=True, editable=True, overrides=_override_names(
         hard_timeout_seconds=hard_timeout_seconds, override_model=override_model,
         override_effort=override_effort, override_permission_mode=override_permission_mode))
-    return _with_codex_plan_warning(spec, _format_async_handle(
+    return _with_codex_plan_warning(plan_warning, _format_async_handle(
         state.task_id, steer_note.strip(), pair_name=name, model_hint=_ack_model(spec, override_model),
         notification=completion.arm(state, ctx, notification_context)))
 
 
-def _with_codex_plan_warning(spec: PairSpec, text: str) -> str:
-    """A send's reply plus the Codex plan warning (v0.31) when the account's
-    last-seen usage is at codex_plan.WARN_AT percent or above. Never blocks."""
-    if spec.backend != "codex":
-        return text
-    warning = codex_plan.warning()
+def _codex_plan_warning(spec: PairSpec) -> str | None:
+    """The Codex plan warning (v0.31) for a send to ``spec``: a line when
+    the account's last-seen usage is at codex_plan.WARN_AT percent or
+    above, else None. Computed BEFORE the send's task starts, and never
+    raises, so it can't turn a send that is already running into an error
+    a manager would retry (0.31 review)."""
+    try:
+        return codex_plan.warning() if spec.backend == "codex" else None
+    except Exception:
+        return None
+
+
+def _with_codex_plan_warning(warning: str | None, text: str) -> str:
+    """A send's reply plus its precomputed plan warning: string joining only."""
     return f"{text}\n{warning}" if warning else text
 
 
@@ -6534,20 +6545,23 @@ def _send_queued_now(name: str, tid: str, found: bool) -> str:
     def refuse(why: str, queued: bool = True) -> str:
         return f"Not sent: {why}" + (f" Queued send {tid} stays queued." if queued else "")
 
-    rt, why = _send_now_target(spec)
-    if why:
-        return refuse(why[0].upper() + why[1:] + ".")
     lock = async_tasks.control_lock(name)
     try:
         lock.acquire(timeout=_QUEUE_LOCK_TIMEOUT_S)
     except FileLockTimeout:
-        return refuse(f"pair '{name}' is busy: a stop or a delivery holds its queue lock. Try again.")
+        return refuse(f"pair '{name}' is busy: a stop or a delivery holds its queue lock. Try again.",
+                      queued=False)
     try:
+        # The task first (0.31 review): an unknown or delivered id must not
+        # be told it "stays queued" by a runtime refusal.
         state = async_tasks.load_task(tid) if found else None
         try:
             _refuse_queue_change(name, tid, state)
         except PairError as exc:
             return refuse(str(exc), queued=False)
+        rt, why = _send_now_target(spec)
+        if why:
+            return refuse(why[0].upper() + why[1:] + ".")
         if state.send_overrides is None:
             return refuse(f"task {tid} was queued by an MCP server from before send_now (pid "
                           f"{state.owner_pid}), which would not keep the outcome; restart that server, or "
@@ -6994,7 +7008,7 @@ def pair_status(name: str, last_n_log: int = 5, verbose: bool = False) -> str:
 
     Also lists the calls denied in the latest task: those whose retry needs
     the user's authorization, and apart from them the Codex sandbox's blocks
-    ("sandbox blocked a write to <path>", with a hint: extra_dirs, or why it
+    ("sandbox blocked access to <path>", with a hint: extra_dirs, or why it
     won't help). Codex pairs show the account's last-seen plan usage
     ("Codex plan: 90% of 7-day limit, resets …, seen 2 h ago").
 

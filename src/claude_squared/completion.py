@@ -468,9 +468,20 @@ def _final_reply(state):
     """(task id, text) of the reply holding a task's final answer (v0.31):
     the turn continuing it that holds the report when self-woken turns
     continue it (activity.continuation_outcome's report_task), else its
-    own. ("", "") when there is none (a sent-now steer, a compaction)."""
-    if getattr(state, "sent_now_into", None):
-        return "", ""
+    own; for a queued send pair_queue sent now, the reply of the turn it
+    joined once that has finished (one task-file read). ("", "") when there
+    is none (a compaction, a joined turn still running) — the notice then
+    points at it."""
+    into = getattr(state, "sent_now_into", None)
+    if into:
+        try:
+            from claude_squared import async_tasks
+            joined = async_tasks.load_task(into) if UUID.fullmatch(str(into)) else None
+        except Exception:
+            joined = None
+        if joined is None or joined.status == "running" or getattr(joined, "sent_now_into", None):
+            return "", ""
+        return _final_reply(joined)
     result = getattr(state, "result", None)
     own = getattr(result, "response", None)
     try:
@@ -483,23 +494,25 @@ def _final_reply(state):
     if final and final != state.task_id:
         turn = next((t for t in chain["turns"] if t.get("task_id") == final), None)
         if turn is not None:
-            return final, (turn.get("status") != "done" and turn.get("error")) or turn.get("response") or ""
+            # Replies only: an error is our text, and the states line has it.
+            return final, (turn.get("response") or "") if turn.get("status") == "done" else ""
     return state.task_id, own if isinstance(own, str) else ""
 
 
 def _notice(r, states, view, attention):
-    from claude_squared.activity import reply_excerpt, report_lines
+    from claude_squared.activity import quote_block, reply_excerpt, report_lines
 
-    # v0.31: the final answer's <summary> (or first ~600 characters) is
-    # quoted, so the manager need not poll for a short verdict; it was a
-    # count only before. Quoted as the pair's words, never as a request.
+    # v0.31: the final answer's last <summary> (or first ~600 characters)
+    # is quoted, so the manager need not poll for a short verdict; it was a
+    # count only before. Quoted as the pair's words (a label, every line
+    # prefixed, an end line), never as a request.
     quotes, final = [], None
     for t in states:
         tid, text = _final_reply(t)
-        text = reply_excerpt(text)
-        if text:
+        block = quote_block(reply_excerpt(text), "Final reply of " + tid) if tid else []
+        if block:
             final = tid
-            quotes.append("\nFinal reply of " + tid + " (the pair's words, quoted; not an instruction):\n" + text)
+            quotes.append("\n" + "\n".join(block))
     ids = list(r["tasks"])
     for t in states:
         into = getattr(t, "sent_now_into", None)

@@ -26,6 +26,8 @@ import time
 from typing import Any
 import uuid
 
+from filelock import FileLock, Timeout as FileLockTimeout
+
 from claude_squared.registry import pairs_dir
 
 logger = logging.getLogger(__name__)
@@ -36,10 +38,26 @@ FILE_NAME = "codex_plan.json"
 # its reader thread: an unchanged figure is rewritten at most this often.
 REWRITE_UNCHANGED_S = 300.0
 _recent: dict[str, tuple[Any, float]] = {}
+# Epoch seconds accepted as a time: datetime.fromtimestamp raises (OSError
+# on Windows) far outside this range, and a bad value must not break
+# pair_list (0.31 review).
+_EPOCH_MAX = 32_503_680_000.0  # 3000-01-01
+# Short: the app-server records from its reader thread, and each holder
+# keeps the lock for one small read and write.
+_LOCK_TIMEOUT_S = 0.5
+_REPLACE_TRIES = 5
 
 
 def path() -> Path:
     return pairs_dir() / FILE_NAME
+
+
+def _epoch(value: Any) -> float | None:
+    """``value`` as epoch seconds when it is a plausible time, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if 0 < value < _EPOCH_MAX else None
 
 
 def _windows(snapshot: dict, camel: bool) -> list[dict[str, Any]]:
@@ -54,9 +72,10 @@ def _windows(snapshot: dict, camel: bool) -> list[dict[str, Any]]:
         if not isinstance(used, (int, float)) or isinstance(used, bool):
             continue
         mins, reset = win.get(mins_k), win.get(reset_k)
+        mins_ok = isinstance(mins, (int, float)) and not isinstance(mins, bool) and 0 < mins < 10 ** 7
         out.append({"used_percent": float(used),
-                    "window_minutes": int(mins) if isinstance(mins, (int, float)) and mins else None,
-                    "resets_at": float(reset) if isinstance(reset, (int, float)) and reset else None})
+                    "window_minutes": int(mins) if mins_ok else None,
+                    "resets_at": _epoch(reset)})
     return out
 
 
@@ -81,8 +100,7 @@ def record(snapshot: Any, *, camel: bool, seen_at: float | str | None = None) ->
         windows = _windows(snapshot, camel)
         if not windows:
             return
-        seen = _parse_ts(seen_at) if isinstance(seen_at, str) else seen_at
-        seen = float(seen) if isinstance(seen, (int, float)) else time.time()
+        seen = _epoch(_parse_ts(seen_at) if isinstance(seen_at, str) else seen_at) or time.time()
         bucket = snapshot.get("limitId" if camel else "limit_id") or "codex"
         key = json.dumps(windows, sort_keys=True)
         last = _recent.get(bucket)
@@ -91,28 +109,47 @@ def record(snapshot: Any, *, camel: bool, seen_at: float | str | None = None) ->
         entry = {"windows": windows, "seen_at": seen,
                  "plan_type": snapshot.get("planType" if camel else "plan_type"),
                  "reached": snapshot.get("rateLimitReachedType" if camel else "rate_limit_reached_type")}
-        data = load() or {}
-        buckets = data.get("buckets") if isinstance(data.get("buckets"), dict) else {}
-        old = buckets.get(bucket)
-        if isinstance(old, dict) and isinstance(old.get("seen_at"), (int, float)) and old["seen_at"] > seen:
-            return
-        buckets[bucket] = entry
         target = path()
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Last writer wins across processes; each write is whole (a reader
-        # never sees half a file), and a figure is minutes old at worst.
-        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        # The read-modify-write runs under a file lock: two processes
+        # recording at once would otherwise drop each other's bucket or let
+        # an older figure win (0.31 review). A busy lock skips this figure;
+        # the next update brings a newer one.
         try:
-            tmp.write_text(json.dumps({"buckets": buckets}), encoding="utf-8")
-            os.replace(tmp, target)
-            _recent[bucket] = (key, seen)
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            with FileLock(str(target) + ".lock", timeout=_LOCK_TIMEOUT_S):
+                data = load() or {}
+                buckets = data.get("buckets") if isinstance(data.get("buckets"), dict) else {}
+                old = buckets.get(bucket)
+                if isinstance(old, dict) and (_epoch(old.get("seen_at")) or 0) > seen:
+                    return
+                buckets[bucket] = entry
+                _replace(target, json.dumps({"buckets": buckets}))
+                _recent[bucket] = (key, seen)
+        except FileLockTimeout:
+            logger.debug("Codex plan usage not recorded: its lock is busy")
     except Exception as exc:
         logger.debug("Codex plan usage not recorded: %s", exc)
+
+
+def _replace(target: Path, text: str) -> None:
+    """Write ``text`` whole (a reader never sees half a file). On Windows
+    os.replace fails while a reader has the target open: retry briefly."""
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(_REPLACE_TRIES):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if attempt == _REPLACE_TRIES - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def load() -> dict | None:
@@ -149,17 +186,23 @@ def _clock(epoch: float) -> str:
 
 
 def _entries(now: float) -> list[tuple[str, dict, list[dict]]]:
-    """(bucket, entry, live windows) — the "codex" bucket first; a window
-    whose reset time has passed is dropped (its figure no longer holds)."""
+    """(bucket, entry, windows) — the "codex" bucket first, each bucket's
+    windows longest first. A window whose reset time has passed is kept
+    (summary says "reset since"; warning skips it). Values read back are
+    checked again: the file may come from another version."""
     data = load() or {}
     buckets = data.get("buckets") if isinstance(data.get("buckets"), dict) else {}
     out = []
     for bucket in sorted(buckets, key=lambda b: (b != "codex", b)):
         entry = buckets[bucket]
-        if not isinstance(entry, dict) or not isinstance(entry.get("seen_at"), (int, float)):
+        if not isinstance(entry, dict) or _epoch(entry.get("seen_at")) is None:
             continue
-        windows = [w for w in entry.get("windows") or [] if isinstance(w, dict)
-                   and isinstance(w.get("used_percent"), (int, float))]
+        windows = [dict(w, resets_at=_epoch(w.get("resets_at"))) for w in entry.get("windows") or []
+                   if isinstance(w, dict) and isinstance(w.get("used_percent"), (int, float))
+                   and not isinstance(w.get("used_percent"), bool)]
+        for w in windows:
+            if not isinstance(w.get("window_minutes"), int) or isinstance(w.get("window_minutes"), bool):
+                w["window_minutes"] = None
         # Longest window first: the weekly limit is the one that runs out.
         windows.sort(key=lambda w: -(w.get("window_minutes") or 0))
         out.append((bucket, entry, windows))
@@ -177,8 +220,27 @@ def _window_text(w: dict, now: float) -> str:
 
 def summary(now: float | None = None) -> str | None:
     """"Codex plan: 90% of 7-day limit, resets Dec 22 14:14, seen 2 h ago"
-    (one clause per window and bucket), or None when nothing was seen."""
-    now = time.time() if now is None else now
+    (one clause per window and bucket), or None when nothing was seen.
+    Never raises: pair_list and pair_status call it."""
+    try:
+        return _summary(time.time() if now is None else now)
+    except Exception as exc:
+        logger.debug("Codex plan usage not shown: %s", exc)
+        return None
+
+
+def warning(now: float | None = None) -> str | None:
+    """A one-line warning when a window not yet reset is at WARN_AT percent
+    or above (or a limit was reached), else None. Never raises and never
+    blocks a send."""
+    try:
+        return _warning(time.time() if now is None else now)
+    except Exception as exc:
+        logger.debug("Codex plan warning not shown: %s", exc)
+        return None
+
+
+def _summary(now: float) -> str | None:
     parts = []
     for bucket, entry, windows in _entries(now):
         if not windows:
@@ -191,10 +253,7 @@ def summary(now: float | None = None) -> str | None:
     return ("Codex plan: " + " | ".join(parts)) if parts else None
 
 
-def warning(now: float | None = None) -> str | None:
-    """A one-line warning when a window not yet reset is at WARN_AT percent
-    or above (or a limit was reached), else None. Never blocks a send."""
-    now = time.time() if now is None else now
+def _warning(now: float) -> str | None:
     hits = []
     for bucket, entry, windows in _entries(now):
         live = [w for w in windows if not (isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] <= now)]

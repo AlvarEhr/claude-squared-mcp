@@ -797,7 +797,10 @@ def _finish_task(state: AsyncTaskState, event: threading.Event) -> None:
     state.finished_at = datetime.utcnow()
     held = _hold_control_for_queued_finish(state)
     try:
-        if held is not None:
+        if held is not None or _merges_queue_changes(state):
+            # v0.31 review: without the lock (it timed out) the record is
+            # still adopted, so a send-now or cancel written meanwhile is
+            # never overwritten by a plain "stopped by pair_stop" save.
             _adopt_queue_state(state)
         # Other processes can observe the terminal JSON immediately. Publish
         # the reply first, even for recovered turns and stopped sends with text.
@@ -845,18 +848,29 @@ def _finish_task(state: AsyncTaskState, event: threading.Event) -> None:
             _clear_stopped(state.task_id)
 
 
+_QUEUED_FINISH_LOCK_S = 15.0
+
+
+def _merges_queue_changes(state: AsyncTaskState) -> bool:
+    """This process's own editable send that never left the queue: its final
+    save must merge what pair_queue wrote to its record."""
+    return bool(state.queued and state.queue_editable and state.owner_pid == os.getpid())
+
+
 def _hold_control_for_queued_finish(state: AsyncTaskState) -> FileLock | None:
     """The pair's control lock, acquired, when ``_finish_task`` must merge
     pair_queue's changes; else None. Only this process's own editable sends
     that never left the queue: self-woken and external tasks are never
     editable, so the runtime's reader thread never waits here (a pair_stop
-    can hold control while it awaits that thread). Best effort: a lock that
-    can't be had in a few seconds leaves the plain save."""
-    if not (state.queued and state.queue_editable and state.owner_pid == os.getpid()):
+    can hold control while it awaits that thread). The wait outlasts a
+    pair_queue send-now, which holds control while the Codex app-server
+    answers its steer (up to 10 s); a lock that still can't be had leaves
+    an unlocked adoption of the record (_finish_task)."""
+    if not _merges_queue_changes(state):
         return None
     try:
         lock = control_lock(state.pair_name)
-        lock.acquire(timeout=5)
+        lock.acquire(timeout=_QUEUED_FINISH_LOCK_S)
         return lock
     except Exception as exc:
         logger.warning("Finalizing queued task %s without its control lock: %s", state.task_id, exc)

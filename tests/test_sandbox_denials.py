@@ -1,9 +1,11 @@
 """v0.31: a Codex command the OS refused inside the sandbox (an OS
-permission error on a write) is shown as "sandbox blocked a write to
-<path>" with a hint, apart from approval and guardian denials, which keep
-"retry needs the USER's explicit authorization" — in pair_send/pair_poll,
-the continuation lines, pair_status, wait.py, the hook notice and the Codex
-callback. Offline, no model calls, all package state in a fresh home."""
+permission error) is shown as "sandbox blocked access to <path>". On a
+pair that can write it gets a hint by path and is listed apart from
+approval and guardian denials, which keep "retry needs the USER's explicit
+authorization"; on a read-only or plan pair it stays with them (more
+access is the user's decision) — in pair_send/pair_poll, the continuation
+lines, pair_status, wait.py, the hook notice and the Codex callback.
+Offline, no model calls, all package state in a fresh home."""
 import os
 from pathlib import Path
 import runpy
@@ -56,40 +58,71 @@ class ClassifyTests(unittest.TestCase):
                              model="gpt-5.5", cwd=str(Path(HOME.name) / "repo-wt-x"),
                              extra_dirs=[str(Path(HOME.name) / "shared")])
 
-    def block(self, cmd, output):
-        return CX.sandbox_block(self.spec, cmd, output, CX._OS_DENIED_RE.search(output))
+    def block(self, output, level="workspace"):
+        return CX.sandbox_block(self.spec, output, CX._OS_DENIED_RE.search(output), level)
 
     def test_git_lock_in_a_protected_folder(self):
-        b = self.block("git worktree add ../y", LOCK)
+        b = self.block(LOCK)
         self.assertEqual((b["kind"], b["path"]), ("sandbox", "C:/work/repo/.git/worktrees/x/ORIG_HEAD.lock"))
-        self.assertEqual(b["reason"], "sandbox blocked a write to C:/work/repo/.git/worktrees/x/ORIG_HEAD.lock")
+        self.assertEqual(b["reason"], "sandbox blocked access to C:/work/repo/.git/worktrees/x/ORIG_HEAD.lock")
         self.assertIn("keeps .git, .codex and .agents read-only", b["hint"])
+        self.assertIn("permission_mode='auto'", b["hint"])
 
-    def test_powershell_write_outside_and_inside_the_writable_folders(self):
-        b = self.block("Set-Content C:/other/out.txt x", PS_WRITE)
-        self.assertEqual(b["reason"], "sandbox blocked a write to C:\\other\\out.txt")
+    def test_outside_and_inside_the_writable_folders(self):
+        b = self.block(PS_WRITE)
+        self.assertEqual(b["reason"], "sandbox blocked access to C:\\other\\out.txt")
         self.assertEqual(b["hint"], "outside the pair's writable folders: add it with extra_dirs")
         inside = str(Path(HOME.name) / "shared" / "f.txt")
-        b = self.block("Set-Content f.txt x", f"Set-Content : Access to the path '{inside}' is denied.")
+        b = self.block(f"Set-Content : Access to the path '{inside}' is denied.")
         self.assertIn("inside the pair's writable folders", b["hint"])
 
-    def test_other_tools_name_their_path(self):
-        for cmd, output, path, what in (
-                ("touch /etc/x", "touch: cannot touch '/etc/x': Permission denied", "/etc/x", "a write"),
-                ("mkdir zz", "mkdir: cannot create directory ‘/opt/zz’: Permission denied", "/opt/zz", "a write"),
-                ("python w.py", "PermissionError: [Errno 13] Permission denied: '/srv/o.txt'", "/srv/o.txt",
-                 "access"),
-                ("bash run.sh", "bash: ./run.sh: Permission denied", "./run.sh", "access"),
-                ("Get-Content k", "Get-Content : Access to the path 'C:\\s\\k' is denied.", "C:\\s\\k", "access")):
-            with self.subTest(cmd=cmd):
-                b = self.block(cmd, output)
+    def test_every_block_reads_access_whatever_the_command(self):
+        # 0.31 review: no write-vs-read guess (".lock" reads, git read forms,
+        # compound commands all fooled it).
+        for output in ("Get-Content : Access to the path 'C:\\r\\Cargo.lock' is denied.",
+                       "touch: cannot touch '/etc/x': Permission denied"):
+            with self.subTest(output=output):
+                self.assertTrue(self.block(output)["reason"].startswith("sandbox blocked access to "))
+
+    def test_paths_by_tool(self):
+        for output, path in (
+                ("touch: cannot touch '/etc/x': Permission denied", "/etc/x"),
+                ("mkdir: cannot create directory \u2018/opt/zz\u2019: Permission denied", "/opt/zz"),
+                ("PermissionError: [Errno 13] Permission denied: '/srv/o.txt'", "/srv/o.txt"),
+                ("PermissionError: [Errno 1] Operation not permitted: '/srv/a b'", "/srv/a b"),
+                ("bash: ./run.sh: Permission denied", "./run.sh"),
+                ("/usr/bin/bash: line 3: /opt/a b: Permission denied", "/opt/a b"),
+                ("error: open C:\\Program Files\\x\\y.txt: Permission denied", "C:\\Program Files\\x\\y.txt"),
+                ("error: could not lock config file C:/u/.gitconfig: Permission denied", "C:/u/.gitconfig"),
+                ("Get-Content : Access to the path 'C:\\s\\k' is denied.", "C:\\s\\k")):
+            with self.subTest(output=output):
+                b = self.block(output)
                 self.assertEqual(b["path"], path)
-                self.assertEqual(b["reason"], f"sandbox blocked {what} to {path}")
+                self.assertEqual(b["reason"], f"sandbox blocked access to {path}")
+
+    def test_the_path_comes_from_the_line_that_matched(self):
+        output = "first: Permission denied\nlater: cannot touch '/elsewhere/x': Permission denied"
+        b = self.block(output)
+        self.assertIsNone(b["path"])
 
     def test_no_path(self):
-        b = self.block("cmd /c x", "Access is denied.")
+        b = self.block("Access is denied.")
         self.assertIsNone(b["path"])
         self.assertEqual(b["reason"], "sandbox blocked access (OS permission error)")
+        self.assertIn("add it with extra_dirs", b["hint"])
+
+    def test_read_only_and_plan_pairs_are_the_users_decision(self):
+        inside = str(Path(HOME.name) / "repo-wt-x" / "notes.md")
+        for level in ("read-only", "plan"):
+            with self.subTest(level=level):
+                b = self.block(f"Set-Content : Access to the path '{inside}' is denied.", level)
+                self.assertEqual(b["kind"], "read-only")
+                self.assertEqual(b["reason"], f"sandbox blocked access to {inside} (read-only pair)")
+                self.assertIn("giving it more access is the USER's decision", b["hint"])
+                self.assertNotIn("writable folders", b["hint"])
+                self.assertNotIn("extra_dirs", b["hint"])
+                self.assertFalse(AV.denial_is_sandbox(dict(b, tool_name="exec",
+                                                           tool_input={"command": "x", "detail": "d"})))
 
     def test_exec_result_labels_os_errors_and_keeps_router_denials_as_authorization(self):
         res = CX.CodexAdapter()._build_send_result(  # noqa: SLF001
@@ -102,11 +135,23 @@ class ClassifyTests(unittest.TestCase):
         self.assertIn("ORIG_HEAD.lock", by_kind["sandbox"].reason)
         self.assertEqual(by_kind[None].tool_name, "apply_patch")
 
+    def test_a_read_only_result_reads_as_a_handoff(self):
+        res = CX.CodexAdapter()._build_send_result(  # noqa: SLF001
+            self.spec, [command("Set-Content x", PS_WRITE), MSG, TURN], "", 0, 1, time.time(),
+            model_used="gpt-5.5", permission_level="read-only")
+        out = S._fmt_send_result(res)
+        self.assertIn(f"⛔ PAIR HANDOFF: 1 blocked action(s); {AUTH}", out)
+        self.assertIn("(read-only pair)", out)
+        self.assertNotIn("the Codex sandbox blocked", out)
+        verbose = S._fmt_send_result(res, verbose=True)
+        self.assertNotIn("• sandbox:", verbose)
+        self.assertIn("To retry, the USER must explicitly authorize", verbose)
+
 
 class DisplayTests(unittest.TestCase):
     SANDBOX = PermissionDenial(tool_name="exec", tool_input={"command": "git worktree add ../y",
                                                              "detail": "Permission denied"},
-                               kind="sandbox", path="C:/r/.git/x.lock", reason="sandbox blocked a write to C:/r/.git/x.lock",
+                               kind="sandbox", path="C:/r/.git/x.lock", reason="sandbox blocked access to C:/r/.git/x.lock",
                                hint="keep-out hint")
     GUARDIAN = PermissionDenial(tool_name="guardian-review", tool_input={"rationale": "too risky"})
 
@@ -130,17 +175,18 @@ class DisplayTests(unittest.TestCase):
     def test_send_result_splits_the_groups(self):
         out = S._fmt_send_result(self.result(self.SANDBOX, self.GUARDIAN))
         self.assertIn(f"⛔ PAIR HANDOFF: 1 blocked action(s); {AUTH}", out)
-        self.assertIn("⛔ the Codex sandbox blocked 1 write(s) (an OS permission error, not an approval) — "
+        self.assertIn("⛔ the Codex sandbox blocked 1 action(s) (an OS permission error, not an approval) — "
                       "keep-out hint:", out)
-        self.assertIn("exec: git worktree add ../y — sandbox blocked a write to C:/r/.git/x.lock", out)
+        self.assertIn("exec: git worktree add ../y — sandbox blocked access to C:/r/.git/x.lock", out)
         only = S._fmt_send_result(self.result(self.SANDBOX))
         self.assertNotIn(AUTH, only)
         self.assertNotIn("PAIR HANDOFF", only)
 
     def test_verbose_reply_explains_the_sandbox_apart(self):
         out = S._fmt_send_result(self.result(self.SANDBOX), verbose=True)
-        self.assertIn("• sandbox: the Codex sandbox blocked 1 write(s)", out)
-        self.assertIn("no authorization or approval would let it through", out)
+        self.assertIn("• sandbox: the Codex sandbox blocked 1 action(s)", out)
+        self.assertIn("no approval was asked or refused", out)
+        self.assertIn("raising the level is the USER's decision", out)
         self.assertNotIn("To retry, the USER must explicitly authorize", out)
 
     def test_old_record_with_an_os_error_counts_as_a_sandbox_block(self):
@@ -155,18 +201,18 @@ class DisplayTests(unittest.TestCase):
         state = self.task(self.SANDBOX, self.GUARDIAN)
         status = tool(S.pair_status)(self.name)
         self.assertIn(f"⛔ 1 blocked action(s) in the latest task {state.task_id[:8]} [done]; {AUTH}", status)
-        self.assertIn(f"⛔ in the latest task {state.task_id[:8]} [done], the Codex sandbox blocked 1 write(s)", status)
+        self.assertIn(f"⛔ in the latest task {state.task_id[:8]} [done], the Codex sandbox blocked 1 action(s)", status)
         script = W.install_wait_script(Path(HOME.name) / f"wait-{uuid.uuid4().hex[:8]}.py")
         ns = runpy.run_path(str(script))
         view = {"window_turns": [{"task_id": state.task_id, "kind": "send", "status": "done",
                                   "ended_at": "2026-12-18T00:00:00Z"}]}
         summary = ns["_summary"](self.name, view, [], time.time(), "2026-12-18T00:00:00Z", "idle")
         self.assertIn(f"blocked actions: 1 — {AUTH}:", summary)
-        self.assertIn("sandbox blocks: the Codex sandbox blocked 1 write(s)", summary)
+        self.assertIn("sandbox blocks: the Codex sandbox blocked 1 action(s)", summary)
         notice = H._notice(R.pairs_dir(), self.name, 0, "", ns)
         self.assertIn(f"⛔ 1 blocked action(s); {AUTH}: guardian-review", notice)
-        self.assertIn("⛔ the Codex sandbox blocked 1 write(s) (an OS permission error, not an approval) — "
-                      "keep-out hint: exec: git worktree add ../y — sandbox blocked a write to C:/r/.git/x.lock",
+        self.assertIn("⛔ the Codex sandbox blocked 1 action(s) (an OS permission error, not an approval) — "
+                      "keep-out hint: exec: git worktree add ../y — sandbox blocked access to C:/r/.git/x.lock",
                       notice)
         text = N._notice({"id": "n1", "pair": self.name, "tasks": [state.task_id]}, [state], {}, "")
         self.assertIn("(1 blocked action(s); pair_poll lists them)", text)
