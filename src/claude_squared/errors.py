@@ -22,6 +22,12 @@ NOT_DELIVERED_MESSAGE = (NOT_DELIVERED_PREFIX
 # like any stop.
 CANCELLED_WHILE_QUEUED = "cancelled while queued"
 
+# v0.31 pair_queue(send_now=True) whose steer write may have partly reached
+# the pair: the queued send is withdrawn (status "stopped") so it can never
+# be delivered twice.
+SEND_NOW_UNCERTAIN = ("withdrawn from the queue: pair_queue(send_now=True) could not confirm its steer "
+                      "was delivered; check pair_log before resending")
+
 
 class ServerShuttingDown(PairError):
     """The MCP server is exiting: nothing new may spawn (v0.18.0, fix A)."""

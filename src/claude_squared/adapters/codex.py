@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from claude_squared.adapters.base import PairAdapter
-from claude_squared import connectors
+from claude_squared import codex_plan, connectors
 from claude_squared.adapters.appserver import AppServerClient, error_kind
 from claude_squared.codex_models import (
     CODEX_1M_CONFIG,
@@ -320,6 +320,95 @@ _OS_DENIED_RE = re.compile(
     r"Access to the path '[^']*' is denied|Access is denied|PermissionDenied|"
     r"Permission denied|Operation not permitted|EACCES|EPERM",
 )
+# v0.31: the path an OS permission error names, searched in the one
+# output line that matched _OS_DENIED_RE (the first pattern that matches
+# wins): PowerShell/.NET, git's config lock, any quoted path (git, coreutils
+# — whose quotes are ‘…’ — Python), Python's unquoted Errno form, a shell's
+# "<shell>: <path>: Permission denied", then a bare path. Paths keep their
+# spaces ("C:\Program Files\x").
+_DENIED_PATH_RES = (
+    re.compile(r"Access to the path '(?P<p>[^'\r\n]+)' is denied"),
+    re.compile(r"could not lock config file (?P<p>.+?): (?:Permission denied|Operation not permitted)"),
+    re.compile(r"[‘'\"](?P<p>[^’'\"\r\n]+)[’'\"]\s*:?\s*(?:Permission denied|Operation not permitted)"),
+    re.compile(r"\[Errno (?:1|13)\] (?:Permission denied|Operation not permitted): '(?P<p>[^'\r\n]+)'"),
+    re.compile(r"^\s*(?:\S*/)?(?:bash|sh|zsh|dash)(?:: line \d+)?: (?P<p>[^:\r\n]+): "
+               r"(?:Permission denied|Operation not permitted)"),
+    # A drive path may hold spaces ("C:\Program Files\x"); any other bare
+    # path is the one token before the error, kept whole with a leading
+    # relative segment ("src/foo.txt", resolved against the cwd) — a word
+    # with a slash earlier in the line ("read/write failed for /data/x")
+    # can't take over (0.31 review).
+    re.compile(r"(?P<p>[A-Za-z]:[\\/][^:'\"\r\n]*?)\s*:\s*(?:Permission denied|Operation not permitted)"),
+    re.compile(r"(?:^|\s)(?P<p>[^\s:'\"]*[\\/][^\s:'\"]*):\s*(?:Permission denied|Operation not permitted)"),
+)
+# Folders Codex's sandbox keeps read-only even inside a writable root
+# (measured 2026-10-25 on Windows, codex-cli 0.164: no profile key or
+# --add-dir reaches them).
+_PROTECTED_PARTS = (".git", ".codex", ".agents")
+
+
+def _norm_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path)).rstrip("\\/")
+
+
+def sandbox_block(spec: PairSpec, output: str, match: "re.Match[str]", level: str) -> dict[str, Any]:
+    """v0.31: how to show a command the OS refused inside the Codex sandbox.
+    ``match``: _OS_DENIED_RE's hit in the command's output; ``level``: the
+    turn's permission level. Returns the PermissionDenial fields: the
+    ``path`` the matching line names (None when it names none), ``reason``
+    "sandbox blocked access to <path>" and a ``hint`` chosen by level and
+    path (no guess at write vs read: the 0.31 review found every keyword
+    rule mislabels some command):
+
+    - a read-only sandbox (read-only, plan): ``kind`` "read-only" — more
+      access is the USER's decision, so it is listed with the denials that
+      need authorization, as in 0.30;
+    - otherwise ``kind`` "sandbox": a .git, .codex or .agents folder, which
+      Codex keeps read-only even inside writable folders, needs auto mode
+      (not extra_dirs); a path outside the pair's cwd, extra_dirs and
+      scratch folder needs extra_dirs; one inside them was refused by the
+      file's own permissions."""
+    start = output.rfind("\n", 0, match.start()) + 1
+    end = output.find("\n", match.end())
+    line = (output[start:] if end < 0 else output[start:end]).rstrip("\r")
+    path = None
+    for rx in _DENIED_PATH_RES:
+        m = rx.search(line)
+        if m and m.group("p").strip():
+            path = m.group("p").strip().rstrip(".")
+            break
+    if sandbox_kind(level, spec.backend_options) == "read-only":
+        reason = (f"sandbox blocked access to {path} (read-only pair)" if path
+                  else "sandbox blocked access (OS permission error, read-only pair)")
+        return {"kind": "read-only", "path": path, "reason": reason,
+                "hint": (f"the pair is read-only (permission level '{level}'): giving it more access is the "
+                         "USER's decision")}
+    reason = f"sandbox blocked access to {path}" if path else "sandbox blocked access (OS permission error)"
+    hint = "if the path is outside the pair's writable folders, add it with extra_dirs"
+    if path:
+        parts = {p.lower() for p in re.split(r"[\\/]+", path)}
+        roots = [r for r in [spec.cwd, *(spec.extra_dirs or [])] if r]
+        try:
+            roots.append(str(scratch_dir(spec.name, create=False)))
+        except Exception:
+            pass
+        key = _norm_key(path if os.path.isabs(path) or not spec.cwd else os.path.join(spec.cwd, path))
+        inside = any(key == _norm_key(r) or key.startswith(_norm_key(r) + os.sep) for r in roots)
+        if parts & set(_PROTECTED_PARTS):
+            hint = ("Codex's sandbox keeps .git, .codex and .agents read-only even inside writable folders "
+                    "(extra_dirs doesn't lift it); at permission_mode='auto' the pair can ask to run the "
+                    "command outside the sandbox, or run that git step yourself")
+        elif inside:
+            hint = ("inside the pair's writable folders, so the file's own permissions (or a file in use) "
+                    "refused it, not the folder list")
+        else:
+            # Hedged (0.31 review): the block may have been a read, which
+            # extra_dirs would not change.
+            hint = ("outside the pair's writable folders: if it was a write, add the folder with extra_dirs; "
+                    "a refused read there is the OS's own permission")
+    return {"kind": "sandbox", "path": path, "reason": reason, "hint": hint}
+
+
 _MODEL_UNSUPPORTED_RE = re.compile(
     r"model is not supported|Model metadata for .* not found|invalid_request_error",
     re.IGNORECASE,
@@ -1853,6 +1942,13 @@ def read_last_token_count(rollout: Path | None) -> dict[str, Any] | None:
     in chunks and returns at the first valid token_count; a long old thread
     must not stall exec supervision on every ten-second sample. None for a
     compressed rollout (unreadable until Codex restores it)."""
+    record = read_last_token_count_record(rollout)
+    return record["payload"] if record else None
+
+
+def read_last_token_count_record(rollout: Path | None) -> dict[str, Any] | None:
+    """``read_last_token_count``'s whole rollout line: its ``timestamp`` says
+    when the payload was written (v0.31: the plan-usage figure's age)."""
     if rollout is None or is_compressed_rollout(rollout):
         return None
     try:
@@ -1866,7 +1962,7 @@ def read_last_token_count(rollout: Path | None) -> dict[str, Any] | None:
                     continue
                 pl = d.get("payload") if isinstance(d, dict) else None
                 if isinstance(pl, dict) and d.get("type") == "event_msg" and pl.get("type") == "token_count":
-                    return pl
+                    return d
     except OSError:
         pass
     return None
@@ -3425,7 +3521,12 @@ class CodexAdapter(PairAdapter):
         # Context: prefer the rollout's token_count (effective window + last
         # call size); fall back to turn usage vs the cache's window.
         rollout = self.transcript_path(spec)
-        tc = read_last_token_count(rollout)
+        tc_record = read_last_token_count_record(rollout)
+        tc = tc_record["payload"] if tc_record else None
+        # v0.31: the account's plan position, stamped with the rollout line's
+        # own time (a turn that wrote no token_count leaves an older one).
+        codex_plan.record((tc or {}).get("rate_limits"), camel=False,
+                          seen_at=(tc_record or {}).get("timestamp"))
         info = (tc or {}).get("info") or {}
         window = int(info.get("model_context_window") or 0)
         if not window:
@@ -3488,7 +3589,9 @@ class CodexAdapter(PairAdapter):
         # denied" / "Operation not permitted" (POSIX). Inside a workspace-
         # write sandbox that is the sandbox speaking — report it as a denial
         # so the PAIR HANDOFF fires instead of a silent "BLOCKED" reply.
-        if permission_level != "unrestricted":
+        # No sandbox at all (unrestricted, or backend_options' danger-full-
+        # access): an OS error is the OS speaking, not a sandbox block.
+        if permission_level != "unrestricted" and sandbox_kind(permission_level, spec.backend_options) != "none":
             for e in events:
                 if e.get("type") != "item.completed":
                     continue
@@ -3501,9 +3604,12 @@ class CodexAdapter(PairAdapter):
                 out = _GIT_IGNORE_WARNING_RE.sub("", out)
                 if denied := _OS_DENIED_RE.search(out):
                     cmd = self._item_preview(it)
+                    # v0.31: labelled as the sandbox's block (path, hint),
+                    # not as a call that needs the user's authorization.
                     denials.append(PermissionDenial(
                         tool_name="exec", tool_use_id=str(it.get("id") or "") or None,
                         tool_input={"command": cmd[:200], "detail": denied.group(0)[:200]},
+                        **sandbox_block(spec, out, denied, permission_level),
                     ))
         if permission_level in ("workspace", "auto") and _READONLY_DEGRADE_RE.search(stderr or ""):
             notes.append(

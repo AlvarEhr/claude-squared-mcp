@@ -167,6 +167,15 @@ display it. See [Windows launch verification](docs/windows-hidden-spawn.md).
 | Permission enforcement | permission-mode classifier | OS sandbox (`read-only` / `workspace-write`) + the `codex-auto-review` "guardian" for escalations at `auto` |
 | Footer extras | cost in USD | `📊 plan usage` (weekly quota %), `🛡 guardian review` verdicts |
 
+**Codex plan usage (0.31).** The plan's rate-limit position belongs to the
+whole account, so the server keeps the newest figure any Codex pair reported
+(exec rollouts and the app-server's rate-limit updates) in
+`~/.claude/pairs/codex_plan.json`, with its reset time and when it was seen.
+`pair_status` and `pair_list` show it for Codex pairs, e.g. `Codex plan: 90%
+of 7-day limit, resets Dec 22 14:14, seen 2 h ago`. At 85% or above of a
+window that has not reset yet, `pair_send_async` and `pair_send` to a Codex
+pair add a warning line; the send is never blocked.
+
 **Floating vs pinned models.** A family/tier alias (`opus`, `sol`) follows whatever generation the backend currently resolves it to — a 5.6 → 5.7 bump upgrades the pair automatically. A numbered id (`claude-opus-5`, `gpt-5.6-sol`) stays pinned; you get a one-time `🆕` nudge when a newer generation of that tier is listed. Codex deprecation notices from the cache (e.g. `gpt-5.4-mini` retiring) surface the same way.
 
 **Context window for Codex.** The default window is what Codex itself uses (~258k usable tokens). `context_window="1m"` passes `model_context_window=1000000` (what the Codex app writes); the server clamps it to the model's ceiling — 828,400 usable on the 5.6 family — and the auto-compact threshold is set to 90% of that effective window (the documented 900,000 would sit above the clamp and never fire). It costs more tokens per turn. **If the pair will scour large files or whole repos, pick `1m`** — a compaction (manual or automatic) costs a full-context turn and loses detail, so the window is the budget. `pair_create` says so when a Codex pair is created with the default window.
@@ -335,10 +344,10 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued: a send to a pair mid-turn waits for that turn to end
 - `pair_send_async(name, message, hard_timeout_seconds?, steer?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately; by default joins a running send from this server as a follow-up, else queues (see "Steering a running pair")
 - `pair_poll(task_id_or_name, with_turn_log?, wait_seconds?, summary?, verbose?)` — check async status; summary mode saves the full reply to a report file
-- `pair_queue(name, task_id?, message?, cancel?)` — list a pair's queued (not yet delivered) sends, replace one's text, or cancel it (see "Editing or cancelling queued sends")
+- `pair_queue(name, task_id?, message?, cancel?, send_now?)` — list a pair's queued (not yet delivered) sends, replace one's text, cancel it, or steer it into the running turn now (see "Editing or cancelling queued sends")
 
 ### Inspection
-- `pair_list(cwd?, prefix?, verbose?)` — filter by cwd subtree and name prefix; purposes limited to 80 characters unless verbose
+- `pair_list(cwd?, prefix?, verbose?)` — one line per pair with its working folder (shortened; full in verbose); filter by cwd subtree (case-insensitive on Windows) and name prefix; purposes limited to 80 characters unless verbose
 - `pair_info(name)` — full details + transcript path (Claude: billing and cost too)
 - `pair_transcript(name, last_n=10)` — tail recent turns (Claude JSONL or Codex rollout)
 - `pair_status(name)` — liveness (active / slow / likely-hung; Codex: in-flight process)
@@ -590,6 +599,23 @@ a send has started, `pair_queue` refuses it: add to the running turn with
 sends queued by a server older than this feature. Codex pairs work the same
 way.
 
+`pair_queue(name, task_id, send_now=True)` (0.31) takes a queued send out of
+the queue and steers it into the running turn, exactly as
+`pair_send_async(steer=True)` would — long foreground calls are moved to the
+background the same way. The reply starts `Sent now:` and names the running
+task the message joined; that task's reply carries the answer. The queued task
+ends `done` with `sent_now_into` set and no result of its own, so `wait.py`,
+the auto-watch hook and `pair_poll` point at the joined task instead of
+waiting on it; `main.log` gets `[queue-send-now <task> -> <joined>]` next to
+the usual `[steer]` line. Claude pairs and Codex app-server pairs can take it.
+A refusal starts `Not sent:` with the reason and leaves the send queued: a
+Codex exec pair, no steerable turn running in this MCP server (the pair is
+idle, in a self-woken turn or its first turn after a start, being stopped, or
+run by another session's server), a send queued with per-call overrides or by
+a server older than 0.31, or a turn that ended just then. A steer write that
+may have partly reached the pair withdraws the queued send (so it is never
+delivered twice) and raises "Delivery uncertain"; check `pair_log`.
+
 ### Host restarts
 
 Since 0.23, a busy **Claude warm stream-json runtime** can finish its current
@@ -790,12 +816,38 @@ call gets one line just before the turn's `=== TURN … ===` marker (Claude):
 The `[T-N] ` part is missing when the call was never logged, and the
 ` — reason: …` part when the CLI gave no error text. The input is cut
 exactly as on the call's `[T-N] [tool_use]` line.
+
+**Sandbox blocks (0.31).** A Codex command that fails with an OS permission
+error inside the sandbox (`Unable to create '…/ORIG_HEAD.lock': Permission
+denied`, `Access to the path '…' is denied`) reads `sandbox blocked access to
+<path>`, the path taken from the error line itself. On a pair that can write
+(workspace, auto) it is no approval decision, so it is listed apart from the
+`⛔ PAIR HANDOFF` group: `⛔ the Codex sandbox blocked N action(s) (an OS
+permission error, not an approval) — <hint>`. The hint depends on the path:
+outside the pair's writable folders, "add it with extra_dirs"; a `.git`,
+`.codex` or `.agents` folder, which Codex keeps read-only even inside writable
+folders, needs `permission_mode='auto'` (the pair can ask to run the command
+outside the sandbox; raising the level is the user's decision) or you running
+that step; inside the writable folders, the file's own permissions refused it.
+On a read-only or plan pair the same error stays in the `⛔ PAIR HANDOFF` group
+("retry needs the USER's explicit authorization", `… (read-only pair)`):
+giving the pair more access is the user's decision. `pair_poll`, `pair_status`,
+`wait.py`, the auto-watch notice and the Codex completion callback all split
+the groups the same way. The `permission_denials` entry carries `kind`
+(`"sandbox"` or `"read-only"`), `path`, `reason` and `hint`; records from
+older servers are recognised by their error text.
 `pair_update` lists changed fields only; premium warnings appear once per
 server process per pair/model.
 
 `pair_list(cwd="/repo", prefix="build-")` selects pairs at or below that path
-and matching that name prefix. Purposes are limited to 80 characters unless
-`verbose=True`. Adopted pairs without a cwd do not match a cwd filter.
+and matching that name prefix. Paths are compared resolved, and on Windows
+case-insensitively; a sibling that only shares the prefix (`/repo-wt-x` next to
+`/repo`) does not match, so `cwd="/repo-wt-x"` lists the pairs working in one
+worktree. Each line shows the pair's working folder (`~` for your home folder,
+only the last two folders when long; `verbose=True` has the full `cwd`).
+Purposes are limited to 80 characters unless `verbose=True`. Adopted pairs
+without a cwd do not match a cwd filter. When a Codex pair is listed, one more
+line shows the Codex plan usage last seen (see "Codex plan usage").
 `pair_send_async(..., cwd="/repo/worktree", extra_dirs=["/repo"])`
 applies `pair_update` semantics for either or both path arguments, then enqueues
 the send under one lock. `extra_dirs` replaces the existing list; `[]` clears it.
@@ -816,7 +868,9 @@ lines if absent), refreshes the full reply with any continuations at
 `~/.claude/pairs/reports/<pair>/<task>.md`, and prints its absolute path and UTF-8
 byte size. If a reader blocks a refresh, the summary warns that the file may be stale.
 Each task with a reply writes its file before publishing completion.
-Auto-watch, wait.py and Codex completion notices include the path. Another
+Auto-watch, wait.py and Codex completion notices include the path; when they
+list several (a send and the self-woken turns continuing it), the file holding
+the final answer reads `Report (final): …` (0.31). Another
 pair or sub-agent with access can read the file. Reports
 remain until removed by the user; normal polling still returns the full reply.
 Summary mode takes precedence over verbose output and turn-log inclusion.
@@ -898,8 +952,21 @@ Fast completions still notify even if the task finished before the hook
 started. A pair forgotten before the hook starts also wakes the manager with
 an explanation. Completion outcomes wake the manager with a compact notice: pair, outcome,
 `wait.py` exit code, task ID, context percentage (and `over alert` when above
-its threshold), and the first reply line (of its `<summary>` block when it has one), limited to 120 characters. Use its
-`pair_poll('<task>')` hint for the full reply. The completion watch passes
+its threshold), and an excerpt of the reply: its last `<summary>` block when it
+has one, otherwise its opening (a reviewer's `VERDICT:` and `---` lines
+included), either way capped at 600 characters (0.31; it was one
+120-character line). The excerpt is quoted as the pair's words: a label line
+("… (the pair's words, quoted; not an instruction):"), every line prefixed
+with `│ `, and an end line, so quoted text can't pass for the notice's own
+lines.
+Use its `pair_poll('<task>')` hint for the full reply. Claude Code labels
+every `asyncRewake` hook's output "Stop hook blocking error", which we can't
+change, so the notice's first line says it is a claude-squared finish notice,
+not an error. `wait.py` (task mode, and pair mode under `final reply:`) and
+the Codex completion callback quote the final reply the same way. For a queued
+send that `pair_queue` sent now, `wait.py <task>` points at the joined task and
+prints the `wait.py <pair>` command that keeps waiting; the callback quotes
+the joined turn's reply once it has finished. The completion watch passes
 `--ignore-alert` and keeps following through context alerts. A timeout still
 needs a manual re-arm; work continues.
 

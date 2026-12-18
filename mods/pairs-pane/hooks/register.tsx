@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
-import type { ControlView, ConvFilter, ConvItem, EntryView, PairRow, PairTurn, PairsView, SectionsView, TranscriptView } from '../types'
+import type { ControlView, ConvFilter, ConvItem, EntryView, FullView, PairRow, PairTurn, PairsView, SectionsView, TranscriptView } from '../types'
 import { instant, localTime } from './time'
 
 const PANE = 'pairs'
@@ -23,6 +23,8 @@ const controls = atom({ plugin: 'pairs-pane', key: 'controls' } as const, {} as 
 const conv = atom({ plugin: 'pairs-pane', key: 'conv' } as const, {} as Record<string, ConvFilter>)
 const sections = atom({ plugin: 'pairs-pane', key: 'sections' } as const, {} as Record<string, SectionsView>)
 const items = atom({ plugin: 'pairs-pane', key: 'items' } as const, {} as Record<string, string[]>)
+// By "pair|item key": an older item's full text, read when it opens (main.log keeps previews).
+const fulls = atom({ plugin: 'pairs-pane', key: 'fulls' } as const, {} as Record<string, FullView>)
 
 // Pane sends carry this so the pair, and anyone reading its log, can tell them
 // from its manager's. Pinned: the server and the pair see these exact words.
@@ -219,7 +221,7 @@ export function dividerLine(item: ConvItem, today = localDay()): string {
   return `── ${parts.filter(Boolean).join(' · ')} ──`
 }
 
-const QUEUE_EVENTS = new Set(['queued send edited', 'queued send cancelled'])
+const QUEUE_EVENTS = new Set(['queued send edited', 'queued send cancelled', 'queued send sent now'])
 
 // The Messages switch keeps who said what to whom; the pair's own narration and events go.
 const MESSAGE_KINDS = new Set(['turn', 'send', 'steer', 'reply', 'to_session', 'from_session'])
@@ -364,6 +366,12 @@ let queueListedAt: number | null = null
 let queueRefused = false
 let queueRefusedAt = 0
 let queueProbed = false
+// Whether pair_queue takes send_now (claude-squared 0.31): the session's tool
+// list carries names and descriptions, never input schemas, so the server's
+// description naming `send_now` says so. Unknown or absent hides Send now, as
+// does a server that answered a Send now as if it had no such argument.
+let sendNowTool = false
+let sendNowRefused = false
 const QUEUE_TOOL = 'mcp__pair__pair_queue'
 const QUEUE_LIST_MS = 30000
 const QUEUE_RETRY_MS = 10 * 60 * 1000
@@ -468,12 +476,17 @@ async function listQueueTool($: EngineInterface) {
     if (queueRefused && now - queueRefusedAt >= QUEUE_RETRY_MS) { queueRefused = false; queueProbed = false }
     if (queueListedAt != null && now - queueListedAt < QUEUE_LIST_MS) return
     queueListedAt = now
-    const names = (await $.tool.list()).map(tool => tool.name)
+    const tools = await $.tool.list()
+    const names = tools.map(tool => tool.name)
     const listed = names.includes(QUEUE_TOOL) ? 'yes' : names.some(name => name.startsWith('mcp__pair__')) ? 'no' : null
+    const described = /\bsend_now\b/.test(tools.find(tool => tool.name === QUEUE_TOOL)?.description || '')
+    // Newly described: the server was upgraded since a refusal.
+    if (described && !sendNowTool) sendNowRefused = false
+    sendNowTool = described
     // The tool appeared: the server was upgraded (or reconnected) since its refusal.
     if (listed === 'yes' && queueTool !== 'yes') queueRefused = false
     queueTool = listed
-  } catch { queueTool = null }
+  } catch { queueTool = null; sendNowTool = false }
 }
 
 function start($: EngineInterface) {
@@ -621,6 +634,40 @@ async function toggleItem($: EngineInterface, pair: string, key: string) {
     const list = value[pair] || []
     return { ...value, [pair]: list.includes(key) ? list.filter(item => item !== key) : [...list, key].slice(-100) }
   })
+}
+
+// The full texts kept: the newest reads win.
+const FULLS_KEPT = 40
+const fullReads = new Set<string>()
+
+function keepFulls(value: Record<string, FullView>, id: string, next: FullView): Record<string, FullView> {
+  const { [id]: _old, ...rest } = value
+  const ids = Object.keys(rest)
+  for (const old of ids.slice(0, Math.max(0, ids.length - FULLS_KEPT + 1))) delete rest[old]
+  return { ...rest, [id]: next }
+}
+
+// An older item's full text (reader 0.5.0 `item`): main.log keeps only a
+// preview, so the reader finds it in the turn's task record or the transcript.
+// A read that failed is retried at the next open; "not found" stands.
+export async function loadFull($: EngineInterface, pair: string, key: string, item: ConvItem) {
+  const id = `${pair}|${key}`
+  const known = (await read($, fulls))[id]
+  if (fullReads.has(id) || (known && !known.loading && !known.retry)) return
+  fullReads.add(id)
+  try {
+    await update($, fulls, value => keepFulls(value, id, { loading: true }))
+    let got: FullView
+    try {
+      const data = (await readOnce($, { item: { pair, kind: item.kind, ref: item.ref ?? null, text: item.text ?? '' } }))?.item
+      got = typeof data?.text === 'string' && data.text ? { loading: false, text: data.text }
+        : { loading: false, text: null, note: typeof data?.note === 'string' && data.note ? data.note : 'the full text could not be read' }
+    } catch (error) {
+      got = { loading: false, text: null, retry: true,
+        note: `the pair reader failed (${error instanceof Error ? error.message : String(error)})` }
+    }
+    await update($, fulls, value => keepFulls(value, id, got))
+  } finally { fullReads.delete(id) }
 }
 
 async function closeTranscript($: EngineInterface) {
@@ -951,6 +998,91 @@ async function queueDone($: EngineInterface, name: string, task: string, action:
   requestRefresh($)
 }
 
+// What pair_queue(send_now=True) (claude-squared 0.31) did: a success's first
+// line starts "Sent now:" and names the running task it joined; a refusal
+// starts "Not sent:" with the reason (as an error result, or an ok one). A
+// server without send_now ignores the argument and asks for a message or a
+// cancel; one without pair_queue doesn't know the tool.
+// A write that may have partly reached the pair raises "Delivery uncertain: …"
+// (the server withdraws the queued send so it is never delivered twice): neither
+// sent nor refused. `detail`: the server's own first line, for the manager's note.
+export type SendNowOutcome = { kind: 'sent' | 'refused' | 'uncertain' | 'unsupported' | 'error'; line: string; detail?: string }
+
+export const SEND_NOW_UNSUPPORTED = 'Sending a queued send now needs claude-squared 0.31'
+
+export function sendNowOutcome(reply: string, ok: boolean, task: string): SendNowOutcome {
+  const id = task.slice(0, 8)
+  const lines = reply.split('\n').map(line => line.trim().replace(/^(?:Error calling tool '?pair_queue'?:\s*|Error:\s*)/i, ''))
+  const first = lines.find(Boolean) || ''
+  const sent = /^Sent now:\s*/i.exec(first)
+  if (sent) {
+    const joined = /joined running task (\S+?)(?=[\s,;.]|$)/.exec(first)?.[1]
+    return { kind: 'sent', detail: first, line: joined ? `Queued send ${id} sent now into running task ${joined.slice(0, 8)}`
+      : oneLine(`Queued send ${id} sent now: ${first.slice(sent[0].length)}`, 300) }
+  }
+  const uncertain = /^Delivery uncertain:\s*/i.exec(first)
+  if (uncertain) return { kind: 'uncertain', detail: first, line: oneLine(`Delivery of ${id} uncertain: the text may have `
+    + `reached the pair. ${first.slice(uncertain[0].length)}`, 400) }
+  const refused = /^Not sent:\s*/i.exec(first)
+  if (refused) return { kind: 'refused', line: oneLine(`Not sent: ${first.slice(refused[0].length) || 'the server refused'}`, 300) }
+  if (/unknown tool|no such tool|tool\b[^\n]*\bnot (found|available|exist)|not a known tool/i.test(reply)
+    || /^Pass message=|unexpected keyword argument|extra (inputs|fields) (are )?not permitted/i.test(first)) {
+    return { kind: 'unsupported', line: SEND_NOW_UNSUPPORTED }
+  }
+  if (ok && first) return { kind: 'sent', detail: first, line: oneLine(`Queued send ${id} sent now: ${first}`, 300) }
+  return { kind: 'error', line: oneLine(first ? `Not sent: ${first}` : 'Not sent: the call failed', 300) }
+}
+
+// The manager's note keeps the server's words: the joined task to poll, or
+// why delivery is uncertain.
+export function sendNowNote(name: string, task: string, outcome: SendNowOutcome, foreign = false): string {
+  const said = (outcome.detail || outcome.line).replace(/\.$/, '')
+  const head = outcome.kind === 'uncertain'
+    ? `The user tried to send queued send ${task} to ${name} now from the Pairs pane; the server says: ${said}.`
+    : `The user sent queued send ${task} to ${name} now from the Pairs pane: ${said}.`
+  return head + (foreign ? ` ${FOREIGN_SEND}` : '')
+}
+
+function sendNowShown(): boolean {
+  return sendNowTool && !sendNowRefused && queueEditable()
+}
+
+// Send now: the queued send joins the running turn instead of waiting for it
+// to end; with several queued, each has its own button. The send stays queued
+// on a refusal.
+async function sendQueuedNow($: EngineInterface, name: string, task: string, foreign = false) {
+  const key = `${name}|${task}`
+  if (queueing.has(key) || !sendNowShown()) return
+  const current = (await read($, controls))[name] || {}
+  if (current.editing?.task === task) {
+    await setControl($, name, value => ({ ...value, hint: `Save or close the edit of ${task.slice(0, 8)} first; Send now would send its old text.` }))
+    return
+  }
+  const since = epoch
+  const arm = queueArms.get(name)
+  if (arm?.task === task) { queueArms.delete(name); arm.cancel() }
+  queueing.add(key)
+  try {
+    await setControl($, name, value => ({ ...value, queueArmed: value.queueArmed === task ? null : value.queueArmed,
+      sendingNow: task, hint: null, reply: null }), since)
+    let reply = ''
+    let ok = false
+    try {
+      const result = await $.mcp.call('pair', 'pair_queue', { name, task_id: task, send_now: true })
+      ok = !result.isError
+      reply = replyText(result)
+    } catch (error) { reply = error instanceof Error ? error.message : String(error) }
+    const outcome = sendNowOutcome(reply, ok, task)
+    if (since !== epoch) return
+    if (outcome.kind === 'unsupported') sendNowRefused = true
+    await setControl($, name, value => ({ ...value, sendingNow: value.sendingNow === task ? null : value.sendingNow,
+      reply: { text: outcome.line, error: outcome.kind !== 'sent' && outcome.kind !== 'uncertain',
+        ...(outcome.kind === 'uncertain' ? { warning: true } : {}) } }), since)
+    if (outcome.kind === 'sent' || outcome.kind === 'uncertain') tellManager($, sendNowNote(name, task, outcome, foreign), since)
+    requestRefresh($)
+  } finally { queueing.delete(key) }
+}
+
 // Edit: read the queued send's full text (the card's preview is cut and
 // flattened) and open the send box on it, without the pane prefix.
 async function editQueued($: EngineInterface, name: string, task: string, foreign = false) {
@@ -1132,6 +1264,7 @@ export const register: Register = (on, configured) => {
     const filters = await read($, conv)
     const opens = await read($, sections)
     const toggled = await read($, items)
+    const fullTexts = await read($, fulls)
     // A pane opened before any surface attached stopped polling; the first
     // drawing after a surface places it starts the reads again.
     if (wanted && !cancel) { start($); requestRefresh($) }
@@ -1318,7 +1451,9 @@ export const register: Register = (on, configured) => {
       if (item.kind === 'from_session') return { who: `from ${item.label || item.to || 'session'}`, body }
       if (item.kind === 'event' && QUEUE_EVENTS.has(item.label || '')) {
         // pair_queue's own changes (reader 0.4.0): bookkeeping, not trouble.
-        const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${item.label === 'queued send edited' ? 'edited' : 'cancelled'}`
+        const how = item.label === 'queued send edited' ? 'edited' : item.label === 'queued send cancelled' ? 'cancelled'
+          : `sent now${item.into ? ` into ${item.into.slice(0, 8)}` : ''}`
+        const what = `queued send${item.task ? ` ${item.task.slice(0, 8)}` : ''} ${how}`
         return { who: body ? `${what}: ${body}` : what, body: '', quiet: true }
       }
       // A compaction's token counts ("150k → 30k tokens (auto)"): bookkeeping too.
@@ -1363,14 +1498,28 @@ export const register: Register = (on, configured) => {
           // A message to another session opens its full call, as Tool activity does.
           const call = item.kind === 'to_session' && item.tag ? `conv|${key}` : null
           const shown = call && opened?.pair === row.name && opened.key === call ? opened : null
-          const press = call ? () => { void toggleEntry($, row.name, call, item.tag!) } : toggle
+          // A preview main.log cut (reader 0.5.0 `more`) opens to its full text,
+          // read on the click; one whose full text was not found shows whole,
+          // as nothing more can open.
+          const cut = !call && !!item.more
+          const full = cut ? fullTexts[`${row.name}|${key}`] : undefined
+          const missing = !!full && !full.loading && full.text == null && !full.retry
+          const press = call ? () => { void toggleEntry($, row.name, call, item.tag!) }
+            : cut ? () => { void toggleItem($, row.name, key); if (!open) void loadFull($, row.name, key, item) } : toggle
+          const expandable = !!call || (cut ? !missing : short !== body)
+          const fullBody = full?.text ? (full.text.startsWith(PANE_PREFIX) ? full.text.slice(PANE_PREFIX.length) : full.text) : null
+          const opens = open && !call
           return <Box key={`conv-${row.name}-${index}`} flexDirection="column" minWidth={0}>
             <Text {...cap} {...semi} color={color} dimColor={!color || dim}>{who}{when ? ` · ${when}` : ''}</Text>
-            {body && (short !== body || call
+            {body && (expandable
               ? <Button key={`conv-item-${row.name}-${index}`} plain onPress={press}>
-                <Text {...cap} wrap="wrap" dimColor={dim}>{open && !call ? body : short}</Text>
+                <Text {...cap} wrap="wrap" dimColor={dim}>{opens ? fullBody ?? body : short}</Text>
               </Button>
               : <Text {...cap} wrap="wrap" dimColor={dim}>{body}</Text>)}
+            {opens && cut && full?.loading && <Text {...cap} dimColor>loading the full text…</Text>}
+            {opens && cut && !full && <Button key={`conv-full-${row.name}-${index}`} plain dimColor label="Show full text"
+              onPress={() => { void loadFull($, row.name, key, item) }} />}
+            {cut && full?.note && (missing || opens) && <Text {...cap} dimColor wrap="wrap">Preview only: {full.note}.</Text>}
             {shown && entryDetail({ at: item.at || '', kind: item.kind, text: body }, shown)}
           </Box>
         })}
@@ -1443,6 +1592,9 @@ export const register: Register = (on, configured) => {
           <Box flexShrink={1} flexGrow={1} minWidth={0} overflow="hidden">{line(text)}</Box>
           <Button key={`queue-edit-${row.name}-${task}`} plain dimColor label={c.editing?.task === task ? 'Editing' : 'Edit'}
             onPress={() => { void editQueued($, row.name, task, foreign) }} />
+          {sendNowShown() && <Button key={`queue-now-${row.name}-${task}`} plain dimColor
+            label={c.sendingNow === task ? 'Sending…' : 'Send now'}
+            onPress={() => { void sendQueuedNow($, row.name, task, foreign) }} />}
           <Button key={`queue-cancel-${row.name}-${task}`} plain dimColor={c.queueArmed !== task}
             label={c.queueArmed === task ? 'Confirm cancel' : 'Cancel'}
             onPress={() => { void cancelQueued($, row.name, task, foreign) }} />
@@ -1492,7 +1644,8 @@ export const register: Register = (on, configured) => {
         {c.queueArmed && <Text {...cap} dimColor wrap="wrap">Confirm within 3 s to drop queued send {c.queueArmed.slice(0, 8)}; the task ends stopped.</Text>}
         {c.queueArmed && foreign && <Text {...cap} color="warning" wrap="wrap">{FOREIGN_QUEUED}</Text>}
         {c.hint && <Text {...cap} color="warning" wrap="wrap">{c.hint}</Text>}
-        {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : undefined} dimColor={!c.reply.error}>{c.reply.text}</Text>}
+        {c.reply && <Text {...cap} wrap="wrap" color={c.reply.error ? 'error' : c.reply.warning ? 'warning' : undefined}
+          dimColor={!c.reply.error && !c.reply.warning}>{c.reply.text}</Text>}
       </Box>
     }
 

@@ -4,6 +4,60 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `pair_queue(name, task_id, send_now=True)` steers a queued send into the
+  running turn now, as `pair_send_async(steer=True)` would. The reply starts
+  `Sent now:` and names the running task it joined; the queued task ends
+  `done` with `sent_now_into`, so watchers point at the joined task. Claude
+  pairs and Codex app-server pairs; a refusal starts `Not sent:` and the send
+  stays queued.
+- Codex plan usage is kept account-wide (last figure seen, its reset time and
+  age) and shown by `pair_status` and `pair_list` for Codex pairs. Sends to a
+  Codex pair warn at 85% or above; they are never blocked.
+- `pair_list` lines show each pair's working folder, shortened.
+
+### Changed
+
+- Codex commands the sandbox blocked with an OS permission error read
+  "sandbox blocked access to <path>". On a workspace or auto pair they are
+  listed apart from approval denials, with a hint (`extra_dirs`, or why it
+  won't help for `.git`), instead of "retry needs the USER's explicit
+  authorization"; on a read-only or plan pair they keep that wording, since
+  more access is the user's decision. This applies in `pair_poll`,
+  `pair_status`, `wait.py`, the auto-watch notice and the Codex completion
+  callback.
+- Finish notices (auto-watch hook, `wait.py`, Codex completion callback)
+  quote an excerpt of the final reply: its last `<summary>` block, else its
+  opening, capped at 600 characters (was one ~120-character line; the
+  callback quoted nothing). The excerpt is framed as the pair's words: a
+  label, every line prefixed with `│ `, an end line. The hook notice starts
+  with a line saying it is a finish notice, not an error, since Claude Code
+  labels every async hook's output "Stop hook blocking error".
+- When a notice lists several report files, the one holding the final answer
+  reads `Report (final): …`.
+
+### Fixed
+
+- `pair_list(cwd=…)` compares resolved paths case-insensitively on Windows
+  explicitly, and the tool description says how the subtree filter matches.
+
+### Pairs pane 0.5.0
+
+- **Fixed: older conversation items now expand to their full text.** `main.log`
+  keeps previews (300 characters for a send, 400 for pair text, 2000 for a
+  steer), so opening an older item showed the same preview again. The pane now
+  reads the full text when the item opens, from its task record (the send's
+  message, the task's replies) or else the session transcript. It shows
+  "loading…" meanwhile, and a "Preview only" note when the text can't be
+  found. Only items with more to show are offered as expandable.
+- **Added: Send now on queued sends.** Each queued send gets a button that
+  delivers it into the running turn, through `pair_queue(..., send_now=True)`.
+  A refusal shows its reason and leaves the send queued. The button appears
+  only when the server's `pair_queue` offers `send_now`.
+
 ## [0.30.0] — 2026-12-17
 
 ### Added

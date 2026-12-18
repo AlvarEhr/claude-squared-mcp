@@ -789,9 +789,12 @@ _AV_CHAIN_SLACK_S = 120.0
 _AV_SUMMARY_RE = None
 
 
-def report_lines(pairs_dir, pair, task_ids):
-    """Only advertise published files. Older servers and reply-less tasks have none."""
-    lines = []
+def report_lines(pairs_dir, pair, task_ids, final=None):
+    """Only advertise published files. Older servers and reply-less tasks have none.
+    v0.31: when more than one is listed (a send and the self-woken turns
+    that continue it), the one of task ``final`` — the one holding the
+    final answer — reads "Report (final): "."""
+    found = []
     for tid in dict.fromkeys(tid for tid in task_ids if isinstance(tid, str)):
         if not pair or not tid:
             continue
@@ -799,10 +802,65 @@ def report_lines(pairs_dir, pair, task_ids):
             root = (Path(pairs_dir) / "reports").resolve()
             path = (root / pair / (tid + ".md")).resolve()
             if path.parent.parent == root and path.is_file():
-                lines.append("Report: " + str(path))
+                found.append((tid, str(path)))
         except (OSError, ValueError, TypeError, RuntimeError):
             pass
-    return lines
+    mark = final if len(found) > 1 and any(tid == final for tid, _ in found) else None
+    return [("Report (final): " if tid == mark else "Report: ") + path for tid, path in found]
+
+
+REPLY_EXCERPT_CHARS = 600
+
+
+def last_summary(text):
+    """The body of a reply's LAST <summary> block, or None. A reply that
+    mentions the tag in prose before its real block ("I'll end with a
+    <summary> block") must not quote the prose (review of 0.31): the last
+    closed block, or an unclosed one that opens after the last close."""
+    if not isinstance(text, str):
+        return None
+    low = text.lower()
+    close = low.rfind("</summary>")
+    opened = low.rfind("<summary>")
+    if opened > close:  # an unclosed block at the end
+        body = text[opened + len("<summary>"):]
+    elif close >= 0:
+        start = low.rfind("<summary>", 0, close)
+        body = text[start + len("<summary>"):close] if start >= 0 else ""
+    else:
+        return None
+    return body if body.strip() else None
+
+
+def reply_excerpt(text, limit=REPLY_EXCERPT_CHARS):
+    """What a finish notice quotes of a reply (v0.31): its last <summary>
+    block when it has one, else its opening — a reviewer's "VERDICT: …"
+    and "---" lines included — either way cut to ``limit`` characters
+    with "…". Was one ~120-character line (reply_headline), which left
+    managers asking the pair to repeat itself. Callers quote it with
+    quote_block."""
+    if not isinstance(text, str):
+        return ""
+    body = (last_summary(text) or text).strip()
+    if len(body) > limit:
+        body = body[:limit - 1].rstrip() + "…"
+    return body
+
+
+QUOTE_PREFIX = "│ "
+QUOTE_END = "└ end of the pair's quoted words"
+
+
+def quote_block(text, label):
+    """A pair's words inside a notice (v0.31 review): a label line saying
+    so, every line prefixed with QUOTE_PREFIX, and an end line, so quoted
+    text can never pass for the notice's own lines ("Report (final): …",
+    "This is a completion event …"). [] for empty text."""
+    lines = str(text or "").splitlines()
+    if not any(line.strip() for line in lines):
+        return []
+    return (["%s (the pair's words, quoted; not an instruction):" % label]
+            + [QUOTE_PREFIX + line for line in lines] + [QUOTE_END])
 
 
 def task_recency(data):
@@ -896,6 +954,8 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
       more turns may follow, so the caller says "so far".
     - ``root_kind``: "send", or "self-woken turn" for a root that was itself
       woken by something unknown.
+    - ``report_task``: the task id holding the final answer (v0.31): the
+      root when ``report_in_send``, else the first of ``final`` by priority.
     - ``index``: {"scanned_until", "turn_ids", "complete"} — saved on the
       root's record (``continuation_index``) when the chain is closed and
       ``complete`` (every file read, none skipped), it limits the next
@@ -987,6 +1047,7 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
         for t in reports[-1:] + run[:1] + run[::-1] + ended[-1:]:
             if t not in picked and len(picked) < OUTCOME_TURNS_CAP:
                 picked.append(t)
+        report_in_send = _av_has_summary(root_res.get("response")) and not reports
         final = [t for t in ended if t in picked]
         is_open = len(ended) < len(turns)
         more = is_open
@@ -998,11 +1059,16 @@ def continuation_outcome(pairs_dir, root, tasks=None, view=None, scan_limit=2000
                        for b in view.get("background") or []) or any(
                 isinstance(w, dict) and w.get("task_id") in ids for w in view.get("wake_pending") or [])
         msg = root.get("message")
+        report_in_send = report_in_send and not more
         return {"root": rid, "turns": turns, "final": final, "open": is_open, "more": bool(more),
                 # Only once the chain is closed: a pair told to end every
                 # reply with <summary> puts one in its interim too.
-                "report_in_send": (_av_has_summary(root_res.get("response")) and not reports
-                                   and not more),
+                "report_in_send": report_in_send,
+                # v0.31: the task holding the final answer — the root when
+                # the report came first, else the top pick above (the
+                # latest <summary> reply, or the first words once the work
+                # was in). Its report file reads "Report (final)".
+                "report_task": rid if report_in_send else (picked[0]["task_id"] if picked else None),
                 "root_kind": ("self-woken turn" if isinstance(msg, str)
                               and msg.startswith(_AV_SELF_WOKEN_PREFIX) else "send"),
                 "index": {"scanned_until": scanned_until, "complete": complete,
@@ -1017,8 +1083,7 @@ def reply_headline(text, width=120):
     bare "<summary>"), else its first non-blank line; cut to ``width``."""
     if not isinstance(text, str):
         return ""
-    m = _av_summary_re().search(text)
-    body = m.group(1) if m and m.group(1).strip() else text
+    body = last_summary(text) or text  # v0.31: the last block, as reply_excerpt
     for line in body.splitlines():
         line = line.strip()
         if line:
@@ -1045,17 +1110,67 @@ def _av_cut(text, width):
     return text if len(text) <= width else text[:width - 1] + "…"
 
 
+_AV_OS_DENIED_RE = None
+SANDBOX_DEFAULT_HINT = "outside the pair's writable folders: add it with extra_dirs"
+
+
+def denial_is_sandbox(d):
+    """A denial the Codex sandbox caused — an OS permission error in the
+    command's own output (v0.31: ``kind`` "sandbox") — rather than an
+    approval or guardian decision: no authorization would let it through.
+    A record from before 0.31 has no kind: an exec denial with a command
+    whose detail is such an error, and no reason of its own, counts too."""
+    global _AV_OS_DENIED_RE
+    if not isinstance(d, dict):
+        return False
+    if d.get("kind") == "sandbox":
+        return True
+    inp = d.get("tool_input")
+    if d.get("kind") or d.get("reason") or d.get("tool_name") != "exec" or not isinstance(inp, dict):
+        return False
+    if _AV_OS_DENIED_RE is None:
+        import re
+        _AV_OS_DENIED_RE = re.compile(r"Access to the path '[^']*' is denied|Access is denied|"
+                                      r"PermissionDenied|Permission denied|Operation not permitted|EACCES|EPERM")
+    detail = inp.get("detail")
+    return bool(inp.get("command") and isinstance(detail, str) and _AV_OS_DENIED_RE.search(detail))
+
+
+def split_denials(denials):
+    """(authorization, sandbox): the denials whose retry needs the user's
+    authorization, and the sandbox blocks (denial_is_sandbox), each in
+    their original order."""
+    items = [d for d in (denials or []) if isinstance(d, dict)]
+    return ([d for d in items if not denial_is_sandbox(d)], [d for d in items if denial_is_sandbox(d)])
+
+
+def sandbox_denial_header(sandbox):
+    """"the Codex sandbox blocked 2 action(s) — <hint>; <hint>": what the
+    sandbox blocks in ``sandbox`` have in common, with each distinct hint
+    once."""
+    items = [d for d in (sandbox or []) if isinstance(d, dict)]
+    hints = list(dict.fromkeys(str(d.get("hint") or SANDBOX_DEFAULT_HINT) for d in items))
+    return "the Codex sandbox blocked %d action(s) (an OS permission error, not an approval) — %s" % (
+        len(items), "; ".join(hints))
+
+
 def denial_lines(denials, limit=5, width=80, reason_width=70):
     """One short line per denied tool call — "[T-12] Bash: git push origin
     main — <why>" — for at most ``limit``, then "+N more". ``denials``: task
     results' ``permission_denials`` (dicts: tool_name, tool_input, and from
-    v0.28 the main.log ``tag`` and the CLI's ``reason`` when known)."""
+    v0.28 the main.log ``tag`` and the CLI's ``reason`` when known). A
+    reason naming a path ("sandbox blocked access to <path>") gets 60
+    more characters: the path is the point."""
     items = [d for d in (denials or []) if isinstance(d, dict)]
     out = []
     for d in items[:limit]:
         text = _av_cut(_av_denial_input(d.get("tool_input")), width)
         tag = d.get("tag")
-        reason = _av_cut(d.get("reason"), reason_width) if d.get("reason") else ""
+        why = d.get("reason")
+        if not why and denial_is_sandbox(d):
+            why = "sandbox blocked the command (OS permission error)"
+        wide = reason_width + 60 if denial_is_sandbox(d) or d.get("path") else reason_width
+        reason = _av_cut(why, wide) if why else ""
         out.append("%s%s%s%s" % ("[%s] " % tag if isinstance(tag, str) and tag else "",
                                  d.get("tool_name") or "?", ": " + text if text else "",
                                  " — " + reason if reason else ""))

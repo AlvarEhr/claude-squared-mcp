@@ -494,6 +494,11 @@ def _recovery_wait(pairs, name, timeout, cancel, host=None, reader=None):
 
 
 DEFAULT_CONTEXT_ADVISORY_AT = 0.40
+# v0.31: Claude Code shows every asyncRewake hook's output under "Stop hook
+# blocking error" (not ours to change); the notice's first line says what
+# it is, so a manager doesn't read a finished pair as a failure.
+FINISH_NOTICE_LINE = ("[claude-squared finish notice: a pair's watcher returned (outcome below). Not a "
+                      "hook error, whatever label the host shows.]")
 
 
 def context_advisory(used, window, threshold=None):
@@ -512,8 +517,10 @@ def _notice(pairs, name, code, message, reader):
     """Keep the wake small; task files retain the complete reply and errors."""
     tasks = [_read(p) for p in (pairs / "async").glob("*.json")]
     recency = reader.get("task_recency") or (lambda t: t.get("started_at") or "")
-    task = max((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name),
-               key=recency, default={})
+    # v0.31: a queued send that pair_queue sent now as a steer has no reply
+    # of its own; the task it joined carries it.
+    task = max((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name
+                and not t.get("sent_now_into")), key=recency, default={})
     tid = task.get("task_id") or name
     result = task.get("result") or {}
     view = reader["pair_activity_view"](pairs, name) if "pair_activity_view" in reader else {}
@@ -538,10 +545,23 @@ def _notice(pairs, name, code, message, reader):
     over = " over alert" if level and used is not None and used >= level else ""
     outcomes = {0: "idle", 1: "failed", 2: "not-found", 3: "timeout", 4: "orphaned",
                 5: "stopped", 6: "crashed", 7: "detached", 8: "alert", 9: "background-lost", 10: "unknown"}
-    reply = (task.get("error") if task.get("status") in ("failed", "stopped") else None)
-    reply = reply or result.get("response") or ""
+    error = task.get("error") if task.get("status") in ("failed", "stopped") else None
+    reply = error or result.get("response") or ""
     headline = reader.get("reply_headline")
-    preview = (headline(reply) if headline else reply.splitlines()[0][:120]) if reply else ""
+    cut = headline or (lambda text, width=120: text.strip().splitlines()[0][:width] if text.strip() else "")
+    # v0.31: the reply's last <summary> block, else its first ~600
+    # characters (reply_excerpt), quoted as the pair's words: a label, every
+    # line prefixed, an end line (quote_block), so pair text can't pose as
+    # the notice's own lines. An older wait.py has only the headline.
+    excerpt, quote = reader.get("reply_excerpt"), reader.get("quote_block")
+
+    def quoted(text, label):
+        if excerpt and quote:
+            return "\n".join(quote(excerpt(text), label))
+        return cut(text)
+
+    preview = (cut(reply) if error else quoted(reply, f"Reply of task {str(tid)[:8]}")) if reply else ""
+    final_report = tid
     denials = list(result.get("permission_denials") or [])
     # v0.28: the newest task may be the last of the self-woken turns that
     # continue a send — on 2026-12-12 a trivial "that was an old timer"
@@ -559,18 +579,24 @@ def _notice(pairs, name, code, message, reader):
     if chain and chain.get("final"):
         tid = root_id
         kind = chain.get("root_kind") or "send"
-        cut = headline or (lambda text, width=120: text.strip().splitlines()[0][:width] if text.strip() else "")
         root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
         own = str(root_result.get("response") or "")
         lines = []
+        # v0.31: the turn holding the final answer is quoted like a plain
+        # reply; the others keep their one line.
+        final_report = chain.get("report_task") or root_id
         for t in chain["final"]:
-            text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
+            failed = t.get("status") != "done" and t.get("error")
+            text = failed or t.get("response") or ""
             state = "" if t.get("status") == "done" else f" [{t.get('status')}]"
-            lines.append(f"continued in self-woken task {str(t.get('task_id'))[:8]}{state}: "
-                         f"{cut(text) or '(empty)'}")
+            head = f"continued in self-woken task {str(t.get('task_id'))[:8]}{state}:"
+            if t.get("task_id") == final_report and text and not failed and excerpt and quote:
+                lines.append(head + "\n" + quoted(text, "Its reply"))
+            else:
+                lines.append(f"{head} {cut(text) or '(empty)'}")
         if chain.get("report_in_send"):
             # The task's own reply holds the report; the turns came after.
-            lines.insert(0, cut(own) or "(empty)")
+            lines.insert(0, quoted(own, f"Reply of the {kind} {str(root_id)[:8]}") if own else "(empty)")
         elif own:
             lines.append(f"(the {kind}'s own reply, which ended while background work was still "
                          f"out: {cut(own, 100)})")
@@ -582,7 +608,7 @@ def _notice(pairs, name, code, message, reader):
         # task, and their replies would otherwise go unmentioned.
         prefix = reader.get("_AV_SELF_WOKEN_PREFIX", "<self-woken turn>")
         for t in sorted((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name
-                         and t.get("task_id") != root_id
+                         and t.get("task_id") != root_id and not t.get("sent_now_into")
                          and not str(t.get("message") or "").startswith(prefix)
                          and t.get("status") not in ("running", "queued")
                          and str(t.get("started_at") or "") > str(root.get("started_at") or "")),
@@ -604,7 +630,8 @@ def _notice(pairs, name, code, message, reader):
                         + f" — pair_poll('{t.get('task_id')}')"))
     else:
         chain = None
-    notice = f"{name}: {outcomes.get(code, 'error')} (wait.py exit {code}); task {tid}; ctx {percent}{over}"
+    notice = (FINISH_NOTICE_LINE + "\n"
+              + f"{name}: {outcomes.get(code, 'error')} (wait.py exit {code}); task {tid}; ctx {percent}{over}")
     if (view.get("claude_handoff") or {}).get("detached"):
         notice += "; finishing after a host restart"
     advisory = context_advisory(used, window, defaults.get("context_advisory_at"))
@@ -622,10 +649,16 @@ def _notice(pairs, name, code, message, reader):
                    f"(a follow-up ran as its own turn after the pair had finished; pair_poll shows "
                    f"{'it' if len(earlier) == 1 else 'them'})")
     brief = reader.get("denial_lines")
-    if denials and brief:
+    # v0.31: the Codex sandbox's blocks (an OS permission error)
+    # are not calls the user can authorize. An older wait.py has no split.
+    split, header = reader.get("split_denials"), reader.get("sandbox_denial_header")
+    auth, sandbox = split(denials) if split and header else (denials, [])
+    if auth and brief:
         # v0.28: name the blocked calls (tool, command, why), not just a count.
-        notice += (f"\n⛔ {len(denials)} blocked action(s); retry needs the USER's explicit "
-                   f"authorization: " + "; ".join(brief(denials, 5, 60, 50)))
+        notice += (f"\n⛔ {len(auth)} blocked action(s); retry needs the USER's explicit "
+                   f"authorization: " + "; ".join(brief(auth, 5, 60, 50)))
+    if sandbox and brief:
+        notice += f"\n⛔ {header(sandbox)}: " + "; ".join(brief(sandbox, 5, 60, 50))
     for _, line in also[-2:]:
         notice += "\n" + line
     if len(also) > 2:
@@ -633,7 +666,12 @@ def _notice(pairs, name, code, message, reader):
     if reader.get("report_lines"):
         ids = [tid] + ([t["task_id"] for t in chain["final"]] if chain else [])
         ids.extend(other for other, _ in also[-2:])
-        for line in reader["report_lines"](pairs, name, ids):
+        try:
+            # v0.31: "Report (final): …" marks the file holding the answer.
+            lines = reader["report_lines"](pairs, name, ids, final_report)
+        except TypeError:  # an older wait.py
+            lines = reader["report_lines"](pairs, name, ids)
+        for line in lines:
             notice += "\n" + line
     notice += (f"\npair_poll('{tid}') for the full report (the {chain.get('root_kind') or 'send'} "
                f"and its self-woken turns)." if chain else f"\npair_poll('{tid}') for full reply.")

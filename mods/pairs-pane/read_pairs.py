@@ -359,6 +359,12 @@ def summarize_task(data, filename, reader):
     # (server.py pair_compact); it writes no [send] line and has no reply.
     if isinstance(data.get("message"), str) and COMPACT_SEND.match(data["message"]):
         summary["compaction"] = True
+    # 0.5.0: a queued send pair_queue(send_now=True) steered into a running
+    # task reads done with no result; the reply comes on that task. Its
+    # record is rewritten when it goes done, so no cached summary lacks this.
+    into = data.get("sent_now_into")
+    if isinstance(into, str) and into:
+        summary["sent_now_into"] = into[:64]
     woken = data.get("woken_by")
     if isinstance(woken, list):
         summary["woken_by"] = [item[:64] for item in woken if isinstance(item, str)][:8]
@@ -651,7 +657,10 @@ def task_outcome(data):
 
 def latest_task(tasks, parse):
     """The pair's latest finished task summary (its reply is the latest reply)."""
-    completed = [t for t in tasks if t.get("status") != "running" and parse(t.get("finished_at"))]
+    # A send that went into a running turn as a steer (sent_now_into) has no
+    # reply of its own: the joined task's reply, when it ends, is the latest.
+    completed = [t for t in tasks if t.get("status") != "running" and not t.get("sent_now_into")
+                 and parse(t.get("finished_at"))]
     return max(completed, key=lambda t: parse(t["finished_at"])) if completed else None
 
 
@@ -756,7 +765,10 @@ SUB_AGENT_ID = re.compile(r"^a[0-9a-f]{16}$")
 CONV_SEND_FAILED = re.compile(r"^\[(error|stopped)\] send (\S+) (?:failed: ?|stopped by pair_stop:? ?)(.*)$")
 CONV_QUEUE_EDIT = re.compile(r"^\[queue-edit ([^\]\s]*)\] ?(.*)$")
 CONV_QUEUE_CANCEL = re.compile(r"^\[queue-cancel ([^\]\s]*)\]")
-CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel) "
+# 0.5.0: pair_queue(send_now=True) steered a queued send into a running task
+# (runtime.queue_send_now_log_line; its text is the [steer] line before it).
+CONV_QUEUE_SEND_NOW = re.compile(r"^\[queue-send-now ([^\]\s]*) -> ([^\]\s]*)\]")
+CONV_KINDS = re.compile(r"^(?:===|\[(?:text|thinking|summary|user)\]|\[(?:send|steer|queue-edit|queue-cancel|queue-send-now) "
                         r"|\[error\] send \S+ failed:|\[stopped\] send \S+ stopped by pair_stop)")
 LOG_NOISE = re.compile(r"^\[T-\d+\] (?:\[<- sub-agent #\d+ returned\].*Async agent launched|\[background launch: agent\])")
 # Denied tool calls: the one place that recognises them (denial()). Tool
@@ -1215,6 +1227,10 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
         groups[-1].append(item)
         return item
 
+    def turn_task():
+        """The 8-char task of the turn being read (None before the first divider)."""
+        return groups[-1][0].get("task") if len(groups) > 1 and groups[-1] else None
+
     def event(label, text, row):
         item = add("event", text or None, row, label=label)
         if label in TURN_END_LABELS:
@@ -1254,7 +1270,9 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
                 compact = bool(COMPACT_SEND.match(body.strip()))
                 add("turn", None, at_row, start="compaction" if compact else "send",
                     task=_divider_task(send.group(1)))
-                add("send", _one_line(body, CONV_TEXT), at_row)
+                said = add("send", _one_line(body, CONV_TEXT), at_row)
+                if _capped(body, SEND_LOG_CAP):
+                    said.update(more=True, ref=_divider_task(send.group(1)))
             else:
                 task = _divider_task(woke.group(1))
                 continues = (by_prefix.get(task) or {}).get("continues_task") if task else None
@@ -1263,7 +1281,9 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
             continue
         steer = CONV_STEER.match(rest)
         if steer:
-            add("steer", _one_line(steer.group(1), CONV_TEXT), row)
+            said = add("steer", _one_line(steer.group(1), CONV_TEXT), row)
+            if _capped(steer.group(1), STEER_LOG_CAP):
+                said.update(more=True, ref=turn_task())
             continue
         failed = CONV_SEND_FAILED.match(rest)
         if failed:
@@ -1287,6 +1307,11 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
             if number == len(groups) - 1:
                 last_text = None
             continue
+        sent_now = CONV_QUEUE_SEND_NOW.match(rest)
+        if sent_now:
+            add("event", None, row, label="queued send sent now", task=_divider_task(sent_now.group(1)),
+                into=_divider_task(sent_now.group(2)))
+            continue
         edited = CONV_QUEUE_EDIT.match(rest)
         cancelled = CONV_QUEUE_CANCEL.match(rest) if not edited else None
         if edited or cancelled:
@@ -1299,6 +1324,10 @@ def conversation(window, tasks, latest, reply, parse, entries=None, stamps=None)
             raw = "\n".join([text.group(1)] + parts[1:])
             last_text = add("text", _one_line(raw, CONV_TEXT), row)
             last_text["_norm"], last_text["_cut"] = _norm(raw), len(raw.rstrip()) >= TEXT_PREVIEW
+            # The log line's trailing whitespace is gone (_entries), so a cut
+            # at a space or a paragraph break reads up to two characters short.
+            if len(raw.rstrip()) >= TEXT_PREVIEW - 2:
+                last_text.update(more=True, ref=turn_task())
             tool_after = False
             continue
         user = CONV_USER.match(rest)
@@ -1934,7 +1963,7 @@ def snapshot(home, session=None, show_all=True, expanded=(), cache=None, focus=N
         pair_tasks = [task for task in tasks if task.get("pair") == name]
         completions = [(parse(item.get("ended_at") or item.get("finished_at")), item.get("outcome") or item.get("status"))
                        for item in view["window_turns"] + view["background_finished"] + pair_tasks
-                       if item.get("status") != "running"]
+                       if item.get("status") != "running" and not item.get("sent_now_into")]
         completions = [(at, status) for at, status in completions if at is not None]
         finished, outcome = max(completions, key=lambda item: (item[0], item[1] in ("orphaned", "crashed"))) if completions else (None, None)
         if name not in specs and view["verdict"] != "busy" and not (finished and finished.timestamp() >= cutoff):
@@ -2607,6 +2636,119 @@ def _transcript_call(candidates, tool_id):
             "output": _clip(found.get("output") or ""), "status": found.get("status")}
 
 
+# A conversation item's full text, read only when the pane opens it: main.log
+# keeps previews (a send's first SEND_LOG_CAP characters, a [text] line's
+# TEXT_PREVIEW, a steer's STEER_LOG_CAP), so an older item's expansion needs
+# its task record (the send's message, the task's replies) or, failing that,
+# the session transcript.
+SEND_LOG_CAP = 300  # runtime.SEND_PREVIEW_CHARS
+STEER_LOG_CAP = 2000  # runtime.STEER_LOG_CHARS
+ITEM_CHARS = 20000
+ITEM_TASK_LIMIT = 4 * 1024 * 1024
+ITEM_SCAN = 16 * 1024 * 1024
+ITEM_PREVIEW = 4000
+ITEM_KINDS = {"send": "user", "steer": "user", "text": "assistant", "reply": "assistant"}
+ITEM_WORD = re.compile(r"[A-Za-z0-9_]{6,}")
+
+
+def _capped(text, cap):
+    """Whether a logged preview was cut at ``cap`` (the server cuts at the cap,
+    strips at most one space and adds "…")."""
+    flat = _norm(text)
+    return flat.endswith("…") and len(flat) >= cap
+
+
+def _item_key(text):
+    """Text as main.log's previews and the reader's one-line form leave it
+    comparable: no whitespace, no " / " line joins, no ellipses."""
+    return re.sub(r"[\s/…]+", "", text)
+
+
+def _item_clip(text):
+    return text if len(text) <= ITEM_CHARS else text[:ITEM_CHARS] + f"\n… ({len(text) - ITEM_CHARS:,} more characters)"
+
+
+def _task_records(pairs, name, ref):
+    """The task records of ``name`` whose id starts with ``ref`` (an 8-char divider id)."""
+    found = []
+    try:
+        with os.scandir(pairs / "async") as entries:
+            for entry in entries:
+                if entry.name.startswith(ref) and entry.name.endswith(".json"):
+                    found.append(Path(entry.path))
+    except OSError:
+        return []
+    records = []
+    reads = Reads()
+    for path in found[:4]:
+        data = reads.json(path, ITEM_TASK_LIMIT)
+        if isinstance(data, dict) and data.get("pair_name") == name:
+            records.append(data)
+    return records
+
+
+def _task_texts(data, kind):
+    """What a task record holds in full for an item of ``kind``."""
+    if kind == "send":
+        return [value for value in (data.get("message"), data.get("original_message")) if isinstance(value, str)]
+    if kind in ("text", "reply"):
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        texts = [result.get("response")]
+        texts += [entry.get("response") for entry in result.get("earlier_responses") or [] if isinstance(entry, dict)]
+        return [value for value in texts if isinstance(value, str)]
+    return []
+
+
+def _transcript_texts(path, role, needle):
+    """Message texts of ``role`` in the transcript's last ITEM_SCAN bytes, newest first."""
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - ITEM_SCAN))
+            data = stream.read(ITEM_SCAN)
+    except OSError:
+        return
+    for raw in reversed(data.split(b"\n")):
+        if needle and needle not in raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        message = (event.get("message") or event.get("payload") or event) if isinstance(event, dict) else None
+        if not isinstance(message, dict) or message.get("role") != role:
+            continue
+        text = _joined_text(message.get("content"))
+        if text.strip():
+            yield text
+
+
+def item_text(home, name, kind, ref, preview):
+    """0.5.0 ``item``: an older conversation item's full text, or why there is none."""
+    role = ITEM_KINDS.get(kind)
+    if not safe_pair(name) or role is None or not isinstance(preview, str) or not preview.strip():
+        return {"text": None, "note": "no item to read"}
+    key = _item_key(preview[:ITEM_PREVIEW])
+    if not key:
+        return {"text": None, "note": "no item to read"}
+    root = Path(home).expanduser().resolve()
+    if isinstance(ref, str) and re.fullmatch(r"[0-9A-Za-z_-]{4,64}", ref):
+        for data in _task_records(root / "pairs", name, ref):
+            for text in _task_texts(data, kind):
+                if _item_key(text).startswith(key):
+                    return {"text": _item_clip(_strip_note(text) if role == "user" else text), "source": "task"}
+    path, note = _transcript_path(home, name)
+    if path is None:
+        return {"text": None, "note": "only a preview was logged, and " + note[0].lower() + note[1:].rstrip(".")}
+    words = ITEM_WORD.findall(preview[:ITEM_PREVIEW])[:12]
+    needle = max(words, key=len).encode("ascii") if words else None
+    for text in _transcript_texts(path, role, needle):
+        if _item_key(text).startswith(key):
+            return {"text": _item_clip(_strip_note(text) if role == "user" else text), "source": "transcript"}
+    return {"text": None, "note": "only a preview was logged, and the full text isn't in its task record "
+            "or the part of the transcript the pane reads"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", required=True)
@@ -2627,6 +2769,10 @@ def main():
         elif isinstance(request.get("tool"), dict):
             target = request["tool"]
             result = {"tool": tool_detail(args.home, target.get("pair"), target.get("tag"), target.get("sub"))}
+        elif isinstance(request.get("item"), dict):
+            target = request["item"]
+            result = {"item": item_text(args.home, target.get("pair"), target.get("kind"), target.get("ref"),
+                                        target.get("text"))}
         elif isinstance(request.get("queued"), dict):
             target = request["queued"]
             result = {"queued": queued_message(args.home, target.get("pair"), target.get("task_id"))}

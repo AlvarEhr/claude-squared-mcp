@@ -740,6 +740,15 @@ class PermissionDenial(BaseModel):
     # check or hook message), up to 400 characters.
     tag: str | None = None
     reason: str | None = None
+    # v0.31 (Codex): ``kind`` "sandbox" — the OS refused the command inside
+    # the sandbox (an OS permission error in its own output), so it is not a
+    # call the user can authorize; ``reason`` then reads "sandbox blocked a
+    # write to <path>", ``path`` is that path (None when the error names
+    # none) and ``hint`` says what would let it through (extra_dirs, or why
+    # that won't help). None on every other denial.
+    kind: str | None = None
+    path: str | None = None
+    hint: str | None = None
 
 
 class CreateResult(BaseModel):
@@ -852,6 +861,7 @@ class PairListItem(BaseModel):
     backend: Backend
     last_active_at: datetime
     turn_count: int
+    cwd: str | None = None  # v0.31
 
 
 class PairInfo(PairSpec):
@@ -951,6 +961,16 @@ class AsyncTaskState(BaseModel):
     original_message: str | None = None
     message_edits: list[QueueEdit] | None = None
     cancelled_at: datetime | None = None
+    # v0.31 pair_queue(send_now=True). ``send_overrides``: the per-call
+    # options an editable send was queued with (hard_timeout_seconds,
+    # override_*), [] for none; None on a record from an older server,
+    # which can't be sent now (its owner would overwrite the outcome).
+    # ``sent_now_into``/``sent_now_at``: the send left the queue as a steer
+    # into that running task; the record then reads done with no result of
+    # its own — the reply arrives on ``sent_now_into``.
+    send_overrides: list[str] | None = None
+    sent_now_into: str | None = None
+    sent_now_at: datetime | None = None
 
 
 class ActionInfo(BaseModel):
