@@ -22,17 +22,20 @@ All notable changes to this project are documented here. Format follows
 ### Changed
 
 - Codex commands the sandbox blocked with an OS permission error read
-  "sandbox blocked a write to <path>" with a hint (`extra_dirs`, or why it
-  won't help for `.git`) instead of "retry needs the USER's explicit
-  authorization", in `pair_poll`, `pair_status`, `wait.py`, the auto-watch
-  notice and the Codex completion callback. Approval and guardian denials
-  keep that wording.
+  "sandbox blocked access to <path>". On a workspace or auto pair they are
+  listed apart from approval denials, with a hint (`extra_dirs`, or why it
+  won't help for `.git`), instead of "retry needs the USER's explicit
+  authorization"; on a read-only or plan pair they keep that wording, since
+  more access is the user's decision. This applies in `pair_poll`,
+  `pair_status`, `wait.py`, the auto-watch notice and the Codex completion
+  callback.
 - Finish notices (auto-watch hook, `wait.py`, Codex completion callback)
-  quote the final reply's `<summary>` block in full, else its first ~600
-  characters (was one ~120-character line; the callback quoted nothing). The
-  hook notice starts with a line saying it is a finish notice, not an error,
-  since Claude Code labels every async hook's output "Stop hook blocking
-  error".
+  quote an excerpt of the final reply: its last `<summary>` block, else its
+  opening, capped at 600 characters (was one ~120-character line; the
+  callback quoted nothing). The excerpt is framed as the pair's words: a
+  label, every line prefixed with `│ `, an end line. The hook notice starts
+  with a line saying it is a finish notice, not an error, since Claude Code
+  labels every async hook's output "Stop hook blocking error".
 - When a notice lists several report files, the one holding the final answer
   reads `Report (final): …`.
 

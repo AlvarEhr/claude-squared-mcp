@@ -545,13 +545,22 @@ def _notice(pairs, name, code, message, reader):
     over = " over alert" if level and used is not None and used >= level else ""
     outcomes = {0: "idle", 1: "failed", 2: "not-found", 3: "timeout", 4: "orphaned",
                 5: "stopped", 6: "crashed", 7: "detached", 8: "alert", 9: "background-lost", 10: "unknown"}
-    reply = (task.get("error") if task.get("status") in ("failed", "stopped") else None)
-    reply = reply or result.get("response") or ""
+    error = task.get("error") if task.get("status") in ("failed", "stopped") else None
+    reply = error or result.get("response") or ""
     headline = reader.get("reply_headline")
-    # v0.31: the reply's <summary> block in full, else its first ~600
-    # characters (reply_excerpt); an older wait.py has only the headline.
-    excerpt = reader.get("reply_excerpt") or headline
-    preview = (excerpt(reply) if excerpt else reply.splitlines()[0][:120]) if reply else ""
+    cut = headline or (lambda text, width=120: text.strip().splitlines()[0][:width] if text.strip() else "")
+    # v0.31: the reply's last <summary> block, else its first ~600
+    # characters (reply_excerpt), quoted as the pair's words: a label, every
+    # line prefixed, an end line (quote_block), so pair text can't pose as
+    # the notice's own lines. An older wait.py has only the headline.
+    excerpt, quote = reader.get("reply_excerpt"), reader.get("quote_block")
+
+    def quoted(text, label):
+        if excerpt and quote:
+            return "\n".join(quote(excerpt(text), label))
+        return cut(text)
+
+    preview = (cut(reply) if error else quoted(reply, f"Reply of task {str(tid)[:8]}")) if reply else ""
     final_report = tid
     denials = list(result.get("permission_denials") or [])
     # v0.28: the newest task may be the last of the self-woken turns that
@@ -570,22 +579,24 @@ def _notice(pairs, name, code, message, reader):
     if chain and chain.get("final"):
         tid = root_id
         kind = chain.get("root_kind") or "send"
-        cut = headline or (lambda text, width=120: text.strip().splitlines()[0][:width] if text.strip() else "")
         root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
         own = str(root_result.get("response") or "")
         lines = []
         # v0.31: the turn holding the final answer is quoted like a plain
-        # reply (excerpt); the others keep their one line.
+        # reply; the others keep their one line.
         final_report = chain.get("report_task") or root_id
         for t in chain["final"]:
-            text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
+            failed = t.get("status") != "done" and t.get("error")
+            text = failed or t.get("response") or ""
             state = "" if t.get("status") == "done" else f" [{t.get('status')}]"
-            shown = excerpt(text) if excerpt and t.get("task_id") == final_report else cut(text)
-            lines.append(f"continued in self-woken task {str(t.get('task_id'))[:8]}{state}: "
-                         f"{shown or '(empty)'}")
+            head = f"continued in self-woken task {str(t.get('task_id'))[:8]}{state}:"
+            if t.get("task_id") == final_report and text and not failed and excerpt and quote:
+                lines.append(head + "\n" + quoted(text, "Its reply"))
+            else:
+                lines.append(f"{head} {cut(text) or '(empty)'}")
         if chain.get("report_in_send"):
             # The task's own reply holds the report; the turns came after.
-            lines.insert(0, (excerpt or cut)(own) or "(empty)")
+            lines.insert(0, quoted(own, f"Reply of the {kind} {str(root_id)[:8]}") if own else "(empty)")
         elif own:
             lines.append(f"(the {kind}'s own reply, which ended while background work was still "
                          f"out: {cut(own, 100)})")
@@ -638,7 +649,7 @@ def _notice(pairs, name, code, message, reader):
                    f"(a follow-up ran as its own turn after the pair had finished; pair_poll shows "
                    f"{'it' if len(earlier) == 1 else 'them'})")
     brief = reader.get("denial_lines")
-    # v0.31: the Codex sandbox's blocks (an OS permission error on a write)
+    # v0.31: the Codex sandbox's blocks (an OS permission error)
     # are not calls the user can authorize. An older wait.py has no split.
     split, header = reader.get("split_denials"), reader.get("sandbox_denial_header")
     auth, sandbox = split(denials) if split and header else (denials, [])

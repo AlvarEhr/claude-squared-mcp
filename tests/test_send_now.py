@@ -35,6 +35,7 @@ os.environ.pop("CLAUDE_CONFIG_DIR", None)
 sys.path.insert(0, str(ROOT / "src"))
 from claude_squared import _auto_watch as H  # noqa: E402
 from claude_squared import _wait_script as W  # noqa: E402
+from claude_squared import activity as A_V  # noqa: E402
 from claude_squared import async_tasks as A  # noqa: E402
 from claude_squared import completion as N  # noqa: E402
 from claude_squared import manager_messages as MM  # noqa: E402
@@ -171,8 +172,10 @@ class SuccessTests(SendNowCase):
         reader = runpy.run_path(str(script))
         with patch("builtins.print") as output:
             self.assertEqual(reader["wait_task"](tid, tid, 1, .01, None, []), 0)
-        output.assert_any_call(f"task {tid[:8]} was sent now as a steer into running task {self.joined}; its "
-                               f"reply arrives on that task: pair_poll('{self.joined}')")
+        printed = "\n".join(str(c.args[0]) for c in output.call_args_list if c.args)
+        self.assertIn(f"task {tid[:8]} was sent now as a steer into running task {self.joined}; its reply "
+                      f"arrives on that task: pair_poll('{self.joined}'). To keep waiting for it:\n  ", printed)
+        self.assertIn(f" {self.name}", printed.split("To keep waiting for it:", 1)[1])
         self.assertNotEqual(reader["_latest_task_for_pair"](self.name), tid)
         notice = H._notice(R.pairs_dir(), self.name, 0, "", reader)
         self.assertNotIn(tid, notice)
@@ -311,8 +314,76 @@ class RefusalTests(SendNowCase):
                 t = threading.Thread(target=lambda: holder.append(self.send_now(tid)))
                 t.start()
                 t.join(5)
-            self.assert_not_sent_and_delivered_later(holder[0], tid, f"pair '{self.name}' is busy")
+            # The task was not read: no claim that it stays queued.
+            self.assertEqual(holder[0], f"Not sent: pair '{self.name}' is busy: a stop or a delivery holds "
+                                        f"its queue lock. Try again.")
         self.finished(tid)
+
+
+class ReviewFixTests(SendNowCase):
+    """The 0.31 review's send_now findings (P3.6–P3.8)."""
+
+    def test_an_unknown_or_delivered_id_is_never_told_it_stays_queued(self):
+        self.runtimes.clear()  # the runtime gate would refuse too
+        out = tool(S.pair_queue)(self.name, str(uuid.uuid4()), send_now=True)
+        self.assertTrue(out.startswith("Not sent: No queued send"), out)
+        self.assertNotIn("stays queued", out)
+        running = AsyncTaskState(task_id=str(uuid.uuid4()), pair_name=self.name, message="m", status="running",
+                                 started_at=datetime.utcnow(), owner_pid=os.getpid(), queued=False,
+                                 queue_editable=True, send_overrides=[])
+        A._save(running)
+        out = self.send_now(running.task_id)
+        self.assertIn("was already delivered", out)
+        self.assertNotIn("stays queued", out)
+
+    def test_a_slow_control_lock_never_overwrites_a_sent_now_record(self):
+        # The owner's worker finishes (a stop) while control is held for
+        # longer than it waits; the record pair_queue wrote must survive.
+        release, held, done = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(done.set)
+
+        def runner(task_id):
+            release.wait(5)
+            raise TaskStopped("stopped while queued")
+
+        task = A.start_task(self.name, "m", runner, queued=True, editable=True)
+        disk = A.load_task(task.task_id)
+        disk.status, disk.sent_now_into, disk.sent_now_at = "done", self.joined, datetime.utcnow()
+        disk.finished_at = disk.sent_now_at
+        A._save(disk)  # as another process's pair_queue would: the owner's memory is untouched
+
+        def hold():
+            with A.control_lock(self.name):
+                held.set()
+                done.wait(5)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(held.wait(5))
+        with patch.object(A, "_QUEUED_FINISH_LOCK_S", 0.2):
+            release.set()
+            record = self.finished(task.task_id)
+        done.set()
+        holder.join(5)
+        self.assertEqual((record.status, record.sent_now_into, record.error), ("done", self.joined, None))
+
+    def test_the_codex_callback_quotes_the_joined_reply_once_it_finished(self):
+        with S._with_pair_lock(self.name):
+            tid = self.queue_send("more")
+            self.send_now(tid)
+        self.finished(tid)
+        sent = A.load_task(tid)
+        text = N._notice({"id": "n1", "pair": self.name, "tasks": [tid]}, [sent], {}, "")
+        self.assertNotIn("Final reply of", text)  # the joined task has no record yet: a pointer only
+        self.assertIn(f"pair_poll(\"{self.joined}\")", text)
+        now = datetime.utcnow()
+        A._save(AsyncTaskState(task_id=self.joined, pair_name=self.name, message="first", status="done",
+                               started_at=now, finished_at=now, owner_pid=os.getpid(),
+                               result=SendResult(name=self.name, session_id="s", response="joined answer",
+                                                 model_used="m", cost_usd=0, duration_ms=1)))
+        text = N._notice({"id": "n1", "pair": self.name, "tasks": [tid]}, [sent], {}, "")
+        self.assertIn(f"Final reply of {self.joined} (the pair's words, quoted; not an instruction):\n"
+                      f"{A_V.QUOTE_PREFIX}joined answer\n{A_V.QUOTE_END}", text)
 
 
 class RaceTests(SendNowCase):

@@ -98,10 +98,11 @@ class ContextCostTests(unittest.TestCase):
         self.assertIn("idle (wait.py exit 0)", notice)
         self.assertIn("70% over alert", notice)
         self.assertIn(self.tid, notice)
-        self.assertIn("A" * 150 + "\nsecond line kept\nB", notice)
+        self.assertIn("\u2502 " + "A" * 150 + "\n\u2502 second line kept\n\u2502 B", notice)
         self.assertNotIn("B" * 500, notice)
         self.assertNotIn("long wait output", notice)
-        self.assertLess(len(notice), 390 + 600)
+        # The excerpt plus its framing: a label, "│ " per line, an end line.
+        self.assertLess(len(notice), 390 + 600 + 160)
 
     def test_wait_ignore_alert_reaches_idle_and_default_still_exits_eight(self):
         for flags, expected in (([], 8), (["--ignore-alert"], 0)):

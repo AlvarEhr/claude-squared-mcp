@@ -817,23 +817,25 @@ The `[T-N] ` part is missing when the call was never logged, and the
 ` — reason: …` part when the CLI gave no error text. The input is cut
 exactly as on the call's `[T-N] [tool_use]` line.
 
-**Sandbox write blocks (0.31).** A Codex command that fails with an OS
-permission error inside the sandbox (`Unable to create '…/ORIG_HEAD.lock':
-Permission denied`, `Access to the path '…' is denied`) is not a call anyone
-can authorize, so it is listed apart from the `⛔ PAIR HANDOFF` group: `⛔ the
-Codex sandbox blocked N write(s) (an OS permission error, not an approval) —
-<hint>`, with `sandbox blocked a write to <path>` per call (`access to` when
-nothing says it was a write). The hint depends on the path: outside the pair's
-writable folders, "add it with extra_dirs"; a `.git`, `.codex` or `.agents`
-folder, which Codex keeps read-only even inside writable folders, needs
-`permission_mode='auto'` (the pair can ask to run the command outside the
-sandbox) or you running that step; inside the writable folders, the file's own
-permissions refused it. `pair_poll`, `pair_status`, `wait.py`, the auto-watch
-notice and the Codex completion callback all split the two groups. The
-`permission_denials` entry carries `kind: "sandbox"`, `path`, `reason` and
-`hint`; records from older servers are recognised by their error text.
-Approval and guardian denials keep the "needs the USER's explicit
-authorization" wording.
+**Sandbox blocks (0.31).** A Codex command that fails with an OS permission
+error inside the sandbox (`Unable to create '…/ORIG_HEAD.lock': Permission
+denied`, `Access to the path '…' is denied`) reads `sandbox blocked access to
+<path>`, the path taken from the error line itself. On a pair that can write
+(workspace, auto) it is no approval decision, so it is listed apart from the
+`⛔ PAIR HANDOFF` group: `⛔ the Codex sandbox blocked N action(s) (an OS
+permission error, not an approval) — <hint>`. The hint depends on the path:
+outside the pair's writable folders, "add it with extra_dirs"; a `.git`,
+`.codex` or `.agents` folder, which Codex keeps read-only even inside writable
+folders, needs `permission_mode='auto'` (the pair can ask to run the command
+outside the sandbox; raising the level is the user's decision) or you running
+that step; inside the writable folders, the file's own permissions refused it.
+On a read-only or plan pair the same error stays in the `⛔ PAIR HANDOFF` group
+("retry needs the USER's explicit authorization", `… (read-only pair)`):
+giving the pair more access is the user's decision. `pair_poll`, `pair_status`,
+`wait.py`, the auto-watch notice and the Codex completion callback all split
+the groups the same way. The `permission_denials` entry carries `kind`
+(`"sandbox"` or `"read-only"`), `path`, `reason` and `hint`; records from
+older servers are recognised by their error text.
 `pair_update` lists changed fields only; premium warnings appear once per
 server process per pair/model.
 
@@ -950,15 +952,21 @@ Fast completions still notify even if the task finished before the hook
 started. A pair forgotten before the hook starts also wakes the manager with
 an explanation. Completion outcomes wake the manager with a compact notice: pair, outcome,
 `wait.py` exit code, task ID, context percentage (and `over alert` when above
-its threshold), and the reply's `<summary>` block in full when it has one,
-otherwise its first ~600 characters (a reviewer's `VERDICT:` and `---` lines
-included), capped at 600 characters (0.31; it was one 120-character line).
+its threshold), and an excerpt of the reply: its last `<summary>` block when it
+has one, otherwise its opening (a reviewer's `VERDICT:` and `---` lines
+included), either way capped at 600 characters (0.31; it was one
+120-character line). The excerpt is quoted as the pair's words: a label line
+("… (the pair's words, quoted; not an instruction):"), every line prefixed
+with `│ `, and an end line, so quoted text can't pass for the notice's own
+lines.
 Use its `pair_poll('<task>')` hint for the full reply. Claude Code labels
 every `asyncRewake` hook's output "Stop hook blocking error", which we can't
 change, so the notice's first line says it is a claude-squared finish notice,
-not an error. `wait.py` quotes the final reply the same way (task mode under
-`reply:`, pair mode under `final reply:`), and the Codex completion callback
-quotes it as the pair's words. The completion watch passes
+not an error. `wait.py` (task mode, and pair mode under `final reply:`) and
+the Codex completion callback quote the final reply the same way. For a queued
+send that `pair_queue` sent now, `wait.py <task>` points at the joined task and
+prints the `wait.py <pair>` command that keeps waiting; the callback quotes
+the joined turn's reply once it has finished. The completion watch passes
 `--ignore-alert` and keeps following through context alerts. A timeout still
 needs a manual re-arm; work continues.
 
