@@ -512,8 +512,10 @@ def _notice(pairs, name, code, message, reader):
     """Keep the wake small; task files retain the complete reply and errors."""
     tasks = [_read(p) for p in (pairs / "async").glob("*.json")]
     recency = reader.get("task_recency") or (lambda t: t.get("started_at") or "")
-    task = max((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name),
-               key=recency, default={})
+    # v0.31: a queued send that pair_queue sent now as a steer has no reply
+    # of its own; the task it joined carries it.
+    task = max((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name
+                and not t.get("sent_now_into")), key=recency, default={})
     tid = task.get("task_id") or name
     result = task.get("result") or {}
     view = reader["pair_activity_view"](pairs, name) if "pair_activity_view" in reader else {}
@@ -582,7 +584,7 @@ def _notice(pairs, name, code, message, reader):
         # task, and their replies would otherwise go unmentioned.
         prefix = reader.get("_AV_SELF_WOKEN_PREFIX", "<self-woken turn>")
         for t in sorted((t for t in tasks if isinstance(t, dict) and t.get("pair_name") == name
-                         and t.get("task_id") != root_id
+                         and t.get("task_id") != root_id and not t.get("sent_now_into")
                          and not str(t.get("message") or "").startswith(prefix)
                          and t.get("status") not in ("running", "queued")
                          and str(t.get("started_at") or "") > str(root.get("started_at") or "")),

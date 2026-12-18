@@ -335,7 +335,7 @@ Gates: a busy source is refused; a source with a Claude tool allow-list needs an
 - `pair_send(name, message, timeout_seconds=45, hard_timeout_seconds?, override_model?, override_effort?, override_permission_mode?)` — sync, FIFO-queued: a send to a pair mid-turn waits for that turn to end
 - `pair_send_async(name, message, hard_timeout_seconds?, steer?, cwd?, extra_dirs?, ...)` — returns task_id, model and watch status immediately; by default joins a running send from this server as a follow-up, else queues (see "Steering a running pair")
 - `pair_poll(task_id_or_name, with_turn_log?, wait_seconds?, summary?, verbose?)` — check async status; summary mode saves the full reply to a report file
-- `pair_queue(name, task_id?, message?, cancel?)` — list a pair's queued (not yet delivered) sends, replace one's text, or cancel it (see "Editing or cancelling queued sends")
+- `pair_queue(name, task_id?, message?, cancel?, send_now?)` — list a pair's queued (not yet delivered) sends, replace one's text, cancel it, or steer it into the running turn now (see "Editing or cancelling queued sends")
 
 ### Inspection
 - `pair_list(cwd?, prefix?, verbose?)` — filter by cwd subtree and name prefix; purposes limited to 80 characters unless verbose
@@ -589,6 +589,23 @@ a send has started, `pair_queue` refuses it: add to the running turn with
 `pair_send_async` instead. It also refuses compactions, self-woken turns, and
 sends queued by a server older than this feature. Codex pairs work the same
 way.
+
+`pair_queue(name, task_id, send_now=True)` (0.31) takes a queued send out of
+the queue and steers it into the running turn, exactly as
+`pair_send_async(steer=True)` would — long foreground calls are moved to the
+background the same way. The reply starts `Sent now:` and names the running
+task the message joined; that task's reply carries the answer. The queued task
+ends `done` with `sent_now_into` set and no result of its own, so `wait.py`,
+the auto-watch hook and `pair_poll` point at the joined task instead of
+waiting on it; `main.log` gets `[queue-send-now <task> -> <joined>]` next to
+the usual `[steer]` line. Claude pairs and Codex app-server pairs can take it.
+A refusal starts `Not sent:` with the reason and leaves the send queued: a
+Codex exec pair, no steerable turn running in this MCP server (the pair is
+idle, in a self-woken turn or its first turn after a start, being stopped, or
+run by another session's server), a send queued with per-call overrides or by
+a server older than 0.31, or a turn that ended just then. A steer write that
+may have partly reached the pair withdraws the queued send (so it is never
+delivered twice) and raises "Delivery uncertain"; check `pair_log`.
 
 ### Host restarts
 

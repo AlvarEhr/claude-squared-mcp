@@ -951,6 +951,16 @@ class AsyncTaskState(BaseModel):
     original_message: str | None = None
     message_edits: list[QueueEdit] | None = None
     cancelled_at: datetime | None = None
+    # v0.31 pair_queue(send_now=True). ``send_overrides``: the per-call
+    # options an editable send was queued with (hard_timeout_seconds,
+    # override_*), [] for none; None on a record from an older server,
+    # which can't be sent now (its owner would overwrite the outcome).
+    # ``sent_now_into``/``sent_now_at``: the send left the queue as a steer
+    # into that running task; the record then reads done with no result of
+    # its own — the reply arrives on ``sent_now_into``.
+    send_overrides: list[str] | None = None
+    sent_now_into: str | None = None
+    sent_now_at: datetime | None = None
 
 
 class ActionInfo(BaseModel):

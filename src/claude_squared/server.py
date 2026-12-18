@@ -3102,12 +3102,20 @@ async def pair_send(
         on_event=progress_cb,
     )
 
-    state = async_tasks.start_task(name, message, runner, queued=True, editable=True)
+    state = async_tasks.start_task(name, message, runner, queued=True, editable=True, overrides=_override_names(
+        hard_timeout_seconds=hard_timeout_seconds, override_model=override_model,
+        override_effort=override_effort, override_permission_mode=override_permission_mode))
     final = async_tasks.wait_for_task(state.task_id, timeout_s=float(rpc_hold_s))
 
     if final is None:
         # Should be impossible — we just created the task
         raise PairError(f"Internal: task {state.task_id} disappeared after creation.")
+
+    if final.status == "done" and final.sent_now_into:
+        # v0.31: pair_queue(send_now=True) delivered it into the running turn.
+        return (f"pair_send to '{name}' was sent now as a steer into running task {final.sent_now_into} "
+                f"(pair_queue, task {state.task_id}); its reply arrives on that task: "
+                f"pair_poll('{final.sent_now_into}').")
 
     if final.status == "done" and final.result is not None:
         # A placeholder is an inline reply, but background work has not ended.
@@ -3354,10 +3362,18 @@ def pair_send_async(
         # so it carries the manager note like any other.
         manager_note=True,
     )
-    state = async_tasks.start_task(name, message, runner, queued=True, editable=True)
+    state = async_tasks.start_task(name, message, runner, queued=True, editable=True, overrides=_override_names(
+        hard_timeout_seconds=hard_timeout_seconds, override_model=override_model,
+        override_effort=override_effort, override_permission_mode=override_permission_mode))
     return _format_async_handle(state.task_id, steer_note.strip(), pair_name=name,
                                 model_hint=_ack_model(spec, override_model),
                                 notification=completion.arm(state, ctx, notification_context))
+
+
+def _override_names(**values: Any) -> list[str]:
+    """The per-call options a send passes (pair_queue's send_now refuses
+    them: a steer joins the running turn on its terms)."""
+    return [key for key, value in values.items() if value is not None]
 
 
 def _live_queued(running: dict[str, bool]) -> list[str]:
@@ -3457,7 +3473,8 @@ def _drop_absent_link_fields(data: dict) -> dict:
     when they are unset — most tasks — so verbose output gains no nulls.
     pair_queue's fields likewise."""
     for key in ("woken_by", "continues_task", "queue_editable", "original_message", "message_edits",
-                "cancelled_at", "continuation_index", "codex_runtime"):
+                "cancelled_at", "continuation_index", "codex_runtime", "send_overrides",
+                "sent_now_into", "sent_now_at"):
         if data.get(key) is None:
             data.pop(key, None)
     result = data.get("result")
@@ -3824,7 +3841,11 @@ def pair_poll(
         # CompactResult; pair_send / pair_send_async with a SendResult. Pick
         # the matching formatter via isinstance — Pydantic smart-union has
         # already disambiguated them by unique-field signature during load.
-        if state.result is None:
+        if state.sent_now_into:
+            headline = (f"sent now: pair_queue(send_now=True) delivered this queued send as a steer into "
+                        f"running task {state.sent_now_into} at {_local_clock(state.sent_now_at)}; its reply "
+                        f"arrives on that task: pair_poll('{state.sent_now_into}')")
+        elif state.result is None:
             headline = "done (no result captured)"
         elif isinstance(state.result, CompactResult):
             headline = _fmt_compact_result(state.result)
@@ -6340,7 +6361,8 @@ def _queue_listing(name: str) -> str:
         lines.append(f"- {state.task_id} | age {_queue_age(state.started_at)} | owner {owner} | "
                      f"{editable} | edits {len(state.message_edits or [])} | {preview}")
     lines.append(f"Edit: pair_queue('{name}', task_id, message='...'). "
-                 f"Cancel: pair_queue('{name}', task_id, cancel=True).")
+                 f"Cancel: pair_queue('{name}', task_id, cancel=True). "
+                 f"Steer into the running turn now: pair_queue('{name}', task_id, send_now=True).")
     return "\n".join(lines)
 
 
@@ -6370,14 +6392,111 @@ def _refuse_queue_change(name: str, tid: str, state: AsyncTaskState | None) -> N
                         "delivered and will read NOT DELIVERED. Send it again instead.")
 
 
+def _send_now_target(spec: PairSpec) -> tuple[Any, str | None]:
+    """(runtime, None) when this MCP server holds a runtime that can take a
+    steer for the pair, else (None, why not). The same gates as
+    pair_send_async's steer; the runtime itself still refuses a pair that
+    is idle or in a turn that can't be steered."""
+    rt = runtime_mod.registry().get_or_none(spec.name)
+    appserver = isinstance(rt, AppServerRuntime)
+    if (spec.backend == "codex" and _codex_runtime(spec) == "exec"
+            and not (appserver and rt.active_task_ids())):
+        return None, ("Codex exec pairs can't be steered (only the app-server runtime can: "
+                      "backend_options.runtime='appserver')")
+    if (rt is None or rt.spec.session_id != spec.session_id
+            or not (spec.backend == "claude" or appserver)):
+        return None, ("this MCP server isn't running a turn for the pair: it is idle here, or another "
+                      "session's MCP server runs it (send_now from that session)")
+    return rt, None
+
+
+def _send_queued_now(name: str, tid: str, found: bool) -> str:
+    """pair_queue(send_now=True): steer queued send ``tid`` into the running
+    turn, exactly as pair_send_async(steer=True) would, and close its task.
+
+    The steer is written under the control lock, the one promotion takes
+    (``mark_task_executing``) and every pair_queue change takes: the send
+    is either still queued when it is written — then its record reads done
+    (``sent_now_into``) before anything can promote it, and the promotion
+    that follows finds it terminal — or it was promoted first and is
+    refused as already delivered. Never both. The lock order allows it:
+    control -> _input_lock -> _scope_lock, and steer() takes no pair or
+    promote lock (it never waits on an acknowledgement under stdin; the
+    app-server waits up to 10 s for turn/steer's reply)."""
+    spec = reg_mod.get_pair(name)
+
+    def refuse(why: str, queued: bool = True) -> str:
+        return f"Not sent: {why}" + (f" Queued send {tid} stays queued." if queued else "")
+
+    rt, why = _send_now_target(spec)
+    if why:
+        return refuse(why[0].upper() + why[1:] + ".")
+    lock = async_tasks.control_lock(name)
+    try:
+        lock.acquire(timeout=_QUEUE_LOCK_TIMEOUT_S)
+    except FileLockTimeout:
+        return refuse(f"pair '{name}' is busy: a stop or a delivery holds its queue lock. Try again.")
+    try:
+        state = async_tasks.load_task(tid) if found else None
+        try:
+            _refuse_queue_change(name, tid, state)
+        except PairError as exc:
+            return refuse(str(exc), queued=False)
+        if state.send_overrides is None:
+            return refuse(f"task {tid} was queued by an MCP server from before send_now (pid "
+                          f"{state.owner_pid}), which would not keep the outcome; restart that server, or "
+                          f"cancel it and use pair_send_async.")
+        if state.send_overrides:
+            return refuse(f"task {tid} was queued with {', '.join(state.send_overrides)}, which a steer "
+                          f"into the running turn cannot keep; it runs as its own turn.")
+        if not state.message.strip():
+            return refuse("the queued message is empty; a steer needs text.")
+        try:
+            joined, reason = rt.steer(state.message)
+        except runtime_mod.SteerNotDelivered:
+            joined, reason = None, "the running turn ended before it could be delivered"
+        except CLIError as exc:
+            # A write that may have partly reached the pair: withdraw the
+            # queued send so it can't be delivered twice (pair_send_async
+            # raises here for the same reason).
+            try:
+                async_tasks.withdraw_queued_task(state, datetime.utcnow(), async_tasks.SEND_NOW_UNCERTAIN)
+                withdrawn = f"Queued send {tid} was withdrawn so it can't be delivered twice"
+            except (OSError, ValueError) as save_exc:
+                withdrawn = (f"Queued send {tid} could not be withdrawn ({save_exc}): it may also be "
+                             f"delivered as its own turn — cancel it with pair_queue('{name}', '{tid}', "
+                             f"cancel=True)")
+            runtime_mod.append_main_log_line(name, runtime_mod.queue_cancel_log_line(tid))
+            raise PairError(f"Delivery uncertain: {exc}. {withdrawn}; check pair_log('{name}') before "
+                            "resending.") from exc
+        if joined is None:
+            return refuse(f"{reason}.")
+        now = datetime.utcnow()
+        try:
+            async_tasks.send_queued_now(state, joined, now)
+            closed = f"its task reads done (sent now into {joined}), so no watcher waits on it"
+        except (OSError, ValueError) as exc:
+            # The steer is written; only the record is behind. The cancel
+            # flag still stops a local worker, but a record that stays
+            # "queued" could deliver the text a second time elsewhere.
+            closed = (f"but its task record could not be updated ({exc}): cancel it with "
+                      f"pair_queue('{name}', '{tid}', cancel=True) so it isn't delivered again")
+        runtime_mod.append_main_log_line(name, runtime_mod.queue_send_now_log_line(tid, joined))
+    finally:
+        lock.release()
+    return (f"Sent now: queued send {tid} joined running task {joined} as a steer ({reason}). Its reply "
+            f"arrives on that task: pair_poll('{joined}'); {closed}.")
+
+
 @mcp.tool(output_schema=None, annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False})
 def pair_queue(
     name: str,
     task_id: str | None = None,
     message: str | None = None,
     cancel: bool = False,
+    send_now: bool = False,
 ) -> str:
-    """List, edit or cancel a pair's queued sends: those not yet delivered.
+    """List, edit, cancel or send now (``send_now``) a pair's queued sends: those not yet delivered.
 
     A send queues while the pair is busy (its turn, another send, a
     compaction) and is delivered when it takes the pair's lock.
@@ -6391,26 +6510,40 @@ def pair_queue(
     - ``pair_queue(name, task_id, cancel=True)``: drop it. Its task ends
       ``stopped`` with error "cancelled while queued" and is never delivered;
       wait.py and the auto-watch hook report it like any stop.
+    - ``pair_queue(name, task_id, send_now=True)``: take it out of the queue
+      and steer it into the running turn now, as
+      ``pair_send_async(steer=True)`` would (long foreground calls are moved
+      to the background the same way). Claude pairs and Codex app-server
+      pairs. The reply starts ``Sent now:`` and names the running task it
+      joined, whose reply carries the answer; the queued task reads done
+      (``sent_now_into``), so wait.py, the hook and pair_poll don't wait on
+      it. A refusal starts ``Not sent:`` with the reason and leaves the send
+      queued: Codex exec pairs, no steerable turn running in this MCP
+      server (idle, self-woken, first turn after a start, being stopped,
+      another session's server), a send queued with per-call overrides or
+      by a server from before send_now, or the turn ending just then.
 
     ``task_id`` takes a full id or a unique prefix. Works for Claude and
     Codex pairs, and for a send queued by another MCP server (its owner
-    reads the change when the send reaches the lock). Each edit or cancel
-    adds one main.log line (``[queue-edit <task>] <preview>`` /
-    ``[queue-cancel <task>]``).
+    reads the change when the send reaches the lock). Each edit, cancel or
+    send-now adds one main.log line (``[queue-edit <task>] <preview>`` /
+    ``[queue-cancel <task>]`` / ``[queue-send-now <task> -> <joined>]``).
 
     Refused: once the send has been delivered (to add to the running turn
     use ``pair_send_async``, which joins it by default), a steer (it has no
     task of its own), compactions and self-woken turns, a send whose MCP
-    server has exited, an empty message, and message with cancel.
+    server has exited, an empty message, and more than one of message,
+    cancel and send_now.
     """
     spec = reg_mod.get_pair(name)
-    if message is not None and cancel:
-        raise PairError("Pass message (to replace the text) or cancel=True (to drop the send), not both.")
+    if sum((message is not None, bool(cancel), bool(send_now))) > 1:
+        raise PairError("Pass one of message (to replace the text), cancel=True (to drop the send) or "
+                        "send_now=True (to steer it into the running turn).")
     if task_id is None:
-        if message is not None or cancel:
+        if message is not None or cancel or send_now:
             raise PairError("Pass the queued send's task_id; pair_queue(name) lists them.")
         return _queue_listing(spec.name)
-    if message is None and not cancel:
+    if message is None and not cancel and not send_now:
         raise PairError("Pass message='...' to replace the queued send's text or cancel=True to drop it; "
                         "pair_queue(name) lists the queue.")
     if message is not None:
@@ -6424,6 +6557,8 @@ def pair_queue(
         raise PairError(f"Task ID prefix '{task_id}' is ambiguous; matches {len(candidates)} tasks: "
                         f"{', '.join(c[:12] for c in candidates[:5])}. Provide more characters.")
     tid = candidates[0] if candidates else task_id
+    if send_now:
+        return _send_queued_now(spec.name, tid, bool(candidates))
     # The control lock alone: promotion re-reads the record under it, so an
     # edit lands wholly before delivery or is refused after it. Never the
     # pair lock (the send being edited holds it while a turn runs) and

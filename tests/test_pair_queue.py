@@ -340,7 +340,7 @@ class CrossProcessTests(QueueCase):
 
 class RefusalTests(QueueCase):
     def test_argument_refusals(self):
-        self.refused("not both", "abc", message="x", cancel=True)
+        self.refused("Pass one of message", "abc", message="x", cancel=True)
         self.refused("Pass the queued send's task_id", message="x")
         self.refused("Pass the queued send's task_id", cancel=True)
         self.refused("Pass message='...'", "abc")
@@ -462,7 +462,9 @@ class ListingTests(QueueCase):
         self.assertRegex(lines[2], rf"^- {tid} \| age \d+s \| owner this process \| editable \| edits 1 \| "
                                    r"local, edited$")
         self.assertEqual(lines[3], f"Edit: pair_queue('{self.name}', task_id, message='...'). "
-                                   f"Cancel: pair_queue('{self.name}', task_id, cancel=True).")
+                                   f"Cancel: pair_queue('{self.name}', task_id, cancel=True). "
+                                   f"Steer into the running turn now: pair_queue('{self.name}', task_id, "
+                                   f"send_now=True).")
         self.finished(tid)
 
     def test_age_format(self):

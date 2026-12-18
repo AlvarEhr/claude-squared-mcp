@@ -421,6 +421,10 @@ def _turns_note(state):
     """The " (N turns: ...)" suffix for a task whose follow-up ran as its own turn, so
     the manager knows pair_poll holds more than one reply. A count only:
     the notice never carries pair output."""
+    into = getattr(state, "sent_now_into", None)
+    if into:
+        # v0.31: pair_queue(send_now=True) steered it into a running task.
+        return " (sent now as a steer into %s; its reply is there)" % into
     result = getattr(state, "result", None)
     earlier = (result.get("earlier_responses") if isinstance(result, dict)
                else getattr(result, "earlier_responses", None))
@@ -454,6 +458,10 @@ def _notice(r, states, view, attention):
     from claude_squared.activity import report_lines
 
     ids = list(r["tasks"])
+    for t in states:
+        into = getattr(t, "sent_now_into", None)
+        if isinstance(into, str) and UUID.fullmatch(into) and into not in ids:
+            ids.append(into)
     for t in view.get("window_turns", []):
         tid = t.get("task_id")
         if isinstance(tid, str) and UUID.fullmatch(tid) and tid not in ids:

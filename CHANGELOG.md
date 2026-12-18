@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `pair_queue(name, task_id, send_now=True)` steers a queued send into the
+  running turn now, as `pair_send_async(steer=True)` would. The reply starts
+  `Sent now:` and names the running task it joined; the queued task ends
+  `done` with `sent_now_into`, so watchers point at the joined task. Claude
+  pairs and Codex app-server pairs; a refusal starts `Not sent:` and the send
+  stays queued.
+
 ## [0.30.0] — 2026-12-17
 
 ### Added

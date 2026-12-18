@@ -134,7 +134,7 @@ def _latest_task_for_pair(pair_name: str) -> str | None:
     best_id, best_key = None, None
     for p in d.glob("*.json"):
         data = _read(p)
-        if not isinstance(data, dict) or data.get("pair_name") != pair_name:
+        if not isinstance(data, dict) or data.get("pair_name") != pair_name or data.get("sent_now_into"):
             continue
         key = task_recency(data)
         if best_id is None or key > best_key:
@@ -426,6 +426,11 @@ def wait_task(task_id: str, arg: str, timeout_s: float, poll_s: float, alert: Al
         code = _task_exit(data)
         if code is not None:
             note = _earlier_note(data) if code == 0 else ""
+            into = data.get("sent_now_into")
+            if into:
+                # v0.31 pair_queue(send_now=True): no reply of its own.
+                note = (f"task {task_id[:8]} was sent now as a steer into running task {into}; its "
+                        f"reply arrives on that task: pair_poll('{into}')")
             if note:
                 print(note)
             for line in report_lines(_pairs_dir(), data.get("pair_name"), [task_id]):
