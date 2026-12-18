@@ -404,6 +404,27 @@ def _denial_brief(denials: list, *, limit: int = 5, width: int = 80,
             activity_mod.denial_lines(items, limit=limit, width=width, reason_width=reason_width)]
 
 
+def _denial_block(denials: list, auth_header: "Callable[[int], str]", sandbox_where: str = "",
+                  indent: str = "") -> list[str]:
+    """The denied calls of a result, in two groups (v0.31): those whose
+    retry needs the user's authorization (``auth_header(count)`` heads
+    them) and the Codex sandbox's blocks — an OS permission error on a
+    write, which no authorization lets through: "⛔ <where>the Codex
+    sandbox blocked N write(s) … — <hint>" with "sandbox blocked a write
+    to <path>" per call. Shared by pair_send/pair_poll, the continuation
+    lines and pair_status; wait.py and the hook split the same way."""
+    items = [d.model_dump(mode="json") if hasattr(d, "model_dump") else d for d in denials or []]
+    auth, sandbox = activity_mod.split_denials(items)
+    out: list[str] = []
+    if auth:
+        out.append(indent + auth_header(len(auth)))
+        out.extend(indent + line for line in _denial_brief(auth))
+    if sandbox:
+        out.append(f"{indent}⛔ {sandbox_where}{activity_mod.sandbox_denial_header(sandbox)}:")
+        out.extend(indent + line for line in _denial_brief(sandbox))
+    return out
+
+
 def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str | None = None,
                      *, verbose: bool = False) -> str:
     # Visual separator so the agent can clearly see where the pair's response
@@ -563,9 +584,9 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
     if ctx and ctx.warning:
         lines.append(f"⚠ {ctx.warning}")
     if r.permission_denials and not verbose:
-        lines.append(f"⛔ PAIR HANDOFF: {len(r.permission_denials)} blocked action(s); retry needs the USER's "
-                     f"explicit authorization; pair_poll('{r.name}', verbose=True) for detail:")
-        lines.extend(_denial_brief(r.permission_denials))
+        lines.extend(_denial_block(r.permission_denials, lambda n: (
+            f"⛔ PAIR HANDOFF: {n} blocked action(s); retry needs the USER's explicit authorization; "
+            f"pair_poll('{r.name}', verbose=True) for detail:")))
     if r.permission_denials and verbose:
         from collections import Counter
         counts = Counter(d.tool_name for d in r.permission_denials)
@@ -592,7 +613,11 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
         guardian = [t for t in counts if t == "guardian-review"]
         # v0.19: Codex refused these BEFORE running them (approval never).
         policy = [t for t in counts if t in _CODEX_POLICY_REFUSALS]
-        permissionish = [t for t in counts if t not in HEADLESS_INCOMPATIBLE_TOOLS and t != "guardian-review"
+        # v0.31: the OS refused these inside the Codex sandbox; not approvals.
+        dumped = [d.model_dump(mode="json") for d in r.permission_denials]
+        sandboxed = [d for d in dumped if activity_mod.denial_is_sandbox(d)]
+        others = Counter(d["tool_name"] for d in dumped if not activity_mod.denial_is_sandbox(d))
+        permissionish = [t for t in others if t not in HEADLESS_INCOMPATIBLE_TOOLS and t != "guardian-review"
                          and t not in _CODEX_POLICY_REFUSALS]
 
         lines.append(
@@ -637,6 +662,15 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
                 f"     Remedies: ask the pair to rephrase (plain `Remove-Item` without -Force works); "
                 f"or, with the user's OK, pair_update('{r.name}', permission_mode='auto') so escalations "
                 f"go to Codex's auto-reviewer; or make the commit yourself."
+            )
+        if sandboxed:
+            lines.append(
+                f"\n   • sandbox: {activity_mod.sandbox_denial_header(sandboxed)}. The command failed on a "
+                f"file the OS refused inside the sandbox; no authorization or approval would let it "
+                f"through, so this is not a call to ask the user about. Widen what the sandbox may write: "
+                f"pair_update('{r.name}', extra_dirs=[...]) for a folder outside the pair's writable "
+                f"ones (a protected .git/.codex/.agents folder needs permission_mode='auto', where the "
+                f"pair can ask to run the command outside the sandbox, or do that step yourself)."
             )
         if permissionish:
             denied_p = ", ".join(permissionish)
@@ -3271,6 +3305,10 @@ def pair_send_async(
     arriving as a ``<cross-session-message>``. Only on a send that is queued,
     never on a follow-up written into a running turn.
     Off: pair_settings_set(manager_messages=False).
+
+    Codex pairs: the reply warns when the account's last-seen plan usage is
+    at 85% or more of a limit (it never blocks). A queued send can be steered
+    into the running turn later with pair_queue(name, task_id, send_now=True).
     """
     if cwd is not None or extra_dirs is not None:
         if steer is True:
@@ -3586,10 +3624,9 @@ def _continuation_lines(state: AsyncTaskState, outcome: dict,
                     f"{_turn_range(t)} ━━━")
         body.append(excerpt(text) if excerpt else text)
     denied = [d for t in turns for d in t.get("denials") or []]
-    if denied:
-        body.append(f"⛔ PAIR HANDOFF: {len(denied)} blocked action(s) in the self-woken turns; retry "
-                    f"needs the USER's explicit authorization:")
-        body.extend(_denial_brief(denied))
+    body.extend(_denial_block(denied, lambda n: (
+        f"⛔ PAIR HANDOFF: {n} blocked action(s) in the self-woken turns; retry needs the USER's "
+        f"explicit authorization:"), "in the self-woken turns, "))
     still = (f" This chain still has background work out; wait.py {state.pair_name} follows it."
              if more else "")
     if outcome.get("report_in_send"):
@@ -6545,11 +6582,11 @@ def _send_queued_now(name: str, tid: str, found: bool) -> str:
             async_tasks.send_queued_now(state, joined, now)
             closed = f"its task reads done (sent now into {joined}), so no watcher waits on it"
         except (OSError, ValueError) as exc:
-            # The steer is written; only the record is behind. The cancel
-            # flag still stops a local worker, but a record that stays
-            # "queued" could deliver the text a second time elsewhere.
-            closed = (f"but its task record could not be updated ({exc}): cancel it with "
-                      f"pair_queue('{name}', '{tid}', cancel=True) so it isn't delivered again")
+            # The steer is written; only the record is behind. Its worker
+            # was stopped anyway (local flag, cancel file), so the text is
+            # not delivered again; the record may read stopped.
+            closed = (f"but its task record could not be updated ({exc}); its worker was stopped, so it "
+                      f"won't be delivered again")
         runtime_mod.append_main_log_line(name, runtime_mod.queue_send_now_log_line(tid, joined))
     finally:
         lock.release()
@@ -6955,6 +6992,12 @@ def pair_status(name: str, last_n_log: int = 5, verbose: bool = False) -> str:
       is no pair_send behind it. ``pair_poll(name, wait_seconds=N)`` or the
       wait.py watcher waits for it like any other task.
 
+    Also lists the calls denied in the latest task: those whose retry needs
+    the user's authorization, and apart from them the Codex sandbox's blocks
+    ("sandbox blocked a write to <path>", with a hint: extra_dirs, or why it
+    won't help). Codex pairs show the account's last-seen plan usage
+    ("Codex plan: 90% of 7-day limit, resets …, seen 2 h ago").
+
     Args:
         name: Pair to inspect.
         last_n_log: How many recent main.log lines to include. Default 5.
@@ -7251,9 +7294,9 @@ def _denied_status_lines(name: str) -> list[str]:
     label, denials = _latest_denials(name)
     if not denials:
         return []
-    return ([f"  ⛔ {len(denials)} blocked action(s) in the {label}; retry needs the USER's "
-             f"explicit authorization:"]
-            + ["  " + line for line in _denial_brief(denials)])
+    return _denial_block(denials, lambda n: (
+        f"⛔ {n} blocked action(s) in the {label}; retry needs the USER's explicit authorization:"),
+        f"in the {label}, ", indent="  ")
 
 
 def _codex_status(spec: PairSpec, *, last_n_log: int, verbose: bool) -> str:

@@ -87,19 +87,21 @@ class ContextCostTests(unittest.TestCase):
                 "turns": [] if idle else [{"task_id": self.tid}], "running_tasks": [],
                 "window_turns": [], "losses": []}
 
-    def test_notice_is_short_and_keeps_task_context_and_first_line(self):
+    def test_notice_is_bounded_and_keeps_task_context_and_the_reply_opening(self):
+        # v0.31: the reply's first ~600 characters (was its first 120-char
+        # line); the wait output itself never enters the notice.
         reply = self.reply()
-        reply.response = "A" * 150 + "\nNever include this second line"
+        reply.response = "A" * 150 + "\nsecond line kept\n" + "B" * 1000
         self.state(reply)
         reader = {**self.reader, "pair_activity_view": lambda *a: self.view()}
         notice = H._notice(self.pairs, "scout", 0, "long wait output" * 100, reader)
         self.assertIn("idle (wait.py exit 0)", notice)
         self.assertIn("70% over alert", notice)
         self.assertIn(self.tid, notice)
-        self.assertIn("A" * 120, notice)
-        self.assertNotIn("A" * 121, notice)
-        self.assertNotIn("second line", notice)
-        self.assertLess(len(notice), 390)
+        self.assertIn("A" * 150 + "\nsecond line kept\nB", notice)
+        self.assertNotIn("B" * 500, notice)
+        self.assertNotIn("long wait output", notice)
+        self.assertLess(len(notice), 390 + 600)
 
     def test_wait_ignore_alert_reaches_idle_and_default_still_exits_eight(self):
         for flags, expected in (([], 8), (["--ignore-alert"], 0)):

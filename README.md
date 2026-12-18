@@ -816,6 +816,24 @@ call gets one line just before the turn's `=== TURN … ===` marker (Claude):
 The `[T-N] ` part is missing when the call was never logged, and the
 ` — reason: …` part when the CLI gave no error text. The input is cut
 exactly as on the call's `[T-N] [tool_use]` line.
+
+**Sandbox write blocks (0.31).** A Codex command that fails with an OS
+permission error inside the sandbox (`Unable to create '…/ORIG_HEAD.lock':
+Permission denied`, `Access to the path '…' is denied`) is not a call anyone
+can authorize, so it is listed apart from the `⛔ PAIR HANDOFF` group: `⛔ the
+Codex sandbox blocked N write(s) (an OS permission error, not an approval) —
+<hint>`, with `sandbox blocked a write to <path>` per call (`access to` when
+nothing says it was a write). The hint depends on the path: outside the pair's
+writable folders, "add it with extra_dirs"; a `.git`, `.codex` or `.agents`
+folder, which Codex keeps read-only even inside writable folders, needs
+`permission_mode='auto'` (the pair can ask to run the command outside the
+sandbox) or you running that step; inside the writable folders, the file's own
+permissions refused it. `pair_poll`, `pair_status`, `wait.py`, the auto-watch
+notice and the Codex completion callback all split the two groups. The
+`permission_denials` entry carries `kind: "sandbox"`, `path`, `reason` and
+`hint`; records from older servers are recognised by their error text.
+Approval and guardian denials keep the "needs the USER's explicit
+authorization" wording.
 `pair_update` lists changed fields only; premium warnings appear once per
 server process per pair/model.
 
@@ -848,7 +866,9 @@ lines if absent), refreshes the full reply with any continuations at
 `~/.claude/pairs/reports/<pair>/<task>.md`, and prints its absolute path and UTF-8
 byte size. If a reader blocks a refresh, the summary warns that the file may be stale.
 Each task with a reply writes its file before publishing completion.
-Auto-watch, wait.py and Codex completion notices include the path. Another
+Auto-watch, wait.py and Codex completion notices include the path; when they
+list several (a send and the self-woken turns continuing it), the file holding
+the final answer reads `Report (final): …` (0.31). Another
 pair or sub-agent with access can read the file. Reports
 remain until removed by the user; normal polling still returns the full reply.
 Summary mode takes precedence over verbose output and turn-log inclusion.
@@ -930,8 +950,15 @@ Fast completions still notify even if the task finished before the hook
 started. A pair forgotten before the hook starts also wakes the manager with
 an explanation. Completion outcomes wake the manager with a compact notice: pair, outcome,
 `wait.py` exit code, task ID, context percentage (and `over alert` when above
-its threshold), and the first reply line (of its `<summary>` block when it has one), limited to 120 characters. Use its
-`pair_poll('<task>')` hint for the full reply. The completion watch passes
+its threshold), and the reply's `<summary>` block in full when it has one,
+otherwise its first ~600 characters (a reviewer's `VERDICT:` and `---` lines
+included), capped at 600 characters (0.31; it was one 120-character line).
+Use its `pair_poll('<task>')` hint for the full reply. Claude Code labels
+every `asyncRewake` hook's output "Stop hook blocking error", which we can't
+change, so the notice's first line says it is a claude-squared finish notice,
+not an error. `wait.py` quotes the final reply the same way (task mode under
+`reply:`, pair mode under `final reply:`), and the Codex completion callback
+quotes it as the pair's words. The completion watch passes
 `--ignore-alert` and keeps following through context alerts. A timeout still
 needs a manual re-arm; work continues.
 

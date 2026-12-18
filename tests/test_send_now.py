@@ -196,6 +196,26 @@ class SuccessTests(SendNowCase):
         self.assertEqual((record.status, record.sent_now_into), ("done", self.joined))
         A._clear_stopped(state.task_id)
 
+    def test_a_failed_record_write_still_stops_the_worker(self):
+        save = A._save
+
+        def flaky(state):
+            if state.sent_now_at is not None and not flaky.failed:
+                flaky.failed = True
+                raise OSError("disk full")
+            save(state)
+
+        flaky.failed = False
+        with S._with_pair_lock(self.name):
+            tid = self.queue_send("once only")
+            with patch.object(A, "_save", flaky):
+                out = self.send_now(tid)
+            self.assertTrue(out.startswith("Sent now: "), out)
+            self.assertIn("could not be updated (disk full); its worker was stopped", out)
+        record = self.finished(tid)
+        self.assertEqual(self.adapter.calls, [])
+        self.assertEqual((record.status, record.sent_now_into), ("done", self.joined))
+
     def test_a_blocking_pair_send_sent_now_says_where_the_reply_is(self):
         now = datetime.utcnow()
         final = AsyncTaskState(task_id="t", pair_name=self.name, message="m", status="done", started_at=now,

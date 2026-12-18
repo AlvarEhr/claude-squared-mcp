@@ -740,6 +740,15 @@ class PermissionDenial(BaseModel):
     # check or hook message), up to 400 characters.
     tag: str | None = None
     reason: str | None = None
+    # v0.31 (Codex): ``kind`` "sandbox" — the OS refused the command inside
+    # the sandbox (an OS permission error in its own output), so it is not a
+    # call the user can authorize; ``reason`` then reads "sandbox blocked a
+    # write to <path>", ``path`` is that path (None when the error names
+    # none) and ``hint`` says what would let it through (extra_dirs, or why
+    # that won't help). None on every other denial.
+    kind: str | None = None
+    path: str | None = None
+    hint: str | None = None
 
 
 class CreateResult(BaseModel):

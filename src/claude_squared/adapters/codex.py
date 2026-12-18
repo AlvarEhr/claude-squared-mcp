@@ -320,6 +320,89 @@ _OS_DENIED_RE = re.compile(
     r"Access to the path '[^']*' is denied|Access is denied|PermissionDenied|"
     r"Permission denied|Operation not permitted|EACCES|EPERM",
 )
+# v0.31: the path an OS permission error names, by the tools that print
+# one (the first that matches wins): PowerShell/.NET, git (lock files,
+# config, work tree), coreutils and other quoted forms, Python, a shell's
+# "<path>: Permission denied". Unicode quotes are coreutils' (‘…’).
+_DENIED_PATH_RES = (
+    re.compile(r"Access to the path '(?P<p>[^'\r\n]+)' is denied"),
+    re.compile(r"Unable to create '(?P<p>[^'\r\n]+)': Permission denied"),
+    re.compile(r"could not lock config file (?P<p>[^\r\n:]+(?::[\\/][^\r\n:]+)?): Permission denied"),
+    re.compile(r"[‘'\"](?P<p>[^’'\"\r\n]+)[’'\"]\s*:?\s*(?:Permission denied|Operation not permitted)"),
+    re.compile(r"\[Errno 1?3\] (?:Permission denied|Operation not permitted): '(?P<p>[^'\r\n]+)'"),
+    re.compile(r"(?:^|\n)\s*(?:\S*/)?(?:bash|sh|zsh|dash)(?:: line \d+)?: (?P<p>[^:\r\n]+): "
+               r"(?:Permission denied|Operation not permitted)"),
+    re.compile(r"(?P<p>(?:[A-Za-z]:|\.{1,2})?[\\/][^\s:'\"]+(?:[\\/][^\s:'\"]+)*):\s*"
+               r"(?:Permission denied|Operation not permitted)"),
+)
+# A write, by the error's own words or the command: creating, locking,
+# writing, removing, renaming or moving a file, the cmdlets that do so, and
+# a lock file (git's ``*.lock``).
+_WRITE_HINT_RE = re.compile(
+    r"\b(?:unable to create|cannot create|could not create|cannot touch|could not lock|cannot remove|"
+    r"unable to unlink|cannot move|cannot overwrite|failed to write|could not write|unable to write|"
+    r"open .* for writing|mkdir|touch|New-Item|Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|"
+    r"Copy-Item|Rename-Item|Export-\w+|WriteAllText|git (?:commit|worktree|checkout|switch|merge|rebase|"
+    r"reset|pull|stash|add|rm|mv|tag|branch|cherry-pick|revert|am|apply|config|init|clone|fetch))\b|"
+    r"\.lock\b",
+    re.IGNORECASE,
+)
+# Folders Codex's sandbox keeps read-only even inside a writable root
+# (measured 2026-10-25 on Windows, codex-cli 0.164: no profile key or
+# --add-dir reaches them).
+_PROTECTED_PARTS = (".git", ".codex", ".agents")
+
+
+def _norm_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path)).rstrip("\\/")
+
+
+def sandbox_block(spec: PairSpec, command: str, output: str, match: "re.Match[str]") -> dict[str, Any]:
+    """v0.31: how to show a command the OS refused inside the Codex sandbox.
+    ``match``: _OS_DENIED_RE's hit in the command's output. Returns the
+    PermissionDenial fields: ``kind`` "sandbox", the ``path`` the error
+    names (None when it names none), ``reason`` — "sandbox blocked a write
+    to <path>" (or "access to", when nothing says it was a write) — and a
+    ``hint``: a protected folder (.git, .codex, .agents) stays read-only
+    even inside writable folders; a path outside the pair's cwd, extra_dirs
+    and scratch folder needs extra_dirs; one inside them was refused by the
+    file's own permissions. Never an approval: no authorization would help."""
+    start = output.rfind("\n", 0, match.start()) + 1
+    end = output.find("\n", match.end())
+    line = output[start:] if end < 0 else output[start:end]
+    path = None
+    for rx in _DENIED_PATH_RES:
+        m = rx.search(line) or rx.search(output)
+        if m:
+            path = m.group("p").strip().rstrip(".")
+            break
+    write = bool(_WRITE_HINT_RE.search(line) or _WRITE_HINT_RE.search(command or ""))
+    what = "a write" if write else "access"
+    reason = f"sandbox blocked {what} to {path}" if path else f"sandbox blocked {what} (OS permission error)"
+    hint = "outside the pair's writable folders: add it with extra_dirs"
+    if path:
+        parts = {p.lower() for p in re.split(r"[\\/]+", path)}
+        roots = [r for r in [spec.cwd, *(spec.extra_dirs or [])] if r]
+        try:
+            roots.append(str(scratch_dir(spec.name, create=False)))
+        except Exception:
+            pass
+        key = _norm_key(path if os.path.isabs(path) or not spec.cwd else os.path.join(spec.cwd, path))
+        inside = any(key == _norm_key(r) or key.startswith(_norm_key(r) + os.sep) for r in roots)
+        if parts & set(_PROTECTED_PARTS):
+            hint = ("Codex's sandbox keeps .git, .codex and .agents read-only even inside writable folders "
+                    "(extra_dirs doesn't lift it); at permission_mode='auto' the pair can ask to run the "
+                    "command outside the sandbox, or run that git step yourself")
+        elif inside:
+            hint = ("inside the pair's writable folders, so the file's own permissions (or a file in use) "
+                    "refused it, not the folder list")
+        elif not write:
+            hint = "if it was a write: outside the pair's writable folders, add it with extra_dirs"
+    else:
+        hint = "if the path is outside the pair's writable folders, add it with extra_dirs"
+    return {"kind": "sandbox", "path": path, "reason": reason, "hint": hint}
+
+
 _MODEL_UNSUPPORTED_RE = re.compile(
     r"model is not supported|Model metadata for .* not found|invalid_request_error",
     re.IGNORECASE,
@@ -3513,9 +3596,12 @@ class CodexAdapter(PairAdapter):
                 out = _GIT_IGNORE_WARNING_RE.sub("", out)
                 if denied := _OS_DENIED_RE.search(out):
                     cmd = self._item_preview(it)
+                    # v0.31: labelled as the sandbox's block (path, hint),
+                    # not as a call that needs the user's authorization.
                     denials.append(PermissionDenial(
                         tool_name="exec", tool_use_id=str(it.get("id") or "") or None,
                         tool_input={"command": cmd[:200], "detail": denied.group(0)[:200]},
+                        **sandbox_block(spec, cmd, out, denied),
                     ))
         if permission_level in ("workspace", "auto") and _READONLY_DEGRADE_RE.search(stderr or ""):
             notes.append(

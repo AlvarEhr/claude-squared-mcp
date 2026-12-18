@@ -699,38 +699,44 @@ def send_queued_now(state: AsyncTaskState, into: str, at: datetime) -> None:
     lock, read ``state`` from disk under it and has written the steer. As
     for a cancel, the record is the authority (the owner adopts it at
     promotion or at its final save) and the cancel file lets the worker
-    leave its wait for the pair lock now."""
+    leave its wait for the pair lock now. The steer is already written, so
+    the worker is stopped even when the record write fails (it raises):
+    a second delivery is worse than a record that reads stopped."""
     state.status = "done"
     state.error = None
     state.sent_now_into = into
     state.sent_now_at = at
     state.finished_at = at
-    _save(state)
-    if state.owner_pid == os.getpid():
-        mark_task_stopped(state.task_id)
-    _publish_to_owner(state)
     try:
-        _publish_cancel(state.task_id, "sent now")
-    except OSError as exc:
-        logger.warning("Cancel file for sent-now task %s not written: %s", state.task_id, exc)
+        _save(state)
+    finally:
+        _stop_queued_worker(state, "sent now")
 
 
 def withdraw_queued_task(state: AsyncTaskState, at: datetime, error: str) -> None:
     """A queued send whose send-now steer may have partly reached the pair:
     stop it with ``error`` so it can never be delivered twice. Same rules
-    as ``cancel_queued_task`` (whose cancelled_at marks it)."""
+    as ``send_queued_now``; ``cancelled_at`` marks it, as for a cancel."""
     state.status = "stopped"
     state.error = error
     state.cancelled_at = at
     state.finished_at = at
-    _save(state)
+    try:
+        _save(state)
+    finally:
+        _stop_queued_worker(state, error)
+
+
+def _stop_queued_worker(state: AsyncTaskState, text: str) -> None:
+    """Stop a queued send's worker wherever it runs: the local flag and the
+    owner's in-memory state here, the cancel file for another process."""
     if state.owner_pid == os.getpid():
         mark_task_stopped(state.task_id)
     _publish_to_owner(state)
     try:
-        _publish_cancel(state.task_id, error)
+        _publish_cancel(state.task_id, text)
     except OSError as exc:
-        logger.warning("Cancel file for withdrawn task %s not written: %s", state.task_id, exc)
+        logger.warning("Cancel file for queued task %s not written: %s", state.task_id, exc)
 
 
 def delivery_message(task_id: str | None, default: str) -> str:

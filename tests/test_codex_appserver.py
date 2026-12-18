@@ -92,6 +92,8 @@ class AppServerTests(unittest.TestCase):
         self.assertIn("testplan", state.result.plan_usage)
         self.assertEqual(state.result.cache_read_tokens, 100)
         self.assertEqual(state.result.permission_denials[0].tool_name, "exec")
+        # v0.31: an OS permission error is the sandbox's block, not an approval.
+        self.assertEqual(state.result.permission_denials[0].kind, "sandbox")
         self.assertIn("Permission denied", call("tool_detail", self.name, "T-1"))
         log = rt.log_path.read_text(encoding="utf-8")
         self.assertIn("[T-1] [tool_result ERR] exit 5", log)

@@ -433,6 +433,12 @@ def wait_task(task_id: str, arg: str, timeout_s: float, poll_s: float, alert: Al
                         f"reply arrives on that task: pair_poll('{into}')")
             if note:
                 print(note)
+            if code == 0 and not into:
+                # v0.31: the reply's <summary>, else its first ~600 characters.
+                result = data.get("result") if isinstance(data.get("result"), dict) else {}
+                text = reply_excerpt(result.get("response"))
+                if text:
+                    print("reply:\n" + _indent(text))
             for line in report_lines(_pairs_dir(), data.get("pair_name"), [task_id]):
                 print(line)
             return code
@@ -540,9 +546,15 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
         result = data.get("result") if isinstance(data, dict) else None
         if isinstance(result, dict):
             denials.extend(d for d in result.get("permission_denials") or [] if isinstance(d, dict))
-    if denials:
-        out.append(f"blocked actions: {len(denials)} — retry needs the USER's explicit authorization:")
-        out.extend("  " + line for line in denial_lines(denials))
+    # v0.31: the Codex sandbox's blocks (an OS permission error on a write)
+    # are not calls the user can authorize; they get their own line.
+    auth, sandbox = split_denials(denials)
+    if auth:
+        out.append(f"blocked actions: {len(auth)} — retry needs the USER's explicit authorization:")
+        out.extend("  " + line for line in denial_lines(auth))
+    if sandbox:
+        out.append(f"sandbox blocks: {sandbox_denial_header(sandbox)}:")
+        out.extend("  " + line for line in denial_lines(sandbox))
     # v0.28: the last turn may be the tail of the self-woken turns that
     # continue a send, its report one turn earlier (2026-12-12: "That was an
     # old wait timer finishing"). Point at the send, which shows them all.
@@ -550,23 +562,38 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
     root_id = continuation_root(last)
     root = _read(_state_path(root_id)) if root_id else None
     chain = continuation_outcome(_pairs_dir(), root, view=view) if isinstance(root, dict) else None
+    # v0.31: the reply holding the final answer is quoted — its <summary>
+    # in full, else its first ~600 characters (reply_excerpt) — and its
+    # report file reads "Report (final)" when several are listed.
+    final_task = None
     if chain and chain.get("final"):
         kind = chain.get("root_kind") or "send"
         root_result = root.get("result") if isinstance(root.get("result"), dict) else {}
+        final_task = chain.get("report_task") or root_id
         if chain.get("report_in_send"):
-            out.append(f"final reply: the {kind} {root_id[:8]} itself: "
-                       f"{reply_headline(str(root_result.get('response') or '')) or '(empty)'}")
+            out.append(f"final reply: the {kind} {root_id[:8]} itself:")
+            out.append(_indent(reply_excerpt(str(root_result.get("response") or "")) or "(empty)"))
             out.append(f"  then {len(chain['turns'])} self-woken turn(s) followed:")
         else:
             out.append(f"final reply: {kind} {root_id[:8]} continued in {len(chain['turns'])} self-woken "
                        f"turn(s); its final repl{'y' if len(chain['final']) == 1 else 'ies'}:")
         for t in chain["final"]:
             text = (t.get("status") != "done" and t.get("error")) or t.get("response") or ""
-            out.append(f"  task {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
-                       f"{reply_headline(text) or '(empty)'}")
+            if t.get("task_id") == final_task:
+                out.append(f"  task {str(t.get('task_id'))[:8]} [{t.get('status')}]:")
+                out.append(_indent(reply_excerpt(text) or "(empty)"))
+            else:
+                out.append(f"  task {str(t.get('task_id'))[:8]} [{t.get('status')}]: "
+                           f"{reply_headline(text) or '(empty)'}")
         out.append(f"  pair_poll('{root_id}') shows the {kind} with them in full")
     elif turns and turns[-1].get("task_id"):
-        out.append(f"final reply: pair_poll('{turns[-1]['task_id']}', with_turn_log=True)")
+        final_task = turns[-1]["task_id"]
+        data = _read(_state_path(final_task))
+        result = data.get("result") if isinstance(data, dict) and isinstance(data.get("result"), dict) else {}
+        text = reply_excerpt(result.get("response"))
+        out.append(f"final reply: pair_poll('{final_task}', with_turn_log=True)" + (":" if text else ""))
+        if text:
+            out.append(_indent(text))
     else:
         out.append(f"final reply: pair_poll('{pair}', with_turn_log=True)")
     ids = [t.get("task_id") for t in turns[-8:]]
@@ -574,8 +601,13 @@ def _summary(pair, view, observed, t0_wall, started_iso, mode) -> str:
     if chain:
         ids.append(root_id)
         ids.extend(t["task_id"] for t in chain["final"])
-    out.extend(report_lines(_pairs_dir(), pair, ids))
+    out.extend(report_lines(_pairs_dir(), pair, ids, final_task))
     return "\n".join(out)
+
+
+def _indent(text, prefix="    "):
+    """A quoted reply under its heading line, every line indented."""
+    return "\n".join(prefix + line for line in str(text).splitlines())
 
 
 def _quiet(view) -> bool:

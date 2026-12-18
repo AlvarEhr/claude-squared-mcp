@@ -19,6 +19,23 @@ All notable changes to this project are documented here. Format follows
   Codex pair warn at 85% or above; they are never blocked.
 - `pair_list` lines show each pair's working folder, shortened.
 
+### Changed
+
+- Codex commands the sandbox blocked with an OS permission error read
+  "sandbox blocked a write to <path>" with a hint (`extra_dirs`, or why it
+  won't help for `.git`) instead of "retry needs the USER's explicit
+  authorization", in `pair_poll`, `pair_status`, `wait.py`, the auto-watch
+  notice and the Codex completion callback. Approval and guardian denials
+  keep that wording.
+- Finish notices (auto-watch hook, `wait.py`, Codex completion callback)
+  quote the final reply's `<summary>` block in full, else its first ~600
+  characters (was one ~120-character line; the callback quoted nothing). The
+  hook notice starts with a line saying it is a finish notice, not an error,
+  since Claude Code labels every async hook's output "Stop hook blocking
+  error".
+- When a notice lists several report files, the one holding the final answer
+  reads `Report (final): …`.
+
 ### Fixed
 
 - `pair_list(cwd=…)` compares resolved paths case-insensitively on Windows
