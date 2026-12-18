@@ -2319,5 +2319,118 @@ class ConversationTests(unittest.TestCase):
         conv = self.build(lines, [latest], latest, "All done here.")
         self.assertEqual([(item["kind"], item.get("latest")) for item in conv], [("turn", None), ("send", None), ("reply", True)])
 
+
+class ItemTextTests(unittest.TestCase):
+    """0.5.0: an older conversation item's full text, read when the pane opens it."""
+
+    SEND = "Build the parser contract.\n" + "It handles nested quotes and escapes. " * 20 + "\nThen report."
+    REPLY = "The contract is written. " * 40 + "Tests pass."
+    EARLIER = "First I read the spec; " * 30 + "then I began."
+    STEER = "Also cover the unicode escapes. " * 80 + "That is all."
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=SCRATCH, prefix="pane-item-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.pairs = self.home / "pairs"
+        (self.pairs / "async").mkdir(parents=True)
+        (self.pairs / "registry.json").write_text(json.dumps({"pairs": {
+            "scout": {"backend": "claude", "cwd": "/fixture", "session_id": "thread"}}}), encoding="utf-8")
+
+    def task(self, task_id, pair="scout", **extra):
+        data = {"task_id": task_id, "pair_name": pair, "status": "completed", "message": self.SEND + (
+            "\n\n<claude-squared-note>Reply via the pair tools.</claude-squared-note>"),
+            "result": {"response": self.REPLY, "earlier_responses": [{"response": self.EARLIER}]}}
+        data.update(extra)
+        (self.pairs / "async" / f"{task_id}.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def transcript(self, *records):
+        path = self.home / "projects/-fixture/thread.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    def conv(self):
+        # main.log as the server writes it: a send's 300-character preview,
+        # [text] lines' first 400 characters, a steer's first 2000.
+        sys.path.insert(0, str(ROOT / "src"))
+        from claude_squared.runtime import _log_preview, SEND_PREVIEW_CHARS, STEER_LOG_CHARS
+        self.assertEqual((SEND_PREVIEW_CHARS, STEER_LOG_CHARS), (P.SEND_LOG_CAP, P.STEER_LOG_CAP))
+        lines = [f"[10:00:00] [send 1a2b3c4d-0000-4000-8000-000000000001] {_log_preview(self.SEND, SEND_PREVIEW_CHARS)}",
+                 f"[10:00:01] [text] {self.EARLIER[:400]}",
+                 f"[10:00:02] [steer m-1] {_log_preview(self.STEER, STEER_LOG_CHARS)}",
+                 "[10:00:03] [steer m-2] Short steer",
+                 "[10:00:04] [text] Short narration",
+                 '[10:00:05] [T-1] [tool_use] Bash({"command": "pytest"})',
+                 f"[10:00:06] [text] {self.REPLY[:400]}",
+                 "[10:00:07] === TURN SUCCESS (2000ms) ===",
+                 "[10:01:00] [send 5e6f7a8b-0000-4000-8000-000000000002] A short send"]
+        window = {"text": "\n".join(lines) + "\n", "mtime": datetime(2026, 12, 9, 12, 0).timestamp()}
+        return P.conversation(window, [], None, None, _parse)
+
+    def test_cut_items_are_marked_with_their_turns_task_and_short_ones_are_not(self):
+        conv = self.conv()
+        marked = [(item["kind"], item.get("more"), item.get("ref")) for item in conv if item["kind"] != "turn"]
+        self.assertEqual(marked, [("send", True, "1a2b3c4d"), ("text", True, "1a2b3c4d"), ("steer", True, "1a2b3c4d"),
+                                  ("steer", None, None), ("text", None, None), ("reply", True, "1a2b3c4d"),
+                                  ("send", None, None)])
+
+    def test_full_text_from_the_task_record(self):
+        self.task("1a2b3c4d-0000-4000-8000-000000000001")
+        conv = self.conv()
+        send, earlier, reply = (next(item for item in conv if item["kind"] == kind and item.get("more"))
+                                for kind in ("send", "text", "reply"))
+        got = P.item_text(self.home, "scout", "send", send["ref"], send["text"])
+        # The send's message without the server's trailing note.
+        self.assertEqual(got, {"text": self.SEND, "source": "task"})
+        self.assertEqual(P.item_text(self.home, "scout", "reply", reply["ref"], reply["text"]),
+                         {"text": self.REPLY, "source": "task"})
+        # Mid-turn text the task kept as an earlier reply.
+        self.assertEqual(P.item_text(self.home, "scout", "text", earlier["ref"], earlier["text"]),
+                         {"text": self.EARLIER, "source": "task"})
+
+    def test_another_pairs_task_or_a_different_text_is_not_taken(self):
+        self.task("1a2b3c4d-0000-4000-8000-000000000001", pair="other")
+        send = next(item for item in self.conv() if item["kind"] == "send")
+        got = P.item_text(self.home, "scout", "send", send["ref"], send["text"])
+        self.assertIsNone(got["text"])
+        self.assertIn("only a preview was logged", got["note"])
+        self.task("1a2b3c4d-0000-4000-8000-000000000001", message="Something else entirely. " * 20)
+        self.assertIsNone(P.item_text(self.home, "scout", "send", send["ref"], send["text"])["text"])
+
+    def test_full_text_from_the_transcript_when_the_task_has_none(self):
+        steer = next(item for item in self.conv() if item["kind"] == "steer" and item.get("more"))
+        said = lambda role, text: {"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+        self.transcript(said("user", self.STEER[:100]),  # a shorter message with the same start: not it
+                        said("user", self.STEER + "\n\n<claude-squared-note>x</claude-squared-note>"),
+                        said("assistant", self.STEER + " (quoted back)"),  # the other role: not it
+                        {"type": "user", "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "t", "content": self.STEER}]}})
+        self.assertEqual(P.item_text(self.home, "scout", "steer", steer["ref"], steer["text"]),
+                         {"text": self.STEER, "source": "transcript"})
+
+    def test_nothing_found_says_why_and_bad_requests_read_nothing(self):
+        steer = next(item for item in self.conv() if item["kind"] == "steer" and item.get("more"))
+        got = P.item_text(self.home, "scout", "steer", steer["ref"], steer["text"])
+        self.assertIsNone(got["text"])
+        self.assertIn("only a preview was logged, and transcript unavailable", got["note"])
+        self.transcript({"type": "user", "message": {"role": "user", "content": "Unrelated"}})
+        self.assertIn("isn't in its task record or the part of the transcript", P.item_text(
+            self.home, "scout", "steer", steer["ref"], steer["text"])["note"])
+        for args in (("../x", "send", None, "text"), ("scout", "event", None, "text"), ("scout", "send", None, " "),
+                     ("scout", "send", "../../x", "Some text")):
+            self.assertIsNone(P.item_text(self.home, *args)["text"], args)
+
+    def test_a_long_text_is_clipped_and_the_request_goes_through_stdin(self):
+        self.task("1a2b3c4d-0000-4000-8000-000000000001", message=self.SEND + "x" * (P.ITEM_CHARS + 50))
+        send = next(item for item in self.conv() if item["kind"] == "send")
+        request = json.dumps({"item": {"pair": "scout", "kind": "send", "ref": send["ref"], "text": send["text"]}})
+        out = subprocess.run([sys.executable, "-B", str(ROOT / "mods/pairs-pane/read_pairs.py"), "--home", str(self.home)],
+                             input=request.encode("utf-8"), capture_output=True, check=True)
+        got = json.loads(out.stdout)["item"]
+        self.assertEqual(got["source"], "task")
+        self.assertTrue(got["text"].startswith(self.SEND[:100]))
+        self.assertTrue(got["text"].endswith(f"… ({len(self.SEND) + P.ITEM_CHARS + 50 - P.ITEM_CHARS:,} more characters)"))
+
+
 if __name__ == "__main__":
     unittest.main()

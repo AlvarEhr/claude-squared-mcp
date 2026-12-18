@@ -4,6 +4,22 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Pairs pane 0.5.0
+
+- **Fixed: older conversation items now expand to their full text.** `main.log`
+  keeps previews (300 characters for a send, 400 for pair text, 2000 for a
+  steer), so opening an older item showed the same preview again. The pane now
+  reads the full text when the item opens, from its task record (the send's
+  message, the task's replies) or else the session transcript. It shows
+  "loading…" meanwhile, and a "Preview only" note when the text can't be
+  found. Only items with more to show are offered as expandable.
+- **Added: Send now on queued sends.** Each queued send gets a button that
+  delivers it into the running turn, through `pair_queue(..., send_now=True)`.
+  A refusal shows its reason and leaves the send queued. The button appears
+  only when the server's `pair_queue` offers `send_now`.
+
 ## [0.30.0] — 2026-12-17
 
 ### Added
