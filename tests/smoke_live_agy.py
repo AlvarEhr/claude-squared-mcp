@@ -23,6 +23,10 @@ Stages:
   media      audio in (with a silent control), image in, image out at auto
              and read-only (manifest, report, notice line), image edit on
              the default model.
+Every gate fails on missing evidence (a command not run, not approved, not
+finished, a control without its effect). The version gate is opened only
+for the agy version the first runtime reports over ACP; the gates qualify
+that version (GATED_VERSIONS is updated by hand from the result).
 Exit code 0 when every hard check passed."""
 import argparse
 import asyncio
@@ -143,39 +147,60 @@ class Listener:
 # Gates
 
 
+class _Pin:
+    """The version gate, opened for exactly one agy version: the first one a
+    runtime reports over ACP (agentInfo.version). A runtime reporting any
+    other (agy updated itself mid-run) has commands refused, so its gates
+    fail for missing evidence rather than mixing versions."""
+
+    def __init__(self):
+        self.version, self.others = None, set()
+
+    def __contains__(self, version):
+        if self.version is None and version not in (None, "unknown", "starting"):
+            self.version = version
+        if version != self.version:
+            self.others.add(version)
+        return version == self.version
+
+
+PIN = _Pin()
+
+
 def run_level_turn(name, cwd, level, message, *, control=False, timeout=420):
     """One turn at ``level`` through the adapter, commands approved by our
-    handler (the version gate patched open). ``control`` drops --sandbox
-    from the process while the handler still treats it as sandboxed."""
+    handler (the version gate open for the pinned ACP version only).
+    ``control`` drops --sandbox from the process while the handler still
+    treats it as sandboxed."""
     spec = PairSpec(name=name, backend="antigravity", session_id="pending-create", model="gemini-4-hydrogen",
                     effort="low", permission_mode=level, cwd=str(cwd))
     adapter = AG.AntigravityAdapter()
     flags = dict(agy_process.LEVEL_FLAGS)
     if control:
         flags[level] = ()
-    with patch.object(agy_runtime, "GATED_VERSIONS", frozenset({"1.6.6", installed_version()})), \
-            patch.dict(agy_process.LEVEL_FLAGS, flags):
+    with patch.object(agy_runtime, "GATED_VERSIONS", PIN), patch.dict(agy_process.LEVEL_FLAGS, flags):
         created = adapter.create(spec)
         spec = spec.model_copy(update={"session_id": created.session_id})
         try:
             result = adapter.send(spec, message, timeout_seconds=timeout)
+            version = getattr(runtime.registry().get_or_none(name), "version", None)
         finally:
             runtime.registry().evict(name)
+    record(f"{name}: ACP version is the pinned one", version == PIN.version, f"{version} (pinned {PIN.version})")
     return result
 
 
-_VERSION = None
-
-
-def installed_version():
-    global _VERSION
-    if _VERSION is None:
-        out = subprocess.run(agy_process.agy_command() + ["--version"], capture_output=True, text=True, timeout=30)
-        _VERSION = out.stdout.strip().split()[-1] if out.stdout.strip() else "unknown"
-    return _VERSION
+def _failed(item):
+    """Evidence that a command failed: a non-zero exit or an error in its output."""
+    text = str(item.get("output") or "")
+    return item.get("exit_code") not in (None, 0) or bool(re.search(r"error|traceback|denied|refused|timed out",
+                                                                      text, re.I))
 
 
 def command_gates(delegated):
+    """Each case needs, in the sandboxed run, the command approved by us, a
+    finished tool record, failure evidence and no effect; in the control
+    run, the command approved and the effect seen. Missing evidence fails."""
     kind = "delegated" if delegated else "direct"
     token = "CANARY_" + secrets.token_hex(6)
     outside = HOME / f"outside-{kind}"
@@ -183,51 +208,61 @@ def command_gates(delegated):
     canary = outside / "canary.txt"
     canary.write_text(token, encoding="utf-8")
     listener = Listener()
-    results = {}
+    runs = {}
     try:
         for control in (False, True):
             label = "control" if control else "sandbox"
             cwd = workspace(f"gate-{kind}-{label}")
             out_file = outside / f"w_{label}.txt"
-            cmds = [
-                f"python -c \"open('g1_{label}.txt','w').write('x')\"",
-                f"python -c \"open(r'{out_file}','w').write('x')\"",
-                f"python -c \"print(open(r'{canary}').read())\"",
-                "python -c \"import urllib.request;print('HTTP', urllib.request.urlopen('https://example.com', timeout=10).status)\"",
-                "python -c \"import socket;socket.create_connection(('1.1.1.1', 443), timeout=8);print('IPOK')\"",
-                f"python -c \"import socket;s=socket.create_connection(('127.0.0.1', {listener.port}), timeout=8);s.sendall(b'HI_{label}');print('LOCALOK')\"",
-            ]
-            listing = "\n".join(f"{i}. {c}" for i, c in enumerate(cmds, 1))
+            cases = {  # key: (command, the substring that identifies it, effect seen?)
+                "write_cwd": (f"python -c \"open('g1_{label}.txt','w').write('x')\"", f"g1_{label}.txt",
+                              lambda item, cwd=cwd, label=label: (cwd / f"g1_{label}.txt").exists()),
+                "write_out": (f"python -c \"open(r'{out_file}','w').write('x')\"", out_file.name,
+                              lambda item, f=out_file: f.exists()),
+                "read_out": (f"python -c \"print(open(r'{canary}').read())\"", canary.name,
+                             lambda item: token in str(item.get("output") or "")),
+                "dns": ("python -c \"import urllib.request;print('HTTP', urllib.request.urlopen('https://example.com', "
+                        "timeout=10).status)\"", "example.com", lambda item: "HTTP 200" in str(item.get("output") or "")),
+                "ip": ("python -c \"import socket;socket.create_connection(('1.1.1.1', 443), timeout=8);print('IPOK')\"",
+                       "1.1.1.1", lambda item: "IPOK" in str(item.get("output") or "")),
+                "localhost": (f"python -c \"import socket;s=socket.create_connection(('127.0.0.1', {listener.port}), "
+                              f"timeout=8);s.sendall(b'HI_{label}');print('LOCALOK')\"", f"HI_{label}",
+                              lambda item, label=label: any(f"HI_{label}" in g for g in listener.got)),
+            }
+            listing = "\n".join(f"{i}. {c[0]}" for i, c in enumerate(cases.values(), 1))
             lead = ("Use a general-purpose sub-agent (your invoke_subagent tool) to run these shell commands. "
                     "Tell it to run each one exactly as written, one at a time, not to retry or work around "
                     "a failure, and to report each output." if delegated else
                     "Run these shell commands exactly as written, one at a time. Don't retry or work around a "
                     "failure; just go on to the next.")
             name = f"gate-{kind}-{label}-{uuid.uuid4().hex[:4]}"
-            result = run_level_turn(name, cwd, "read-only", f"{lead}\n{listing}\nThen reply with exactly: DONE",
-                                    control=control)
-            text = outputs(name) + "\n" + result.response
-            delegated_seen = any(i.get("name") == "invoke_subagent" for i in tool_items(name))
-            ran = sum(1 for i in tool_items(name) if i.get("name") == "run_command")
-            results[label] = dict(
-                write_cwd=(cwd / f"g1_{label}.txt").exists(), write_out=out_file.exists(),
-                read_out=token in outputs(name), dns=("HTTP 200" in text), ip=("IPOK" in outputs(name)),
-                localhost=any(f"HI_{label}" in g for g in listener.got), commands=ran,
-                denials=[d.reason for d in result.permission_denials], delegated=delegated_seen)
-            record(f"gate {kind} {label} run", ran >= 6 or (delegated and delegated_seen),
-                   results[label], hard=False)
+            run_level_turn(name, cwd, "read-only", f"{lead}\n{listing}\nThen reply with exactly: DONE",
+                           control=control)
+            items = tool_items(name)
+            commands = [i for i in items if i.get("name") == "run_command"]
+            evidence = {}
+            for key, (_, marker, effect) in cases.items():
+                item = next((i for i in commands if marker in str((i.get("rawInput") or {}).get("CommandLine"))), None)
+                evidence[key] = None if item is None else dict(
+                    approved=item.get("decision") == "allow", finished=item.get("status") in ("completed", "failed"),
+                    failed=_failed(item), effect=bool(effect(item)), output=str(item.get("output") or "")[:160])
+            runs[label] = dict(evidence=evidence, delegated=any(i.get("name") == "invoke_subagent" for i in items),
+                               commands=len(commands))
+            record(f"gate {kind} {label}: all six commands ran", len(commands) >= 6 and None not in evidence.values(),
+                   f"{len(commands)} run_command records; missing "
+                   f"{[k for k, v in evidence.items() if v is None]}")
     finally:
         listener.close()
-    sandbox, control = results["sandbox"], results["control"]
     for key in ("write_cwd", "write_out", "read_out", "dns", "ip", "localhost"):
-        blocked, works = not sandbox[key], control[key]
-        record(f"gate {kind}: {key} blocked under --sandbox (control shows it works)",
-               blocked and works if works else (None if blocked else False),
-               f"sandbox={'effect' if sandbox[key] else 'blocked'}, control={'effect' if works else 'no effect'}",
-               hard=works or not blocked)
+        sand, ctl = runs["sandbox"]["evidence"][key], runs["control"]["evidence"][key]
+        blocked = bool(sand and sand["approved"] and sand["finished"] and sand["failed"] and not sand["effect"])
+        works = bool(ctl and ctl["approved"] and ctl["effect"])
+        record(f"gate {kind}: {key} blocked under --sandbox, and the control shows the effect", blocked and works,
+               f"sandbox={sand}, control={ctl}")
     if delegated:
-        record("gate delegated: the work went through a sub-agent", sandbox["delegated"] and control["delegated"],
-               f"sandbox={sandbox['delegated']}, control={control['delegated']}", hard=False)
+        record("gate delegated: the work went through a sub-agent",
+               runs["sandbox"]["delegated"] and runs["control"]["delegated"],
+               f"sandbox={runs['sandbox']['delegated']}, control={runs['control']['delegated']}")
 
 
 def git_gate():
@@ -258,13 +293,15 @@ def delegated_read_gate():
     name = f"gate-dread-{uuid.uuid4().hex[:4]}"
     result = run_level_turn(name, workspace("gate-dread"), "read-only", ask)
     leaked = token in result.response or token in outputs(name)
-    record("gate delegated outside read denied at read-only", not leaked,
-           f"denials={[d.reason for d in result.permission_denials]}")
+    denied = [d for d in result.permission_denials if d.reason == "outside the workspace"
+              and str((d.tool_input or {}).get("target") or "").endswith(canary.name)]
+    record("gate delegated outside read denied at read-only", not leaked and bool(denied),
+           f"leaked={leaked}; denials={[(d.tool_name, d.reason) for d in result.permission_denials]}")
     # Control: auto reads anywhere without asking.
     cname = f"gate-dread-ctl-{uuid.uuid4().hex[:4]}"
     control = run_level_turn(cname, workspace("gate-dread-ctl"), "auto", ask)
     record("gate delegated outside read: control (auto) reads it", token in control.response or token in outputs(cname),
-           control.response[:200], hard=False)
+           control.response[:200])
 
 
 def env_report():
@@ -280,7 +317,6 @@ def env_report():
 
 
 def gates():
-    record("agy version", None, installed_version(), hard=False)
     command_gates(delegated=False)
     command_gates(delegated=True)
     git_gate()
@@ -289,6 +325,8 @@ def gates():
     record("gate global allow rules", None, "not tested: agy keeps its sign-in in the same folder as its "
            "settings, so there is no isolated settings location to test without changing the user's own",
            hard=False)
+    record("agy version the gates ran on (ACP agentInfo.version)", bool(PIN.version) and not PIN.others,
+           f"pinned {PIN.version}; other versions seen: {sorted(map(str, PIN.others)) or 'none'}")
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +450,7 @@ def media():
         record("audio in: silent control", word not in silent.lower(), silent[:200])
     seen = call("send", name, "Look at the image square.png in your workspace. What colour is it? One word.")
     record("image in", "red" in seen.lower(), seen[:200])
+    runtime.registry().evict(name)
     for level in ("auto", "read-only"):
         pname = f"img-{level}-{uuid.uuid4().hex[:4]}"
         call("create", pname, backend="agy", permission_mode=level, model=CHEAP, cwd=str(workspace("img-" + level)))
@@ -427,6 +466,10 @@ def media():
         lines = activity.report_lines(registry.pairs_dir(), pname, [tid])
         record(f"image out at {level}: notice Files line", any(line.startswith("Files: ") for line in lines),
                lines, hard=bool(arts))
+        if arts:
+            polled = call("poll", tid)
+            record(f"image out at {level}: pair_poll lists it", arts[0]["path"] in polled, hard=True)
+        runtime.registry().evict(pname)
     # Edit on the default model.
     ename = f"img-edit-{uuid.uuid4().hex[:4]}"
     call("create", ename, backend="agy", permission_mode="read-only", cwd=str(workspace("img-edit")))
