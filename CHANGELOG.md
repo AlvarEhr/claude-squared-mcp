@@ -35,6 +35,16 @@ All notable changes to this project are documented here. Format follows
 
 - The pairs pane shows an antigravity pair's transcript from its sidecar, and
   reads any backend's label in steer replies.
+- `defaults.json` is read one setting at a time. A value this version can't use
+  is ignored and kept on disk, where the whole file used to be dropped.
+  `pair_settings_get` lists ignored settings by name.
+- `pair_create` refuses when the stored default permission level is invalid
+  (unless the call passes one), and when the stored default backend isn't
+  available, instead of falling back to another.
+- A pair whose backend a server can't run still shows in `pair_list` and
+  `pair_info`. Every other tool refuses it and names the backend.
+- `pair_create` reads the defaults once, so a change made at that moment can't
+  mix two configurations.
 
 ## [0.31.0] — 2026-12-18
 
