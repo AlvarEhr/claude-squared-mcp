@@ -286,9 +286,13 @@ class AgyRuntime(runtime.WarmRuntimeState):
             # the final reply is checked against the configuration (before
             # this, intermediate ones are expected), and admission opens only
             # if that reply shows the whole configuration.
-            if not future.cancelled() and future.exception() is None and options(future.result()) == {
-                    **options(future.result()), **expected}:
-                self._configured = True
+            try:
+                if not future.cancelled() and future.exception() is None and options(future.result()) == {
+                        **options(future.result()), **expected}:
+                    self._configured = True
+            finally:
+                configured.set()  # futures wake waiters before running callbacks
+        configured = threading.Event()
         current = {}
         for i, (key, value) in enumerate(expected.items()):
             future = Future()
@@ -303,6 +307,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
             if current.get(key) != value:
                 raise CLIError(f"agy reports {key}={current.get(key)!r} after configuration (expected {value!r}).")
         self._check_stop(self._current_scope)
+        configured.wait(SETUP_TIMEOUT)
         if self._policy_error or not self._configured:
             raise CLIError(self._policy_error or "agy configuration could not be confirmed")
 
@@ -379,9 +384,12 @@ class AgyRuntime(runtime.WarmRuntimeState):
         if self._stop_requested(turn):
             return STOPPING
         remaining = turn.remaining()
-        if remaining is not None and remaining <= 0:
-            return TIMED_OUT  # the worker reports the timeout and cancels
-        if grant and not any(not f.done() for f in turn.outstanding):
+        if turn.timed_out or (remaining is not None and remaining <= 0):
+            turn.timed_out = True  # recorded: the worker reports a timeout, never a success
+            return TIMED_OUT
+        # A grant needs a prompt agy can actually be running: unfinished and
+        # at least partly written, not merely queued behind the writer.
+        if grant and not any(not f.done() and f.delivery_possible for f in turn.outstanding):
             return "no prompt is running"
         return None
 
@@ -578,6 +586,10 @@ class AgyRuntime(runtime.WarmRuntimeState):
                     for f in turn.outstanding:
                         if f.done() and not f.exception():
                             turn.add_usage(f.result().get("usage"))
+                    # Every admitted prompt is reconciled before success: an
+                    # earlier one that failed makes the result uncertain.
+                    earlier = next((f.exception() for f in turn.outstanding if f is not tail and f.done()
+                                    and f.exception() is not None), None)
                     turn.result_snapshot = reply
                     turn.settle("failed" if failed else "done")  # no steer is admitted after this
                     break
@@ -592,6 +604,12 @@ class AgyRuntime(runtime.WarmRuntimeState):
             self.log("=== AGY TURN FAILED AFTER A STEER ===")
             self.sidecar(dict(kind="turn_end", task=turn.task_id, stopReason=None, state="uncertain"))
             return reply
+        if turn.timed_out:
+            self.log("=== AGY TURN TIMED OUT ===")
+            raise CommandTimeout(self.spec.name, int(turn.timeout), appserver=True)
+        if earlier is not None:
+            why = f"an earlier prompt of this task failed ({str(earlier)[:200]})"
+            turn.uncertain = f"{turn.uncertain}; {why}" if turn.uncertain else why
         turn.stop_reason = reply.get("stopReason")
         if turn.stop_reason == "cancelled" or turn.cancel_deadline is not None:
             self.log("=== AGY TURN STOPPED ===")

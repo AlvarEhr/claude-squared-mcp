@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import patch
 import uuid
@@ -170,6 +171,19 @@ class AdapterTests(unittest.TestCase):
         lines = activity.report_lines(registry.pairs_dir(), self.name, [tid])
         self.assertTrue(any(line.startswith("Files: ") for line in lines), lines)
         self.assertIn(state.result.artifacts[0]["path"], lines[-1])
+
+    def test_sync_send_with_an_mcp_context(self):
+        # Round-3 finding J: with a context, the progress callback landed in
+        # Turn's stop_seen slot and every synchronous send stopped itself.
+        self.create()
+        events = []
+
+        async def info(msg):
+            events.append(msg)
+        ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(meta={}), info=info)
+        reply = call("send", self.name, "REPLY:hello", ctx=ctx)
+        self.assertIn("PREAMBLE hello", reply)
+        self.assertNotIn("stopped", reply)
 
     def test_image_paths_in_send_and_poll_replies(self):
         # Review finding 12: the path was only in the report and notices.

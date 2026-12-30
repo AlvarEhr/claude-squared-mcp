@@ -229,7 +229,7 @@ class AntigravityAdapter(PairAdapter):
     def create(self, spec, initial_message=None):
         """Open a conversation without a model call; the first send carries
         the preamble (the server sends ``initial_message`` as a task)."""
-        turn = Turn(None, "create", 120)
+        turn = Turn(task_id=None, kind="create", timeout=120)
         with self._operation(spec, turn, new=True) as rt:
             rt.log("=== AGY CONVERSATION CREATED ===")
             path = self.transcript_path(rt.spec)
@@ -245,7 +245,7 @@ class AntigravityAdapter(PairAdapter):
 
     def send(self, spec, message, *, model=None, effort=None, permission_mode=None,
              timeout_seconds=300, on_event=None, should_stop=None, task_id=None):
-        turn = Turn(task_id, "send", timeout_seconds, should_stop, on_event,
+        turn = Turn(task_id=task_id, kind="send", timeout=timeout_seconds, should_stop=should_stop, on_event=on_event,
                     override=any(arg is not None for arg in (model, effort, permission_mode)))
         writer = activity.writer(spec.name, "antigravity")
         writer.turn_opened(task_id, "send", gen=turn.run_id)
@@ -361,7 +361,7 @@ class AntigravityAdapter(PairAdapter):
     # Compact / context / fork -------------------------------------------
 
     def compact(self, spec, steering_prompt=None, timeout_seconds=600, should_stop=None, task_id=None):
-        turn = Turn(task_id, "compact", timeout_seconds, should_stop)
+        turn = Turn(task_id=task_id, kind="compact", timeout=timeout_seconds, should_stop=should_stop)
         with self._operation(spec, turn) as rt:
             pre = rt.context[0] if rt.context else 0
             rt.prompt("/compact" + (f" {steering_prompt.strip()}" if steering_prompt and steering_prompt.strip() else ""))
@@ -399,7 +399,7 @@ class AntigravityAdapter(PairAdapter):
         """On the source's current owner: this process's live runtime, or a
         process that takes the source's writer lock. The fork is closed
         there before the new pair's runtime resumes it."""
-        turn = Turn(None, "fork", timeout_seconds)
+        turn = Turn(task_id=None, kind="fork", timeout=timeout_seconds)
         with self._operation(spec, turn) as rt:
             base = {"cwd": rt.config.cwd, "mcpServers": []}
             if rt.config.extra_dirs:

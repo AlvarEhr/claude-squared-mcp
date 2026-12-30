@@ -819,6 +819,95 @@ class RoundTwo(Wire):
         self.assertEqual(users, ["one", "[follow-up not delivered] two"])
 
 
+class RoundThree(Wire):
+    """Round-3 review reproductions (K-N)."""
+    hold = b"STEER"
+
+    def hold_worker(self):
+        gate, parked = threading.Event(), threading.Event()
+
+        def hung_check(turn):
+            parked.set()
+            gate.wait(10)
+        self.rt._hung_check = hung_check
+        return gate, parked
+
+    def test_no_grant_for_a_prompt_only_queued(self):  # K
+        self.worker()
+        thread, box = self.steer_async()  # its write is held: queued, not deliverable
+        self.until(lambda: self.turn.provisional is not None)
+        self.reply(1)
+        self.until(lambda: self.turn.outstanding[0].done())
+        self.ask("p1")
+        self.until(lambda: "p1" in self.turn.answered)  # its reply waits behind the held write
+        self.assertFalse(self.turn.answered["p1"][1])
+        self.agy.sink.release()
+        thread.join(3)
+        self.until(lambda: self.answers("p1"))
+        self.assertEqual(self.answers("p1"), ["deny"])
+
+    def test_earlier_failure_behind_a_successful_steer_is_uncertain(self):  # L
+        self.agy.sink.release()
+        worker = self.worker()
+        thread, box = self.steer_async()
+        self.until(lambda: self.prompts("STEER"))
+        steer_id = self.prompts("STEER")[0]["id"]
+        self.say("SECOND")
+        self.reply(steer_id)  # the steer's own response: accepted
+        thread.join(3)
+        self.assertEqual(box["result"][0], self.turn.task_id)
+        self.error(1, -32603, "internal error")  # then the original prompt fails
+        worker.join(3)
+        result = self.done["result"]
+        self.assertEqual(result.terminal_reason, "runtime_uncertain")
+        self.assertIn("FIRST", result.response)
+        self.assertIn("SECOND", result.response)
+
+    def test_configuration_waits_for_the_readiness_callback(self):  # M
+        self.rt._configured = False
+
+        class SlowCallbacks(Future):
+            def add_done_callback(self, fn):
+                super().add_done_callback(lambda f: (time.sleep(.3), fn(f)))
+        box = {}
+
+        def configure():
+            try:
+                self.rt._configure(self.rt.spec.session_id)
+                box["ok"] = True
+            except CLIError as exc:
+                box["error"] = exc
+        with patch.object(agy_runtime, "Future", SlowCallbacks):
+            thread = threading.Thread(target=configure, daemon=True)
+            thread.start()
+            options = [{"id": "model", "currentValue": "m"}, {"id": "thought_level", "currentValue": "low"},
+                       {"id": "mode", "currentValue": "default"}]
+            for n in range(1, 4):
+                self.until(lambda n=n: len([f for f in self.frames() if f.get("method") == "session/set_config_option"]) >= n)
+                rid = [f for f in self.frames() if f.get("method") == "session/set_config_option"][n - 1]["id"]
+                self.agy.send({"id": rid, "result": {"configOptions": options}})
+            thread.join(5)
+        self.assertEqual(box, {"ok": True})
+        self.assertTrue(self.rt._configured)
+
+    def test_deadline_seen_by_the_reader_reports_a_timeout(self):  # N
+        self.agy.sink.release()
+        self.turn.timeout = 0.3
+        self.worker()
+        gate, parked = self.hold_worker()
+        parked.wait(3)
+        time.sleep(.4)
+        self.ask("p1")  # the reader sees the deadline first
+        self.until(lambda: self.answers("p1"))
+        self.assertEqual(self.answers("p1"), ["deny"])
+        self.reply(1)  # and the prompt ends normally before the worker looks again
+        self.until(lambda: self.turn.outstanding[0].done())
+        self.turn.remaining = lambda: 5.0  # the worker's last poll came just before the deadline
+        gate.set()
+        self.until(lambda: self.done)
+        self.assertIsInstance(self.done.get("error"), CommandTimeout)
+
+
 class Visibility(Wire):
     def tool(self, kind, key, **body):
         self.update({"sessionUpdate": kind, "toolCallId": key, **body})

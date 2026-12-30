@@ -162,7 +162,10 @@ its reply.
   and sub-agents can be silent that long.
 - **Limits of a client-side check.** A path is checked when the request
   arrives. A junction swapped in afterwards isn't caught, and nothing agy
-  approves itself is ever seen.
+  approves itself is ever seen. Likewise, a collected image's destination
+  folder is checked just before the copy is published, but the final rename
+  resolves the path again: replacing a folder inside the pair's own log
+  directory at that moment could redirect it.
 - **Logs:** `main.log` as for the other backends. The sidecar
   `logs/<pair>/agy/<conversation>.updates.jsonl` holds agy's events, our
   prompts and every permission decision (each tool input and output capped at

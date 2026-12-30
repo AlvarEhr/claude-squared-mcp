@@ -72,9 +72,11 @@ class Turn:
     kind: str
     timeout: float | None
     should_stop: Callable[[], bool] | None = None
-    stop_seen: bool = False  # sticky: should_stop reports a stop once
     on_event: Callable[[dict], None] | None = None
     override: bool = False
+    # Observed state, never a constructor argument (round 3, J):
+    stop_seen: bool = field(default=False, init=False)  # sticky: should_stop reports a stop once
+    timed_out: bool = field(default=False, init=False)  # the hard deadline passed (seen by any thread)
     started_at: datetime = field(default_factory=datetime.utcnow)
     started: float = field(default_factory=time.monotonic)
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
