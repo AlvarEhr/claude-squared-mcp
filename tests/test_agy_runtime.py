@@ -179,8 +179,8 @@ class Permissions(Base):
         cmd = perm("run_command", CommandLine="git log -1")
         denied = self.adapter.send(self.spec, cmd)
         self.assertIn("sandbox gates", denied.permission_denials[0].reason)
-        with patch.object(agy_runtime, "GATED_VERSIONS", frozenset({"1.6.6"})), \
-                patch.object(AG, "GATED_VERSIONS", frozenset({"1.6.6"})):
+        with patch.object(agy_runtime, "GATED_VERSIONS", frozenset({"0.0.0-fake"})), \
+                patch.object(AG, "GATED_VERSIONS", frozenset({"0.0.0-fake"})):
             ok = self.adapter.send(self.spec, cmd + "\nREPLY:ran")
             self.assertEqual(ok.permission_denials, [])
             bypass = self.adapter.send(self.spec, perm("run_command", CommandLine="dir", BypassSandbox=True))

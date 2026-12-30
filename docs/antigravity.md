@@ -41,7 +41,8 @@ pair_create("gem", backend="agy", permission_mode="read-only", cwd="...")
 
 **Workspace contents are readable at every level**, `.env` files included.
 agy reads inside the workspace without asking, and an approved sandboxed
-command can read there too. Keep secrets out of a pair's cwd and `extra_dirs`.
+command can read there too. (On agy 1.6.6 a read of a workspace `.env` did
+reach claude-squared and was refused, but nothing guarantees that.) Keep secrets out of a pair's cwd and `extra_dirs`.
 Requests that do reach claude-squared (outside reads, edits) are refused for
 known credential locations: agy's own folder, `~/.claude.json`, Claude and
 Codex credentials, the pair API key, `~/.ssh`, `~/.aws`, `~/.azure`, gcloud,
@@ -86,7 +87,10 @@ changing your own settings.
 
 **Version gate.** Commands at the constrained levels are approved only on agy
 versions whose live gates passed (`GATED_VERSIONS` in `agy_runtime.py`; last
-passed: see the CHANGELOG). agy updates itself. On another version, commands
+passed on agy 1.6.6, 2026-12-30: direct and delegated commands at read-only
+had writes in and outside the workspace, an outside read, network by DNS name,
+by IP address and to localhost all blocked, each with a control showing the
+effect without `--sandbox`; `git log` and `git diff` worked). agy updates itself. On another version, commands
 are refused and replies note "untested agy version"; everything else works.
 
 ## What works

@@ -25,7 +25,7 @@ import uuid
 import zlib
 
 LOCK = threading.Lock()
-VERSION = os.environ.get("FAKE_AGY_VERSION", "1.6.6")
+VERSION = os.environ.get("FAKE_AGY_VERSION", "0.0.0-fake")
 SANDBOX = "--sandbox" in sys.argv
 state = {"perm_open": None, "outstanding": {}, "next_req": 0, "steer_event": threading.Event(),
          "config": {}}

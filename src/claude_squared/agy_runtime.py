@@ -31,7 +31,7 @@ from claude_squared.registry import logs_dir
 PROTOCOL_VERSION = 1
 # agy versions on which the live sandbox gates (tests/smoke_live_agy.py)
 # last passed. Commands are refused at the constrained levels on any other.
-GATED_VERSIONS: frozenset[str] = frozenset()
+GATED_VERSIONS: frozenset[str] = frozenset({"1.6.6"})
 SETUP_TIMEOUT = 60.0
 STEER_DEADLINE = 2.0
 CANCEL_SETTLE = 3.0
