@@ -423,6 +423,31 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(r.artifacts), 1, r.notes)
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_destination_swapped_during_publish_not_touched(self):
+        # Round-2 finding E: when the check after writing failed, cleanup
+        # unlinked the temp file through the rejected pathname. (A real swap
+        # can't happen on Windows while the file is open: the check reports it.)
+        real_chain, real_unlink, unlinked, calls = M._Run._dest_chain, M.os.unlink, [], []
+
+        def chain(run, create):
+            ids = real_chain(run, create)
+            calls.append(1)
+            return ids if len(calls) < 3 else ids + [("changed",)]  # prepare, before write, after write
+        with patch.object(M._Run, "_dest_chain", chain),                 patch.object(M.os, "unlink", lambda p, *a, **kw: unlinked.append(str(p)) or real_unlink(p, *a, **kw)):
+            r = self.run_once(("a.png", png(1, 1, seed=1)), task="t")
+        self.assertEqual(r.artifacts, [])
+        self.assertEqual([p for p in unlinked if ".incoming-" in p], [])
+        self.assertTrue(any("temporary file" in n for n in r.notes), r.notes)
+        self.assertEqual(len(list((self.dest / "t").glob(".incoming-*"))), 1)  # left where it was written
+
+    def test_one_budget_across_passes(self):
+        # Round-2 finding G: each pass got a fresh file budget.
+        budget = {}
+        with patch.object(M, "MAX_FILES", 1):
+            first = self.run_once(("a.png", png(1, 1, seed=1)), task="t", budget=budget)
+            second = self.run_once(("b.png", png(2, 2, seed=2)), task="t", budget=budget, attributed=False)
+        self.assertEqual(len(first.artifacts) + len(second.unattributed), 1)
+
     def _fill_dest(self, n, task="t"):
         folder = self.dest / task
         folder.mkdir(parents=True)

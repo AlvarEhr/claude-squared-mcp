@@ -12,7 +12,7 @@ passes through (agy_turn.Turn).
 """
 from __future__ import annotations
 
-from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
@@ -26,7 +26,7 @@ import uuid
 from claude_squared import activity, agy_permissions as policy, agy_writer, async_tasks, runtime
 from claude_squared.agy_process import AgyProcess
 from claude_squared.agy_rpc import NO_REPLY, AgyConnection, PermissionPending, PromptFuture
-from claude_squared.agy_turn import STOPPING, Turn, bound
+from claude_squared.agy_turn import BOUNDED, STOPPING, TIMED_OUT, Turn, bound
 from claude_squared.errors import CLIError, CommandTimeout, TaskStopped
 from claude_squared.models import ContextStatus
 from claude_squared.registry import logs_dir
@@ -109,6 +109,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
         self.context = None
         self.decisions: dict[str, bool] = {}
         self.hung_note = None
+        self.generation = uuid.uuid4().hex[:12]  # request ids restart with each connection
 
     # WarmRuntime -------------------------------------------------------
 
@@ -215,9 +216,9 @@ class AgyRuntime(runtime.WarmRuntimeState):
 
     # Start -------------------------------------------------------------
 
-    def call(self, method, params):
+    def call(self, method, params, future=None):
         self._check_stop(self._current_scope)
-        return self._wait(self.rpc.request(method, params), SETUP_TIMEOUT)
+        return self._wait(self.rpc.request(method, params, future=future), SETUP_TIMEOUT)
 
     def start(self, new, *, should_stop=None, timeout=None):
         """Spawn, initialise and open the conversation. Returns the session id."""
@@ -270,20 +271,35 @@ class AgyRuntime(runtime.WarmRuntimeState):
         """Set model, effort and mode, then check the whole effective set in
         the final reply. Until this returns the runtime admits no prompt and
         grants nothing, and an interrupted start retires it (the adapter)."""
+        expected = {k: v for k, v in self.expected().items() if v is not None}
+
+        def options(reply):
+            return {o.get("id"): o.get("currentValue") for o in reply.get("configOptions") or [] if isinstance(o, dict)}
+
+        def settled(future):
+            # On the reader thread, in frame order: every notification after
+            # the final reply is checked against the configuration (before
+            # this, intermediate ones are expected), and admission opens only
+            # if that reply shows the whole configuration.
+            if not future.cancelled() and future.exception() is None and options(future.result()) == {
+                    **options(future.result()), **expected}:
+                self._configured = True
         current = {}
-        for key, value in self.expected().items():
-            if value is None:
-                continue
-            reply = self.call("session/set_config_option", {"sessionId": sid, "configId": key, "value": value})
-            current = {o.get("id"): o.get("currentValue") for o in reply.get("configOptions") or []
-                       if isinstance(o, dict)}
+        for i, (key, value) in enumerate(expected.items()):
+            future = Future()
+            if i == len(expected) - 1:
+                future.add_done_callback(settled)
+            reply = self.call("session/set_config_option", {"sessionId": sid, "configId": key, "value": value},
+                              future=future)
+            current = options(reply)
             if current.get(key) != value:
                 raise CLIError(f"agy did not apply {key}={value!r} (it reports {current.get(key)!r}).")
-        for key, value in self.expected().items():
-            if value is not None and current.get(key) != value:
+        for key, value in expected.items():
+            if current.get(key) != value:
                 raise CLIError(f"agy reports {key}={current.get(key)!r} after configuration (expected {value!r}).")
         self._check_stop(self._current_scope)
-        self._configured = True
+        if self._policy_error or not self._configured:
+            raise CLIError(self._policy_error or "agy configuration could not be confirmed")
 
     def expected(self):
         return {"model": self.config.model, "thought_level": self.config.effort, "mode": self.config.mode}
@@ -327,7 +343,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
             if type(used) is int and type(size) is int and 0 <= used <= size and size:
                 self.note_context(used, size)
             return
-        record = {k: bound(v) if k in ("rawInput", "rawOutput", "content") else v for k, v in update.items()}
+        record = {k: bound(v) if k in BOUNDED else v for k, v in update.items()}
         self.sidecar(dict(kind="update", task=turn.task_id if turn else None, update=record))
         if turn is None:
             return
@@ -336,17 +352,32 @@ class AgyRuntime(runtime.WarmRuntimeState):
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             self.log(f"[agy update skipped] {type(exc).__name__}")
 
-    def _blocker(self, turn):
-        """Why nothing may be granted or prompted in ``turn`` now, or None."""
+    def _stop_requested(self, turn):
+        """Sticky stop detection. ``should_stop`` is one-shot (the server's
+        checker reports a stop once), so whichever thread sees it first
+        records it on the turn; the task's persistent stop flag counts too.
+        The worker's _check_stop then always owns the cancel deadline."""
+        if not turn.stop_seen and ((turn.should_stop and turn.should_stop()) or (turn.task_id and (
+                async_tasks.was_stopped(turn.task_id) or async_tasks.force_requested(turn.task_id)))):
+            turn.stop_seen = True
+        return turn.stop_seen
+
+    def _blocker(self, turn, grant=False):
+        """Why nothing may be prompted (or, with ``grant``, granted) in
+        ``turn`` now, or None. Runs inside the turn's boundary."""
         if self._policy_error:
             return self._policy_error
         if not self._configured:
             return "the agy runtime is not configured yet"
         if not self.is_alive():
             return "the agy runtime is closed"
-        if (turn.should_stop and turn.should_stop()) or (turn.task_id and (
-                async_tasks.was_stopped(turn.task_id) or async_tasks.force_requested(turn.task_id))):
+        if self._stop_requested(turn):
             return STOPPING
+        remaining = turn.remaining()
+        if remaining is not None and remaining <= 0:
+            return TIMED_OUT  # the worker reports the timeout and cancels
+        if grant and not any(not f.done() for f in turn.outstanding):
+            return "no prompt is running"
         return None
 
     def _request(self, method, params, request_id):
@@ -378,7 +409,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
             fingerprint = json.dumps([call.get("toolCallId"), call.get("name"), call.get("title"),
                                       call.get("rawInput")], sort_keys=True, default=str)
             allowed, why, ended = turn.answer(request_id, fingerprint, decision.allow,
-                                              lambda: self._blocker(turn), respond)
+                                              lambda: self._blocker(turn, grant=True), respond)
             if why == "duplicate":
                 self.log(f"[agy] repeated permission request {str(request_id)[:40]}: already answered")
                 return NO_REPLY
@@ -418,7 +449,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
         if self._closed.is_set() or (turn.task_id and async_tasks.force_requested(turn.task_id)):
             self.stop()
             raise TaskStopped("agy runtime stopped")
-        if turn.should_stop and turn.should_stop():
+        if self._stop_requested(turn):
             if turn.tail is None:
                 raise TaskStopped("agy stopped before delivery")
             self.cancel(turn)
@@ -505,9 +536,11 @@ class AgyRuntime(runtime.WarmRuntimeState):
             why = turn.admit(lambda: self._blocker(turn), lambda: self._submit(turn, future, text, primary=True))
             if why == STOPPING or turn.state == "stopping":
                 raise TaskStopped("agy stopped before delivery")
+            if why == TIMED_OUT:
+                raise CommandTimeout(self.spec.name, int(turn.timeout), appserver=True)
             if why:
                 raise CLIError(f"agy prompt not sent: {why}")
-            self.sidecar(dict(kind="prompt", task=turn.task_id, role="send", id=future.request_id,
+            self.sidecar(dict(kind="prompt", task=turn.task_id, role="send", id=future.request_id, gen=self.generation,
                               text=message, turn_kind=turn.kind))
         failed = None
         try:
@@ -518,8 +551,13 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 except CLIError as exc:
                     if turn.cancel_deadline is not None and tail.done():
                         raise TaskStopped("agy turn cancelled") from None
-                    if tail is future:
-                        raise  # the send itself: nothing was accepted on top of it
+                    with self._input_lock:  # a steer in progress settles its outcome first
+                        moved = turn.tail is not tail
+                        others = [f for f in turn.outstanding if f is not tail]
+                    if moved:
+                        continue  # a steer was accepted on its own response: follow it
+                    if tail is future and not others:
+                        raise  # the send itself, with nothing written on top of it
                     failed, reply = exc, {}
                 with self._input_lock:
                     if turn.tail is not tail:
@@ -543,7 +581,8 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 turn.settle("failed")
             raise
         if failed is not None:
-            why = f"agy accepted a follow-up that then failed ({str(failed)[:200]})"
+            why = (f"agy's prompt failed ({str(failed)[:200]}) while a follow-up was outstanding"
+                   if turn.tail is future else f"agy accepted a follow-up that then failed ({str(failed)[:200]})")
             turn.uncertain = f"{turn.uncertain}; {why}" if turn.uncertain else why
             self.log("=== AGY TURN FAILED AFTER A STEER ===")
             self.sidecar(dict(kind="turn_end", task=turn.task_id, stopReason=None, state="uncertain"))
@@ -600,18 +639,18 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 if why:
                     return None, ("agy is waiting for a permission answer and the turn ended on it" if attempt
                                   else f"not delivered: {why}")
-                self.sidecar(dict(kind="prompt", task=turn.task_id, role="steer", id=future.request_id,
+                self.sidecar(dict(kind="prompt", task=turn.task_id, role="steer", id=future.request_id, gen=self.generation,
                                   text=message, attempt=attempt))
                 outcome, continuation = self._steer_outcome(turn, prev, future, deadline)
                 turn.provisional = None
                 if outcome == "pending" and attempt == 0 and self._granted_since(turn, seen, deadline):
-                    self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome="retried"))
+                    self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, gen=self.generation, outcome="retried"))
                     continue  # retry once, after our grant was queued ahead of it
                 if outcome in ("pending", "rejected"):
-                    self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome="rejected"))
+                    self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, gen=self.generation, outcome="rejected"))
                     return None, ("agy is waiting for a permission answer and the turn ended on it"
                                   if outcome == "pending" else "agy refused the follow-up before delivery")
-                self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome=outcome))
+                self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, gen=self.generation, outcome=outcome))
                 if outcome == "accepted":
                     turn.tail = future
                     try:
@@ -656,11 +695,16 @@ class AgyRuntime(runtime.WarmRuntimeState):
             if future.written.is_set():
                 if finished_before is None:
                     finished_before = prev.done()
-                if prev.done() or future.done():
-                    # The predecessor's response after the flush (71-92 ms in
-                    # probes), or before it: a continuation of the task.
-                    if future.done() and future.exception() is not None:
+                if future.done():
+                    if future.exception() is not None:
                         continue
+                    return "accepted", bool(finished_before)  # its own response
+                if prev.done():
+                    # The predecessor's response after the flush (71-92 ms in
+                    # probes), or before it: a continuation of the task. A
+                    # failed predecessor proves nothing about the steer.
+                    if prev.exception() is not None:
+                        return "uncertain", False
                     return "accepted", bool(finished_before)
             if self.rpc.closed:
                 # delivery_possible is only set while open, under the RPC lock.

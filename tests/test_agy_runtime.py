@@ -223,6 +223,20 @@ class Lifecycle(Base):
         self.assertIsNone(after.artifacts)
         self.assertTrue(any("unknown origin" in n for n in after.notes))
 
+    def test_uncertain_turn_leaves_an_unclean_image_mark(self):  # G
+        self.create()
+        seen = {}
+
+        def prompt(rt, message, preamble=None):
+            seen["mark"] = json.loads(self.adapter._mark_path(rt).read_text(encoding="utf-8"))  # before delivery
+            rt._current_scope.uncertain = "Steer delivery uncertain"
+            return {}
+        with patch.object(agy_runtime.AgyRuntime, "prompt", prompt):
+            result = self.adapter.send(self.spec, "REPLY:x", task_id="t-unc")
+        self.assertEqual(result.terminal_reason, "runtime_uncertain")
+        self.assertFalse(seen["mark"]["clean"])
+        self.assertFalse(json.loads(self.adapter._mark_path(self.rt).read_text(encoding="utf-8"))["clean"])
+
     def test_context_from_usage(self):
         self.create()
         self.adapter.send(self.spec, "USAGE:5000 REPLY:x")
@@ -246,11 +260,11 @@ class PlanStartup(Base):
             with self.subTest(step=step):
                 stop, seen = threading.Event(), []
 
-                def call(rt, method, params, _n=n):
+                def call(rt, method, params, _n=n, **kw):
                     if len(seen) == _n:
                         stop.set()
                     seen.append(method)
-                    out = original(rt, method, params)
+                    out = original(rt, method, params, **kw)
                     if len(seen) == _n:
                         stop.set()  # after the last setting's reply
                     return out
@@ -678,6 +692,128 @@ class Regressions(Wire):
         result = self.done["result"]
         self.assertEqual(result.terminal_reason, "runtime_uncertain")
         self.assertIn("FIRST", result.response)
+
+
+class RoundTwo(Wire):
+    """Round-2 review reproductions (A-D, G-I)."""
+
+    def hold_worker(self):
+        """Park the worker in its wait loop (after its next poll) until released."""
+        gate, parked = threading.Event(), threading.Event()
+
+        def hung_check(turn):
+            parked.set()
+            gate.wait(10)
+        self.rt._hung_check = hung_check
+        return gate, parked
+
+    def test_stop_seen_first_by_the_permission_reader_still_cancels(self):  # A
+        from claude_squared import server
+        self.turn.should_stop = server._make_stop_checker(self.rt.spec.name, self.turn.task_id)
+        self.worker()
+        gate, parked = self.hold_worker()
+        parked.wait(3)
+        marker = server._stop_marker_path(self.rt.spec.name)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"requested_at": time.time() + 1}), encoding="utf-8")
+        self.ask("p1")  # the reader's boundary sees the one-shot stop first
+        self.until(lambda: self.answers("p1"))
+        self.assertEqual(self.answers("p1"), ["deny"])
+        gate.set()
+        self.until(lambda: any(f.get("method") == "session/cancel" for f in self.frames()))
+        self.assertIsNotNone(self.turn.cancel_deadline)
+        self.reply(1, "cancelled")
+        self.until(lambda: self.done)
+        self.assertIsInstance(self.done.get("error"), TaskStopped)
+
+    def test_no_grant_after_the_deadline(self):  # B
+        self.turn.timeout = 0.3
+        self.worker()
+        gate, parked = self.hold_worker()
+        parked.wait(3)
+        time.sleep(.4)
+        self.ask("p1")
+        self.until(lambda: self.answers("p1"))
+        self.assertEqual(self.answers("p1"), ["deny"])
+        gate.set()
+        self.until(lambda: self.done)
+        self.assertIsInstance(self.done.get("error"), CommandTimeout)  # the worker still reports it
+
+    def test_no_grant_after_the_last_prompt_settled(self):  # B
+        self.worker()
+        gate, parked = self.hold_worker()
+        parked.wait(3)
+        self.reply(1)
+        self.until(lambda: self.turn.tail.done())
+        self.ask("p1")
+        self.until(lambda: self.answers("p1"))
+        self.assertEqual(self.answers("p1"), ["deny"])
+        gate.set()
+        self.until(lambda: self.done)
+        self.assertEqual(self.turn.denials, [])
+
+    def test_mode_drift_right_after_the_final_setting_reply(self):  # C
+        self.rt._configured = False
+        box = {}
+
+        def configure():
+            try:
+                self.rt._configure(self.rt.spec.session_id)
+            except CLIError as exc:
+                box["error"] = exc
+        thread = threading.Thread(target=configure, daemon=True)
+        thread.start()
+        options = [{"id": "model", "currentValue": "m"}, {"id": "thought_level", "currentValue": "low"},
+                   {"id": "mode", "currentValue": "default"}]
+        for n in range(1, 4):
+            self.until(lambda n=n: len([f for f in self.frames() if f.get("method") == "session/set_config_option"]) >= n)
+            rid = [f for f in self.frames() if f.get("method") == "session/set_config_option"][n - 1]["id"]
+            self.agy.send({"id": rid, "result": {"configOptions": options}})
+        # The very next frame, before the worker resumes: agy switched mode.
+        self.update({"sessionUpdate": "current_mode_update", "currentModeId": "auto"})
+        thread.join(5)
+        self.until(lambda: self.rt._policy_error is not None and self.rt.rpc.closed)  # retired
+        self.assertIsNotNone(self.rt._blocker(self.turn))  # nothing is admitted
+
+    def test_failed_predecessor_does_not_accept_the_steer(self):  # D
+        worker = self.worker()
+        thread, box = self.steer_async()
+        self.until(lambda: self.prompts("STEER"))
+        self.error(1, -32603, "internal error")  # the original prompt fails; the steer is unsettled
+        thread.join(3)
+        self.assertIn("error", box)  # uncertain, not accepted
+        time.sleep(.2)
+        self.assertTrue(worker.is_alive())  # still waiting for the steer to settle
+        self.reply(self.prompts("STEER")[0]["id"])
+        worker.join(3)
+        result = self.done["result"]
+        self.assertEqual(result.terminal_reason, "runtime_uncertain")
+        self.assertIn("FIRST", result.response)
+
+    def test_args_bounded_and_flags_overflow_counted(self):  # H, I
+        self.worker()
+        self.update({"sessionUpdate": "tool_call", "toolCallId": "a1", "name": "run_command", "status": "pending",
+                     "rawInput": {"CommandLine": "x" * 80000}, "args": {"CommandLine": "x" * 80000}})
+        for i in range(12):
+            self.update({"sessionUpdate": "tool_call", "toolCallId": f"f{i}", "name": "run_command",
+                         "status": "completed", "rawInput": {"CommandLine": "dir", "BypassSandbox": True}})
+        self.until(lambda: len(self.turn.flags) == 12)
+        sidecar = self.rt.log_dir / "agy" / f"{self.rt.spec.session_id}.updates.jsonl"
+        first = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines() if '"a1"' in line][0]
+        self.assertTrue(first["update"]["args"]["truncated"])
+        self.reply(1)
+        self.until(lambda: self.done)
+        note = next(n for n in self.done["result"].notes if n.startswith("flagged:"))
+        self.assertIn("and 2 more", note)
+
+    def test_steer_fates_keyed_by_runtime_generation(self):  # H
+        path = self.rt.log_dir / "agy" / f"{self.rt.spec.session_id}.updates.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [dict(kind="prompt", role="steer", id=7, gen="a", text="one"), dict(kind="steer", id=7, gen="a", outcome="accepted"),
+                dict(kind="prompt", role="steer", id=7, gen="b", text="two"), dict(kind="steer", id=7, gen="b", outcome="rejected")]
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        users = [t["content"] for t in AG.AntigravityAdapter().transcript(self.rt.spec, 0) if t["role"] == "user"]
+        self.assertEqual(users, ["one", "[follow-up not delivered] two"])
 
 
 class Visibility(Wire):

@@ -309,16 +309,22 @@ class Collector:
 
     # -- collection ------------------------------------------------------
     def collect(self, before: dict[str, Entry], task_id: str, *, attributed: bool = True,
-                deadline_s: float = DEADLINE_S) -> CollectResult:
+                deadline_s: float = DEADLINE_S, budget: dict | None = None) -> CollectResult:
+        """``budget`` (a dict, filled in on first use) shares the per-turn
+        file, byte and time limits across several calls for one turn."""
         if not isinstance(task_id, str) or not TASK_RE.fullmatch(task_id):
             raise ValueError("task id must match [A-Za-z0-9_-]{1,80}")
+        budget = {} if budget is None else budget
+        budget.setdefault("deadline", time.monotonic() + deadline_s)
         res = CollectResult()
-        run = _Run(self, res, task_id, attributed, time.monotonic() + deadline_s)
+        run = _Run(self, res, task_id, attributed, budget["deadline"])
+        run.prior_files, run.total = budget.get("files", 0), budget.get("bytes", 0)
         try:
             run.go(before or {})
         except Exception as e:  # a bad file must never fail the turn
             res.notes.append(f"collection stopped: {type(e).__name__}: {e}")
         finally:
+            budget["files"], budget["bytes"] = run.prior_files + len(run.opened), run.total
             run.close()
         return res
 
@@ -334,6 +340,7 @@ class _Run:
         self.shas: set[str] = set()
         self.next_n = 1
         self.total = 0
+        self.prior_files = 0  # files examined by earlier calls sharing the budget
 
     def note(self, text: str) -> None:
         self.res.notes.append(text)
@@ -374,7 +381,7 @@ class _Run:
             if self.out_of_time():
                 self.note("time limit reached; remaining files skipped")
                 return
-            if len(self.opened) >= MAX_FILES:
+            if self.prior_files + len(self.opened) >= MAX_FILES:
                 self.note(f"file limit reached (at most {MAX_FILES}): "
                           f"{len(candidates) - i} more changed file(s) not examined")
                 break
@@ -558,13 +565,22 @@ class _Run:
                 f.write(data)
             if self._dest_chain(create=False) != self.dest_ids:
                 raise OSError("destination folder changed")
-            os.replace(tmp, final)
+            os.replace(tmp, final)  # residual window: the path is resolved again here
         except OSError:
-            if tmp:
+            # Clean up only through a destination that still checks out: a
+            # changed path is never touched again, the temp file stays.
+            try:
+                intact = self._dest_chain(create=False) == self.dest_ids
+            except OSError:
+                intact = False
+            if tmp and intact:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            elif tmp:
+                self.note("the destination folder changed during publication; the copy was not published "
+                          f"and its temporary file ({os.path.basename(tmp)}) was left where it was written")
             return None
         self.next_n += 1
         return final

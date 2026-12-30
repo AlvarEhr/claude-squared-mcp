@@ -188,7 +188,7 @@ class AntigravityAdapter(PairAdapter):
         try:
             if not rt.rpc:
                 try:
-                    rt.start(new, should_stop=lambda: rt._closed.is_set() or bool(turn.should_stop and turn.should_stop()),
+                    rt.start(new, should_stop=lambda: rt._closed.is_set() or rt._stop_requested(turn),
                              timeout=turn.remaining())
                 except (TaskStopped, CommandTimeout):
                     raise
@@ -287,6 +287,8 @@ class AntigravityAdapter(PairAdapter):
         mark = self._image_mark(rt)
         late = {n for n, e in before.items() if mark is not None and mark["known"].get(n) != _entry_key(e)}
         dirty = bool(mark and not mark["clean"])
+        if collector is not None:
+            self._save_image_mark(rt, False, before)  # unclean until this turn positively ends clean
         # A recognised command (/compact) must lead the prompt to dispatch:
         # the preamble waits for the next ordinary send.
         preamble = None if leading_command(rt.commands, message) else rt.preamble_due(rt.config.preamble)
@@ -297,14 +299,15 @@ class AntigravityAdapter(PairAdapter):
             finally:
                 if preamble and turn.outstanding and turn.outstanding[0].delivery_possible:
                     rt.preamble_sent(preamble)
-            clean = True
+            clean = turn.uncertain is None  # an uncertain result is not a clean turn
         finally:
             if collector is not None:
-                self._collect(rt, turn, collector, before, attributed=clean and not dirty)
+                budget = {}  # one per-turn file, byte and time budget for both passes
+                self._collect(rt, turn, collector, before, attributed=clean and not dirty, budget=budget)
                 after = collector.snapshot()
                 if late:
                     self._collect(rt, turn, collector, {n: e for n, e in after.items() if n not in late},
-                                  attributed=False)
+                                  attributed=False, budget=budget)
                     after = collector.snapshot()
                 self._save_image_mark(rt, clean, after)
         return turn.finish(rt)
@@ -343,9 +346,9 @@ class AntigravityAdapter(PairAdapter):
             return None
 
     @staticmethod
-    def _collect(rt, turn, collector, before, *, attributed):
+    def _collect(rt, turn, collector, before, *, attributed, budget=None):
         try:
-            found = collector.collect(before, turn.task_id or turn.run_id, attributed=attributed)
+            found = collector.collect(before, turn.task_id or turn.run_id, attributed=attributed, budget=budget)
         except Exception as exc:
             turn.notes.append(f"image collection failed ({type(exc).__name__})")
             return
@@ -454,13 +457,14 @@ class AntigravityAdapter(PairAdapter):
         turns, current, tools = [], None, []
         records = list(self._sidecar(spec))
         # A steer's disposition is recorded after its prompt (by request id).
-        fate = {r.get("id"): r.get("outcome") for r in records if r.get("kind") == "steer"}
+        # Request ids restart with each connection: key by runtime generation too.
+        fate = {(r.get("gen"), r.get("id")): r.get("outcome") for r in records if r.get("kind") == "steer"}
         marks = {"rejected": "[follow-up not delivered] ", "uncertain": "[follow-up delivery uncertain] "}
         for record in records:
             kind = record.get("kind")
             stamp = datetime.utcfromtimestamp(record["t"]).isoformat() + "Z" if record.get("t") else None
             if kind == "prompt":
-                outcome = fate.get(record.get("id")) if record.get("role") == "steer" else None
+                outcome = fate.get((record.get("gen"), record.get("id"))) if record.get("role") == "steer" else None
                 if outcome == "retried":
                     continue  # the same text follows as the retry
                 current = None

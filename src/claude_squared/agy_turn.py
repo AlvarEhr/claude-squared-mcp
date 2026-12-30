@@ -30,6 +30,8 @@ from claude_squared.models import PermissionDenial, SendResult
 
 OUTPUT_CAP = 64 * 1024
 STOPPING = "the task is being stopped"
+TIMED_OUT = "the turn's hard timeout has passed"
+BOUNDED = ("rawInput", "args", "rawOutput", "content")  # every retained copy of tool input or output
 
 
 def normalise_output(raw) -> dict:
@@ -70,6 +72,7 @@ class Turn:
     kind: str
     timeout: float | None
     should_stop: Callable[[], bool] | None = None
+    stop_seen: bool = False  # sticky: should_stop reports a stop once
     on_event: Callable[[dict], None] | None = None
     override: bool = False
     started_at: datetime = field(default_factory=datetime.utcnow)
@@ -149,12 +152,16 @@ class Turn:
             prior = self.answered.get(request_id)
             if prior is not None and prior[0] == fingerprint:
                 return prior[1], "duplicate", False
-            why = ("agy reused a permission request id for another call" if prior is not None
+            reused = prior is not None
+            why = ("agy reused a permission request id for another call" if reused
                    else self.state and f"the turn is {self.state}" or blocker())
             allowed = allow and not why
             ended = not allowed and self.state is None
             if ended:
-                self.state = "stopping" if why == STOPPING else "denied"
+                # A policy refusal ends the turn as denied; a refusal because
+                # of a stop, timeout or the runtime's state leaves the
+                # reporting to the worker.
+                self.state = "denied" if why is None or reused else "stopping"
             self.answered[request_id] = (fingerprint, allowed)
             respond(allowed)
             self.last_permission = (request_id, allowed)
@@ -254,7 +261,7 @@ class Turn:
             err = "" if status == "completed" else (" denied" if ours is False else " failed")
             code = f"exit {out['exit_code']}: " if "exit_code" in out else ""
             rt.log(f"[{self.tags[key]}] [tool_result{err}] {code}{runtime._log_preview(out['text'], 300)}")
-            kept = {k: bound(v) if k in ("rawInput", "rawOutput", "content") else v
+            kept = {k: bound(v) if k in BOUNDED else v
                     for k, v in record.items() if not k.startswith("_")}
             rt.save_tool(self.tags[key], self.run_id, {**kept, "output": _cap(out["text"]), "exit_code": out.get("exit_code"),
                                                        "decision": None if ours is None else ("allow" if ours else "deny")})
@@ -322,7 +329,9 @@ class Turn:
                 ("inputTokens", "in"), ("cachedReadTokens", "cached"), ("outputTokens", "out"),
                 ("thoughtTokens", "thinking"))))
         if self.flags:
-            notes.append("flagged: " + "; ".join(self.flag_text(rt, key, kind) for key, kind in self.flags[:10]))
+            more = len(self.flags) - 10
+            notes.append("flagged: " + "; ".join(self.flag_text(rt, key, kind) for key, kind in self.flags[:10])
+                         + (f"; and {more} more (see [outside] / [unsandboxed] in main.log)" if more > 0 else ""))
         if self.unattributed:
             notes.append(f"{len(self.unattributed)} image(s) of unknown origin appeared in the conversation "
                          "folder (perhaps from an earlier stopped turn): "
