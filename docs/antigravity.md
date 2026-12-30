@@ -23,11 +23,14 @@ pair_create("gem", backend="agy", permission_mode="read-only", cwd="...")
   before `defaults.json` is applied. `antigravity` can't be the default backend.
 - **Model:** default `gemini-4-neon`. Any model agy lists works, including the
   orchestrator and Claude-through-agy models. An effort-suffixed slug
-  (`gemini-4-hydrogen-low`) is split into model and effort.
+  (`gemini-4-hydrogen-low`) is split into model and effort: an explicit
+  `effort` wins, then the slug's suffix, then the pair's current effort.
 - **Effort:** agy's thinking level: `low`, `medium`, `high` (default) or `xhigh`.
 - **Creating a pair makes no model call.** The pair's name, purpose, profile,
   `system_prompt_append` and level rules go with its first ordinary prompt.
-  They are sent again only when they change.
+  They are sent again only when they change, with the next ordinary send (a
+  `system_prompt_append` change needs no `pair_clear`). A `/compact` send
+  goes without them.
 
 ## Permission levels
 
@@ -59,7 +62,10 @@ auto):
 > those flags are not a complete audit.
 
 Flagged calls appear as `[outside]` and `[unsandboxed]` in `main.log` and in
-the result's notes.
+the result's notes, once per call and flag, even when the name, target or
+`BypassSandbox` arrives on a later update. The note says what became of each:
+approved by claude-squared, no request reached claude-squared (agy approved
+it itself), denied, completed or failed.
 
 **A refused call ends agy's turn.** The task then ends with the refusal
 reported and a short note ("agy ended the turn when <tool> was refused"). Work
@@ -78,7 +84,8 @@ unknown names and any entry at auto are refused.
 **Your own agy settings.** Global `permissions.allow` rules in
 `~/.gemini/antigravity-cli/settings.json` could approve calls before they reach
 claude-squared. So read-only, plan and workspace are refused while that key
-has entries, or while the file can't be read or parsed. Only that key is read,
+has entries, or while the file can't be read or parsed, isn't a JSON object, or
+has a `permissions` or `permissions.allow` of the wrong shape. Only that key is read,
 and its contents are never logged. The check runs before every start and
 every warm reuse, and a change retires the warm process. A change made during
 a running turn takes effect at the next turn. Whether agy's allow rules really
@@ -118,10 +125,13 @@ copies only regular files and caps each at 25 MB and 50 megapixels. It checks
 that each is a structurally complete PNG, JPEG, WebP or GIF that carries image
 data (PNG chunk checksums, a JPEG scan, a GIF frame), but it doesn't decode the
 image, so a file that passes can still fail to display. The task result carries
-them as `artifacts`. Reports list them under "Generated files:", and finish
-notices add a `Files:` line. File names are ours, never the model's. An image
-that appears after a stopped or failed turn is reported as being of unknown
-origin, apart from the next task's files.
+them as `artifacts`. `pair_send` and `pair_poll` replies and reports list them
+under "Generated files:", and finish notices add a `Files:` line. File names
+are ours, never the model's. Each turn takes a fresh listing of the folder,
+and the end of every turn is recorded on disk (whichever MCP server ran it).
+An image that appeared between turns, or during a turn that follows a stopped
+or failed one, is reported as being of unknown origin, apart from the task's
+own files.
 
 ## Operating notes
 
@@ -139,5 +149,6 @@ origin, apart from the next task's files.
   approves itself is ever seen.
 - **Logs:** `main.log` as for the other backends. The sidecar
   `logs/<pair>/agy/<conversation>.updates.jsonl` holds agy's events, our
-  prompts and every permission decision (tool output capped at 64 KB; it
-  rotates at 20 MB).
+  prompts and every permission decision (each tool input and output capped at
+  64 KB; it rotates at 20 MB). `pair_transcript` marks a follow-up that
+  wasn't delivered or whose delivery is uncertain.
