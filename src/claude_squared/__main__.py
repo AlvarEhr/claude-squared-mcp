@@ -139,6 +139,8 @@ def _context_fill(spec, *, provenance: dict | None = None) -> "tuple[int, int, f
             used = live_context_tokens(info) or 0
             pct = (used / window * 100) if window else 0.0
             return (used, window, pct)
+        if getattr(spec, "backend", "claude") != "claude":
+            return None  # no zero-inference reader here for other backends
         from claude_squared.adapters.claude import ClaudeAdapter
         used = ClaudeAdapter()._read_last_turn_context_fill(spec)  # noqa: SLF001
         if used is None:
@@ -172,10 +174,25 @@ def _transcript_path(spec):
         if getattr(spec, "backend", "claude") == "codex":
             from claude_squared.adapters.codex import CodexAdapter
             return CodexAdapter().transcript_path(spec)
+        if getattr(spec, "backend", "claude") != "claude":
+            return _UNREADABLE  # this import-light CLI reads Claude and Codex transcripts only
         from claude_squared.adapters.claude import ClaudeAdapter
         return ClaudeAdapter().transcript_path(spec)
     except Exception:
         return "(unknown)"
+
+
+_UNREADABLE = "(not readable by this command; use pair_info)"
+
+
+def _unreadable_backend(spec, name: str) -> bool:
+    """Print why a terminal command can't read this pair (a backend other
+    than Claude or Codex) and return True; False otherwise."""
+    backend = getattr(spec, "backend", "claude")
+    if backend in ("claude", "codex"):
+        return False
+    print(f"Pair '{name}': this command can't read {backend} pairs (use the pair MCP tools).")
+    return True
 
 
 def _cmd_list(argv: list[str]) -> int:
@@ -197,8 +214,8 @@ def _cmd_list(argv: list[str]) -> int:
             purpose = purpose[:61] + "..."
         tail = f"  - {purpose}" if purpose else ""
         model_disp = spec.model
-        if getattr(spec, "backend", "claude") == "codex":
-            model_disp = f"codex:{spec.model}"
+        if getattr(spec, "backend", "claude") != "claude":
+            model_disp = f"{spec.backend}:{spec.model}"
         if getattr(spec, "context_window", "default") == "1m":
             model_disp += " [1m]"
         print(
@@ -241,6 +258,8 @@ def _cmd_info(argv: list[str]) -> int:
               f"{'; estimated window' if provenance.get('estimated_window') else ''}]")
     elif compressed:
         print(f"  context:     (unreadable: {compressed})")
+    elif getattr(spec, "backend", "claude") not in ("claude", "codex"):
+        print(f"  context:     {_UNREADABLE}")
     else:
         print("  context:     (no turns yet)")
     if spec.persistent:
@@ -266,6 +285,8 @@ def _cmd_context(argv: list[str]) -> int:
         print(str(e), file=sys.stderr)
         return 2
     provenance: dict = {}
+    if _unreadable_backend(spec, name):
+        return 1
     fill = _context_fill(spec, provenance=provenance)
     if not fill:
         compressed = _compressed_note(spec)
@@ -403,6 +424,8 @@ def _cmd_transcript(argv: list[str]) -> int:
     except PairNotFound as e:
         print(str(e), file=sys.stderr)
         return 2
+    if _unreadable_backend(spec, name):
+        return 1
     tp = _transcript_path(spec)
     compressed = _compressed_note(spec)
     if compressed:

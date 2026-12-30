@@ -29,9 +29,10 @@ from claude_squared import agents as agents_mod
 from claude_squared import async_tasks
 from claude_squared import task_retention
 from claude_squared import codex_models, codex_appserver_process
-from claude_squared.codex_appserver import AppServerAdapter, AppServerRuntime, prepare_external_writer
+from claude_squared.codex_appserver import AppServerAdapter, AppServerRuntime
 from claude_squared import connectors, reports
 from claude_squared import manager_messages
+from claude_squared import models as models_mod
 from claude_squared import codex_plan, completion
 from claude_squared import self_update
 from claude_squared import claude_handoff
@@ -39,12 +40,12 @@ from claude_squared import registry as reg_mod
 from claude_squared import transcript as transcript_mod
 from claude_squared import runtime as runtime_mod
 from claude_squared import settings as settings_mod
-from claude_squared.adapters import ClaudeAdapter, CodexAdapter, PairAdapter
+from claude_squared.adapters import BackendCapabilities, ClaudeAdapter, CodexAdapter, PairAdapter
 from claude_squared.adapters import codex as codex_adapter_mod
 from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_project
-from claude_squared.errors import BillingError, CLIError, PairAlreadyExists, PairError, PairNotFound
+from claude_squared.errors import (BillingError, CLIError, PairAlreadyExists, PairError, PairNotFound,
+                                   UnsupportedForBackend)
 from claude_squared.models import (
-    BACKENDS,
     BILLING_MODES,
     DEFAULT_EFFORT,
     HEADLESS_INCOMPATIBLE_TOOLS,
@@ -344,6 +345,8 @@ def _ack_model(spec: PairSpec, override: str | None = None) -> str:
             return codex_models.resolve_codex_model(requested)[0]
         except ValueError:
             return f"{requested} (resolution pending)"
+    if spec.backend != "claude":
+        return requested  # no alias resolution here for other backends
     rt = runtime_mod.registry().get_or_none(spec.name)
     served = None
     if (override is None and rt is not None and rt.spec.model == requested
@@ -691,7 +694,7 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
                     f"extra_dirs=[...]) adds writable roots; permission_mode='auto' lets the "
                     f"guardian reviewer approve one-off escalations."
                 )
-            else:
+            elif backend == "claude":
                 remedy = (
                     f"       2. Re-send with `override_permission_mode=\"unrestricted\"` (the reliable path "
                     f"in headless --print mode — natural-language \"the user authorized this\" alone does NOT "
@@ -699,7 +702,13 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
                     f"out-of-sandbox file access, unrestricted OR pair_clear+pair_create with a wider "
                     f"cwd/--add-dir; for a persistent narrow allowlist, pair_update(name, allowed_tools=[...]) (applies at the next send)."
                 )
-            if (backend != "codex" and getattr(_spec, "allowed_tools", None)
+            else:
+                remedy = (
+                    f"       2. Re-send with `override_permission_mode=\"unrestricted\"`, OR widen access "
+                    f"instead: pair_update('{r.name}', extra_dirs=[...]) or allowed_tools=[...] (applies "
+                    f"at the next send)."
+                )
+            if (backend == "claude" and getattr(_spec, "allowed_tools", None)
                     and any(t in ("Bash", "PowerShell") for t in permissionish)):
                 # v0.16.0 (item 5): the pair HAS rules, so the likely cause is
                 # a rule that doesn't match the literal command (verified
@@ -1030,12 +1039,78 @@ def _codex_runtime(spec: PairSpec) -> str:
     return value
 
 
-def _adapter_for(spec: PairSpec) -> PairAdapter:
-    if spec.backend == "claude":
-        return ClaudeAdapter()
-    if spec.backend == "codex":
-        return AppServerAdapter() if _codex_runtime(spec) == "appserver" else CodexAdapter()
-    raise PairError(f"Unsupported backend '{spec.backend}' (known: {list(BACKENDS)})")
+# Backend id -> adapter class (backend seam, 2026-12-30). A backend id in
+# models.BACKENDS with no entry here is known (its registry entries load and
+# list) but has no adapter in this server: its tools raise
+# UnsupportedForBackend. Tests register a fake third backend here.
+_ADAPTERS: dict[str, type[PairAdapter]] = {"claude": ClaudeAdapter, "codex": CodexAdapter}
+
+
+def _no_adapter(backend: str, tool: str = "this tool", name: str | None = None) -> UnsupportedForBackend:
+    return UnsupportedForBackend(tool, backend, name, "this MCP server has no adapter for that backend "
+                                 "(written by a newer claude-squared? Update and restart the MCP server)")
+
+
+def _adapter_class(spec: PairSpec, tool: str = "this tool") -> type[PairAdapter]:
+    cls = _ADAPTERS.get(spec.backend)
+    if cls is None:
+        raise _no_adapter(spec.backend, tool, spec.name)
+    if spec.backend == "codex" and _codex_runtime(spec) == "appserver":
+        return AppServerAdapter
+    return cls
+
+
+def _adapter_for(spec: PairSpec, tool: str = "this tool") -> PairAdapter:
+    return _adapter_class(spec, tool)()
+
+
+def _capabilities(spec: PairSpec) -> BackendCapabilities:
+    """The pair's backend capabilities, without starting anything. A backend
+    with no adapter here has none."""
+    if spec.backend not in _ADAPTERS:
+        return BackendCapabilities()
+    try:
+        return _adapter_class(spec).capabilities
+    except PairError:  # an invalid backend_options.runtime: the exec adapter's
+        return _ADAPTERS[spec.backend].capabilities
+
+
+def _backend_label(backend: str) -> str:
+    """Display name for a backend id ("Codex"); the id itself if unknown."""
+    cls = _ADAPTERS.get(backend)
+    return (cls.label if cls is not None and cls.label else None) or str(backend)
+
+
+def _prepare_exclusive_writer(spec: PairSpec, should_stop=None, timeout=None) -> None:
+    """Before this process writes the pair's conversation outside a warm
+    runtime it owns: the adapter's hand-over hook (Codex: retire an
+    app-server runtime another MCP process holds on the thread; a no-op by
+    default). A backend with no adapter here has nothing to hand over."""
+    if spec.backend in _ADAPTERS:
+        _adapter_class(spec).prepare_exclusive_writer(spec, should_stop, timeout)
+
+
+def _require_rewind(spec: PairSpec, tool: str) -> None:
+    _require_capability(spec, "rewind", tool)
+    if spec.backend not in ("claude", "codex"):
+        # The rewind code reads Claude JSONL or Codex rollouts: a new
+        # backend's rewind needs its own branch there first.
+        raise UnsupportedForBackend(tool, spec.backend, spec.name, "no rewind implementation for it here yet")
+
+
+def _pair_backend(name: str) -> str | None:
+    try:
+        return reg_mod.get_pair(name).backend
+    except Exception:
+        return None
+
+
+def _require_capability(spec: PairSpec, flag: str, tool: str, why: str | None = None) -> None:
+    """Refuse a tool the pair's backend does not support (UnsupportedForBackend)."""
+    if spec.backend not in _ADAPTERS:
+        raise _no_adapter(spec.backend, tool, spec.name)
+    if not getattr(_capabilities(spec), flag):
+        raise UnsupportedForBackend(tool, spec.backend, spec.name, why)
 
 
 def _refuse_detached_codex(name: str, *, pair_locked: bool = True) -> None:
@@ -1056,12 +1131,14 @@ def _refuse_detached_codex(name: str, *, pair_locked: bool = True) -> None:
 def _require_claude(spec: PairSpec, tool: str, why: str) -> None:
     """Hard-error for tools that only exist on the Claude backend."""
     if spec.backend != "claude":
-        raise PairError(f"{tool} is not available for {spec.backend} pair '{spec.name}': {why}")
+        raise UnsupportedForBackend(tool, spec.backend, spec.name, why)
 
 
 def _check_model_backend(spec: PairSpec, model: str | None) -> None:
     """Reject cross-backend model changes before creating tasks or CLI residue."""
-    if model is None or infer_backend(model) == spec.backend:
+    # Model strings name only Claude and Codex (infer_backend); another
+    # backend's models are its own (agy also serves Claude models).
+    if model is None or spec.backend not in ("claude", "codex") or infer_backend(model) == spec.backend:
         return
     target = infer_backend(model)
     remedy = (f"use pair_handoff('{spec.name}', model={model!r}) for a Claude-to-Codex snapshot"
@@ -1247,19 +1324,23 @@ def pair_create(
     _defaults = settings_mod.load_defaults()
     if backend is not None:
         be = str(backend).strip().lower()
-        if be not in BACKENDS:
-            raise PairError(f"backend must be one of {list(BACKENDS)} (got {backend!r})")
+        if be not in models_mod.BACKENDS:
+            raise PairError(f"backend must be one of {list(models_mod.BACKENDS)} (got {backend!r})")
     elif model is not None and model != "match-parent":
         # An explicit model names its backend (either way) before any default.
         be = infer_backend(model)
-    elif _defaults.backend:
+    elif _defaults.backend and _defaults.backend in _ADAPTERS:
+        # A default backend this server has no adapter for (set by a newer
+        # server) counts as unset here.
         be = _defaults.backend
     elif model is None and _defaults.model and infer_backend(_defaults.model) == "codex":
         be = "codex"
     else:
         be = "claude"
+    if be not in _ADAPTERS:
+        raise _no_adapter(be, "pair_create")
     if model is not None and be != infer_backend(model) and model != "match-parent" \
-            and (be == "codex" or infer_backend(model) == "codex"):
+            and be in ("claude", "codex") and (be == "codex" or infer_backend(model) == "codex"):
         raise PairError(
             f"model {model!r} looks like a {infer_backend(model)} model but backend={be!r} "
             f"was requested. Drop one of the two or make them agree."
@@ -1299,6 +1380,8 @@ def pair_create(
         backend=be,
         context_window=context_window,
     )
+    if mcp_whitelist_norm and not _ADAPTERS[be].capabilities.connectors:
+        raise UnsupportedForBackend("mcp_whitelist", be, name, "per-pair connectors are not supported")
     transparency_msgs.extend(connectors.select(mcp_whitelist_norm, be, resolved_cwd)[1])
     backend_options_norm = _check_backend_options(
         be, _coerce_backend_options(backend_options), resolved["permission_mode"])
@@ -1336,7 +1419,7 @@ def pair_create(
                         f"this pair will run '{resolved['model']}'. Pass model='{_newer}' "
                         f"(or pair_update later) if you want the pair on the newer one."
                     )
-        else:
+        elif be == "codex":
             try:
                 _slug = codex_models.resolve_codex_model(resolved["model"])[0]
             except Exception:
@@ -1521,8 +1604,10 @@ def pair_adopt(
     model when omitted; ``effort`` defaults to ``high``.
     """
     be = (backend or infer_backend(model)).strip().lower()
-    if be not in BACKENDS:
-        raise PairError(f"backend must be one of {list(BACKENDS)} (got {backend!r})")
+    if be not in models_mod.BACKENDS:
+        raise PairError(f"backend must be one of {list(models_mod.BACKENDS)} (got {backend!r})")
+    if be not in _ADAPTERS:
+        raise _no_adapter(be, "pair_adopt")
     model_note: str | None = None
     if be == "codex":
         try:
@@ -1554,7 +1639,7 @@ def pair_adopt(
     )
     if not _adapter_for(spec).session_exists(spec):
         raise PairError(
-            f"no {'codex thread' if be == 'codex' else 'claude session'} transcript found for "
+            f"no {_session_word(be)} transcript found for "
             f"id {session_id!r} (cwd={cwd or os.getcwd()!r}). Check the id, or pass the cwd "
             f"the session was created under."
         )
@@ -1568,6 +1653,11 @@ def pair_adopt(
         if m:
             line += f"\n  {m}"
     return line
+
+
+def _session_word(backend: str) -> str:
+    """What a backend calls the conversation a pair resumes, for messages."""
+    return {"claude": "claude session", "codex": "codex thread"}.get(backend, f"{backend} conversation")
 
 
 def _archive_transcript(adapter: PairAdapter, spec: PairSpec, stem: str) -> tuple[str | None, str | None]:
@@ -1663,7 +1753,11 @@ def _forget_pair(name: str, archive: bool) -> str:
     if archive:
         ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
         try:
-            archived, archive_note = _archive_transcript(_adapter_for(spec), spec, f"{name}-{ts}")
+            if spec.backend in _ADAPTERS:
+                archived, archive_note = _archive_transcript(_adapter_for(spec), spec, f"{name}-{ts}")
+            else:
+                archive_failed = (f"transcript not archived: this MCP server has no adapter for the "
+                                  f"{spec.backend} backend")
         except OSError as e:
             # The pair is already out of the registry: finish the cleanup
             # below and report the copy instead of failing half-way.
@@ -2259,8 +2353,7 @@ def _build_send_runner(
                     async_tasks.mark_task_executing(task_id, appserver=True)
                 else:
                     async_tasks.mark_task_executing(task_id)
-                    if current.backend == "codex":
-                        prepare_external_writer(current, should_stop, hard_timeout_seconds)
+                    _prepare_exclusive_writer(current, should_stop, hard_timeout_seconds)
                 delivered = async_tasks.delivery_message(task_id, message)
             # v0.13.0: neutral permission override → validated here so a typo
             # fails fast instead of reaching the CLI. (Bound to a NEW name —
@@ -2369,7 +2462,7 @@ def _build_send_runner(
                             else:
                                 result.drift_note = up
                             drift_persist = marker
-                    else:
+                    elif current.backend == "claude":
                         rt = runtime_mod.registry().get_or_none(name)
                         if rt is not None and not getattr(rt, "_drift_checked", True):
                             rt._drift_checked = True
@@ -2515,8 +2608,7 @@ def _build_compact_runner(
                 async_tasks.mark_task_executing(task_id, appserver=True)
             else:
                 async_tasks.mark_task_executing(task_id)
-                if current.backend == "codex":
-                    prepare_external_writer(current, should_stop, compact_timeout_seconds)
+                _prepare_exclusive_writer(current, should_stop, compact_timeout_seconds)
                 # External compaction must retire stale warm readers first.
                 try:
                     lost = runtime_mod.registry().evict(
@@ -2897,9 +2989,12 @@ def _check_backend_options(backend: str, bo: dict[str, Any], level: str) -> dict
                                  "({toml key: value} → -c overrides).")
             CodexAdapter.validate_backend_options(level, bo)
             return bo
-        return ClaudeAdapter.validate_backend_options(bo)
+        if backend == "claude":
+            return ClaudeAdapter.validate_backend_options(bo)
     except ValueError as e:
         raise PairError(str(e))
+    # Another backend: no keys are defined here yet (fails closed).
+    raise UnsupportedForBackend("backend_options", backend, why="no options are defined for it")
 
 
 def _coerce_alert_at(value: Any) -> int | None:
@@ -2920,6 +3015,9 @@ def _coerce_alert_at(value: Any) -> int | None:
 
 
 def _refuse_codex_disallowed(backend: str, tools: list[str] | None) -> None:
+    if tools and backend not in ("claude", "codex"):
+        # Fails closed: nothing here applies the list to another backend.
+        raise UnsupportedForBackend("disallowed_tools", backend, why="nothing applies it to that backend yet")
     if backend == "codex" and tools:
         raise PairError("disallowed_tools is Claude-only (--disallowed-tools removes tools from a Claude "
                         "pair's context); claude-squared has no Codex equivalent. Limit a Codex pair "
@@ -3019,6 +3117,18 @@ def _resolve_pair_create_args(
         if resolved_fallback:
             raise PairError("fallback_model is Claude-only (--fallback-model); Codex has no "
                             "equivalent — leave it unset for codex pairs.")
+    elif backend != "claude":
+        # Another backend: none of Claude's model conveniences apply, and
+        # its model names are its own (the adapter validates them).
+        if resolved_model == "match-parent":
+            raise UnsupportedForBackend("model='match-parent'", backend,
+                                        why="it reads the calling Claude session's model")
+        if not resolved_model:
+            raise PairError(f"pass a model: there is no default model for {backend} pairs.")
+        if resolved_ultra:
+            raise UnsupportedForBackend("ultracode", backend, why="it is a Claude setting")
+        if resolved_fallback:
+            raise UnsupportedForBackend("fallback_model", backend, why="it is a Claude setting")
     elif resolved_model == "match-parent":
         # Match-parent expansion. Happens AFTER layering so it works whether
         # match-parent comes from per-call (model="match-parent") or from
@@ -3130,6 +3240,7 @@ async def pair_send(
 
     # Sanity: pair must exist before we spawn a worker
     send_spec = reg_mod.get_pair(name)
+    _adapter_class(send_spec, "pair_send")
     _check_model_backend(send_spec, override_model)
     notification_context = completion.prepare(ctx, send_spec)
     plan_warning = _codex_plan_warning(send_spec)
@@ -3330,6 +3441,7 @@ def pair_send_async(
                                       override_permission_mode=override_permission_mode, steer=False, ctx=ctx)
     # Sanity: pair must exist before we spawn a worker
     spec = reg_mod.get_pair(name)
+    caps = _adapter_class(spec, "pair_send_async").capabilities
     _check_model_backend(spec, override_model)
     notification_context = completion.prepare(ctx, spec)
     plan_warning = _codex_plan_warning(spec)
@@ -3356,14 +3468,15 @@ def pair_send_async(
                                 "omit overrides, or use a normal send.")
             reason = ("this call passes per-call overrides or hard_timeout_seconds, "
                       "which cannot join a running turn")
-        elif (spec.backend == "codex" and _codex_runtime(spec) == "exec"
-              and not (isinstance(rt, AppServerRuntime) and rt.active_task_ids())):
-            reason = "Codex pairs cannot be steered yet"
+        elif not caps.steer and not (isinstance(rt, AppServerRuntime) and rt.active_task_ids()):
+            # The Pairs pane matches "<label> pairs cannot be steered" (Codex
+            # exec: "Codex pairs cannot be steered yet", unchanged).
+            reason = f"{_backend_label(spec.backend)} pairs cannot be steered yet"
         else:
             reason = ("this MCP server has no warm runtime for the pair (it is cold here, "
                       "or another session's MCP server is running it)")
             if (rt is not None and rt.spec.session_id == spec.session_id
-                    and (spec.backend == "claude" or isinstance(rt, AppServerRuntime))):
+                    and (caps.steer or isinstance(rt, AppServerRuntime))):
                 try:
                     # The default joins only where the follow-up keeps its
                     # place and owner's terms: not past a send queued before
@@ -3881,7 +3994,9 @@ def pair_poll(
             # because the MCP server stayed alive — we observed the death in
             # real time and captured the exit code in the error message.
             detail = err[len(async_tasks.CRASHED_ERROR_PREFIX):]
-            process = "Codex app-server runtime" if getattr(state, "codex_runtime", None) == "appserver" else "claude.exe subprocess"
+            process = ("Codex app-server runtime" if getattr(state, "codex_runtime", None) == "appserver"
+                       else "claude.exe subprocess" if _pair_backend(state.pair_name) in (None, "claude")
+                       else "runtime process")
             headline = (
                 f"⚠ CRASHED (pair '{state.pair_name}') — the pair's {process} "
                 f"exited mid-turn. Partial state may have persisted in the JSONL; the "
@@ -3953,9 +4068,9 @@ def pair_poll(
         if isinstance(runtime_obj, AppServerRuntime) and state.task_id in runtime_obj.active_task_ids():
             _cx = {"effort": runtime_obj.config.options.get("reasoning_effort")}
             _last_act = runtime_obj.last_activity
-        elif runtime_obj is not None and runtime_obj._last_log_activity_at is not None:  # noqa: SLF001
-            _last_act = runtime_obj._last_log_activity_at  # noqa: SLF001
-        else:
+        elif runtime_obj is not None and runtime_obj.last_log_activity_at is not None:
+            _last_act = runtime_obj.last_log_activity_at
+        elif _pair_backend(state.pair_name) == "codex":
             # v0.13.0: a Codex turn is a one-shot process — its liveness lives
             # in the adapter's in-flight table, not a runtime.
             _cx = codex_adapter_mod.inflight_info(state.pair_name)
@@ -4161,7 +4276,7 @@ def pair_list(verbose: bool = False, cwd: str | None = None, prefix: str | None 
         last = _fmt_local(s.last_active_at, "%H:%M")
         purpose_text = " ".join(s.purpose.split())
         purpose = " - " + (purpose_text[:77] + "..." if len(purpose_text) > 80 else purpose_text) if purpose_text else ""
-        model_disp = f"codex:{s.model}" if s.backend == "codex" else s.model
+        model_disp = s.model if s.backend == "claude" else f"{s.backend}:{s.model}"
         if s.backend == "claude" and s.billing == "api":
             model_disp += ", API billing"  # v0.18.0: visible wherever pairs are listed
         if s.context_window == "1m":
@@ -4212,8 +4327,9 @@ def pair_info(name: str, verbose: bool = False) -> str:
     Default: a few lines of summary. Pass verbose=True for the full JSON.
     """
     spec = reg_mod.get_pair(name)
-    adapter = _adapter_for(spec)
-    tpath = adapter.transcript_path(spec)
+    # Neutral: a pair whose backend has no adapter here still shows.
+    adapter = _adapter_for(spec) if spec.backend in _ADAPTERS else None
+    tpath = adapter.transcript_path(spec) if adapter is not None else None
     info = PairInfo(
         **spec.model_dump(),
         transcript_path=str(tpath) if tpath else None,
@@ -4250,7 +4366,11 @@ def pair_info(name: str, verbose: bool = False) -> str:
             # api_cost_usd survives pair_clear (total_cost_usd doesn't), so it
             # can exceed the session figure: never call it a part of it.
             bo += f"; ${spec.api_cost_usd:.2f} billed to the API key since the pair began"
-    else:
+    elif adapter is None:
+        bo += (f"\n  adapter: none for the {spec.backend} backend in this MCP server (written by a "
+               f"newer claude-squared?); only pair_info, pair_list, pair_log, pair_persist and "
+               f"pair_forget work here")
+    elif spec.backend == "codex":
         # v0.19: the sandbox (scratch / profile / network) and how this
         # thread got its instructions.
         bo += f"\n  runtime: {info.runtime}"
@@ -4316,7 +4436,10 @@ def pair_transcript(
         verbose: If True, return the full JSON (with tool_uses, timestamps).
     """
     spec = reg_mod.get_pair(name)
-    adapter = _adapter_for(spec)
+    adapter = _adapter_for(spec, "pair_transcript")
+    if spec.backend not in ("claude", "codex"):
+        # The renderers below read Claude JSONL and Codex rollouts only.
+        raise UnsupportedForBackend("pair_transcript", spec.backend, name, "no transcript reader for it yet")
     tpath = adapter.transcript_path(spec)
     if not tpath:
         return "(no transcript found)"
@@ -4361,7 +4484,7 @@ def pair_actions(name: str | None = None, verbose: bool = False) -> str:
     spec = None
     if name is not None:
         spec = reg_mod.get_pair(name)
-        adapter = _adapter_for(spec)
+        adapter = _adapter_for(spec, "pair_actions")
         if spec.backend == "codex":
             out["pair_skills"] = []
             out["pair_agents"] = []
@@ -4369,6 +4492,10 @@ def pair_actions(name: str | None = None, verbose: bool = False) -> str:
                 "codex pairs have no slash-command channel (pair_invoke is unavailable; "
                 "pair_compact runs through the codex app-server; pair_context reads the rollout)"
             )
+        elif spec.backend != "claude":
+            out["pair_skills"] = []
+            out["pair_agents"] = []
+            out["pair_skills_error"] = f"listing a {spec.backend} pair's commands is not supported yet"
         else:
             try:
                 events = adapter._run_stream_json(spec, ["/context"], timeout_seconds=30)  # type: ignore[attr-defined]
@@ -4519,6 +4646,8 @@ def _update_pair_impl(
             _refuse_detached_codex(name, pair_locked=_locked or not metadata_only)
             fields: dict[str, Any] = {}
             cur_spec = reg_mod.get_pair(name)
+            if not metadata_only and cur_spec.backend not in _ADAPTERS:
+                raise _no_adapter(cur_spec.backend, "pair_update", name)
             if model is not None:
                 _check_model_backend(cur_spec, model)
                 if cur_spec.backend == "codex":
@@ -4589,6 +4718,11 @@ def _update_pair_impl(
                     raise PairError("ultracode is Claude-only; on Codex use effort='ultra'.")
                 if fallback_model:
                     raise PairError("fallback_model is Claude-only (--fallback-model); Codex has no equivalent.")
+            elif cur_spec.backend != "claude":
+                if ultracode:
+                    raise UnsupportedForBackend("ultracode", cur_spec.backend, name, "it is a Claude setting")
+                if fallback_model:
+                    raise UnsupportedForBackend("fallback_model", cur_spec.backend, name, "it is a Claude setting")
             if purpose is not None:
                 fields["purpose"] = purpose
             if system_prompt_append is not None:
@@ -4600,6 +4734,9 @@ def _update_pair_impl(
                 # A NEW selection naming the pair MCP is refused outright; a
                 # stored one (pre-0.15) is only skipped at spawn, never fatal.
                 connectors.validate_selection(fields["mcp_whitelist"])
+                if fields["mcp_whitelist"] and not _capabilities(cur_spec).connectors:
+                    raise UnsupportedForBackend("mcp_whitelist", cur_spec.backend, name,
+                                                "per-pair connectors are not supported")
             connector_cwd =(_normalize_path(cwd) or cur_spec.cwd) if cwd is not None else cur_spec.cwd
             transparency_msgs.extend(connectors.select(
                 fields.get("mcp_whitelist", cur_spec.mcp_whitelist), cur_spec.backend, connector_cwd,
@@ -4692,8 +4829,7 @@ def _update_pair_impl(
             lost: list[dict] = []
             if _respawn:
                 _refuse_if_background(name, f"changing {', '.join(_respawn)}", force)
-                if _cur.backend == "codex":
-                    prepare_external_writer(_cur)
+                _prepare_exclusive_writer(_cur)
                 # Evict BEFORE the cwd move below (the runtime holds the JSONL
                 # open), and so its losses are reported.
                 try:
@@ -4713,6 +4849,10 @@ def _update_pair_impl(
                         # path is recorded in sqlite); resume with the new -C
                         # just works. The model is told the new cwd next turn.
                         cwd_move_msg = "codex thread: no transcript move needed (cwd applies from the next send)"
+                    elif old_spec.backend != "claude":
+                        # Only Claude keys its transcripts by cwd.
+                        cwd_move_msg = (f"{old_spec.backend} conversation: no transcript move here "
+                                        f"(cwd applies from the next send)")
                     else:
                         try:
                             cwd_move_msg = _move_session_jsonl_for_cwd_change(old_spec, cwd_norm)
@@ -4812,8 +4952,9 @@ def _check_billing_change(spec: PairSpec, billing: str, *, via: str) -> str:
     want = str(billing or "").strip().lower()
     if want not in BILLING_MODES:
         raise PairError(f"billing must be one of {', '.join(BILLING_MODES)} (got {billing!r}).")
-    if spec.backend != "claude":
+    if spec.backend == "codex":
         raise PairError(f"billing is Claude-only: Codex pair '{spec.name}' runs on your ChatGPT plan.")
+    _require_capability(spec, "api_billing", via, "it runs on its own plan; there is no API billing")
     if want == "api" and via != "pair_billing":
         raise PairError(
             f"{via} can't switch a pair to API billing. Use pair_billing('{spec.name}', 'api') — "
@@ -4975,7 +5116,8 @@ def pair_persist(name: str, on: bool = True) -> str:
     """
     spec = reg_mod.update_pair(name, persistent=on)
     rt = runtime_mod.registry().get_or_none(name)
-    if isinstance(rt, AppServerRuntime):
+    if rt is not None and not runtime_mod.is_claude_runtime(rt):
+        # The evictor reads rt.spec.persistent (unchanged for Claude here).
         rt.spec = rt.spec.model_copy(update={"persistent": on})
     state = "persistent (no idle eviction)" if on else "lazy (10-min idle eviction)"
     return f"Pair '{name}' is now {state}"
@@ -5005,6 +5147,9 @@ def pair_tool_detail(
     """
     spec = reg_mod.get_pair(name)
     log_dir = reg_mod.logs_dir() / name
+    if spec.backend not in ("claude", "codex"):
+        # [T-N] lookups read Claude JSONL or Codex tool items only.
+        raise UnsupportedForBackend("pair_tool_detail", spec.backend, name, "no tool-detail reader for it yet")
 
     if spec.backend == "codex":
         if subagent is not None:
@@ -5503,6 +5648,12 @@ def pair_settings_set(
     if permission_mode is not None:
         fields["permission_mode"] = permission_mode
     if backend is not None:
+        _be = str(backend).strip().lower()
+        if _be in models_mod.BACKENDS and _be not in _ADAPTERS:
+            # A default every older process could read but none could use
+            # would break each of their pair_create calls (design §10).
+            raise UnsupportedForBackend("pair_settings_set(backend=...)", _be,
+                                        why="this MCP server has no adapter for it")
         fields["backend"] = backend
     if context_window is not None:
         fields["context_window"] = context_window
@@ -5609,8 +5760,7 @@ def pair_clear(name: str, archive_old: bool = True, verbose: bool = False, force
             adapter = _adapter_for(spec)
             old_sid = spec.session_id
             _refuse_if_background(name, "clearing", force)
-            if spec.backend == "codex":
-                prepare_external_writer(spec)
+            _prepare_exclusive_writer(spec)
 
             # Tear down any live runtime — it's pinned to the old session_id
             lost: list[dict] = []
@@ -5759,8 +5909,9 @@ def pair_handoff(
     try:
         with _with_pair_lock(name, timeout_s=5.0):
             source = reg_mod.get_pair(name)
-            if source.backend != "claude":
+            if source.backend == "codex":
                 raise PairError("pair_handoff from a Codex source is not supported yet (Claude -> Codex only)")
+            _require_capability(source, "handoff_source", "pair_handoff", "no handoff path from it exists")
             # No global Claude defaults may leak into the target configuration.
             if model is not None and infer_backend(model) != "codex":
                 raise PairError("pair_handoff target model must be a Codex model or tier alias")
@@ -6017,6 +6168,7 @@ def pair_fork(name: str, new_name: str | None = None, verbose: bool = False) -> 
         verbose: If True, return the new pair's full JSON spec.
     """
     from claude_squared.transcript import find_sentinel_line, truncate_jsonl_before_line
+    _require_capability(reg_mod.get_pair(name), "fork", "pair_fork")
     try:
         with _with_pair_lock(name, timeout_s=360.0):
             _refuse_detached_codex(name)
@@ -6030,8 +6182,8 @@ def pair_fork(name: str, new_name: str | None = None, verbose: bool = False) -> 
                 target = f"{base}-{i}"
                 i += 1
             adapter = _adapter_for(spec)
-            if spec.backend == "codex" and not isinstance(adapter, AppServerAdapter):
-                prepare_external_writer(spec)
+            if not isinstance(adapter, AppServerAdapter):  # its runtime hands over itself
+                _prepare_exclusive_writer(spec)
             # A separate native fork process leaves the source warm and
             # releases the child writer. Neither Codex path needs a sentinel.
             # v0.18.0: a fork starts on the plan (model_copy would inherit
@@ -6049,7 +6201,7 @@ def pair_fork(name: str, new_name: str | None = None, verbose: bool = False) -> 
             })
             # Truncate the sentinel fork-init turn off the new JSONL's tip.
             new_path = adapter.transcript_path(new_spec)
-            truncated = spec.backend == "codex"
+            truncated = spec.backend != "claude"  # only Claude's fork leaves a sentinel turn
             if spec.backend == "claude" and new_path and new_path.exists():
                 cut = find_sentinel_line(new_path, _FORK_SENTINEL)
                 if cut is not None:
@@ -6089,6 +6241,7 @@ def pair_rewind_points(name: str, last_n: int = 20, verbose: bool = False) -> st
     """
     from claude_squared.transcript import list_user_turn_points
     spec = reg_mod.get_pair(name)
+    _require_rewind(spec, "pair_rewind_points")
     adapter = _adapter_for(spec)
     path = adapter.transcript_path(spec)
     restored: str | None = None
@@ -6143,7 +6296,7 @@ def _restore_compressed_rollout(spec: PairSpec, adapter) -> str | None:
     the pair lock. Returns the note for the result; None if already plain."""
     if not codex_adapter_mod.is_compressed_rollout(adapter.transcript_path(spec)):
         return None
-    prepare_external_writer(spec)
+    _prepare_exclusive_writer(spec)
     try:
         return adapter.restore_rollout(spec)
     except CLIError as e:
@@ -6180,6 +6333,7 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
     from claude_squared.transcript import (
         list_user_turn_points, truncate_jsonl_before_line, files_written_in_events,
     )
+    _require_rewind(reg_mod.get_pair(name), "pair_rewind")
     try:
         with _with_pair_lock(name):
             _refuse_detached_codex(name)
@@ -6237,8 +6391,7 @@ def pair_rewind(name: str, to_point: int, archive: bool = True, verbose: bool = 
             # from the rewound file).
             if not refused_checked:
                 _refuse_if_background(name, "rewinding", force)
-                if spec.backend == "codex":
-                    prepare_external_writer(spec)
+                _prepare_exclusive_writer(spec)
             rewind_lost: list[dict] = []
             try:
                 rewind_lost = runtime_mod.registry().evict(
@@ -6351,6 +6504,7 @@ def pair_compact(
     # through the app-server (CodexAdapter.compact); steering text is ignored
     # there with a note in the result.
     compact_spec = reg_mod.get_pair(name)
+    _adapter_class(compact_spec, "pair_compact")
     _refuse_if_background(name, "compacting", force)
     notification_context = completion.prepare(ctx, compact_spec)
 
@@ -6526,12 +6680,14 @@ def _send_now_target(spec: PairSpec) -> tuple[Any, str | None]:
     is idle or in a turn that can't be steered."""
     rt = runtime_mod.registry().get_or_none(spec.name)
     appserver = isinstance(rt, AppServerRuntime)
-    if (spec.backend == "codex" and _codex_runtime(spec) == "exec"
-            and not (appserver and rt.active_task_ids())):
+    caps = _adapter_class(spec, "pair_queue(send_now=True)").capabilities
+    if spec.backend == "codex" and not caps.steer and not (appserver and rt.active_task_ids()):
         return None, ("Codex exec pairs can't be steered (only the app-server runtime can: "
                       "backend_options.runtime='appserver')")
+    if not caps.steer and not (appserver and rt.active_task_ids()):
+        return None, f"{_backend_label(spec.backend)} pairs can't be steered"
     if (rt is None or rt.spec.session_id != spec.session_id
-            or not (spec.backend == "claude" or appserver)):
+            or not (caps.steer or appserver)):
         return None, ("this MCP server isn't running a turn for the pair: it is idle here, or another "
                       "session's MCP server runs it (send_now from that session)")
     return rt, None
@@ -6864,6 +7020,19 @@ def pair_stop(
                     outcome = codex_adapter_mod.stop_detached(detached)
                     if outcome:
                         actions.append(f"{outcome} detached codex child PID {detached.child_pid}")
+        elif (runtime_obj is not None and runtime_obj.is_alive()
+              and spec.backend != "claude"):
+            # Another backend's warm runtime (runtime.WarmRuntime). Its soft
+            # stop is the task cancellation requested above (its worker polls
+            # the .cancel file, as the app-server's does); force kills its
+            # tree under the same identity rules as Claude's below.
+            if force:
+                if (not states or (runtime_obj.active_task_ids() & local_ids)
+                        or runtime_obj.has_untracked_turn()):
+                    if runtime_mod.registry().evict_if_current(name, runtime_obj):
+                        actions.append("stopped the runtime process tree (next send resumes the conversation)")
+                else:
+                    actions.append("selected turn already ended; runtime left alive for its successor")
         elif runtime_obj is not None and runtime_obj.is_alive():
             active = runtime_obj.active_task_ids()
             untracked = runtime_obj.has_untracked_turn()
@@ -6955,9 +7124,8 @@ def pair_stop(
                 except Exception:
                     pass
                 cur_spec = reg_mod.get_pair(name)
-                if cur_spec.backend == "codex":
-                    prepare_external_writer(cur_spec)
-                adapter = _adapter_for(cur_spec)
+                _prepare_exclusive_writer(cur_spec)
+                adapter = _adapter_for(cur_spec, "pair_stop(hard=True)")
                 # v0.13.0 (historian F1): use the id the backend reports.
                 new_sid = str(uuid.uuid4()) if cur_spec.backend == "claude" else "pending-hard-stop"
                 new_spec = cur_spec.model_copy(update={"session_id": new_sid, "turn_count": 0})
@@ -7041,7 +7209,7 @@ def pair_status(name: str, last_n_log: int = 5, verbose: bool = False) -> str:
 
     runtime_alive = runtime_obj is not None and runtime_obj.is_alive()
     started_at = runtime_obj.started_at if runtime_obj else None
-    last_activity = runtime_obj._last_log_activity_at if runtime_obj else None  # noqa: SLF001
+    last_activity = runtime_obj.last_log_activity_at if runtime_obj else None
 
     # Cross-process fallback: when no in-process runtime exists but main.log
     # was recently updated, the pair's runtime is live in ANOTHER MCP server
@@ -7473,6 +7641,8 @@ def pair_invoke(
     try:
         with _with_pair_lock(name, timeout_s=max(60.0, float(timeout_seconds))):
             spec = reg_mod.get_pair(name)
+            if spec.backend != "codex":
+                _require_capability(spec, "invoke", "pair_invoke")
             # Server-side allow-list check BEFORE invoking the adapter. No CLI work,
             # no token spend, no race against runtime spawn — fail fast and clearly.
             if not _invocation_allowed(skill_name, spec.allowed_invocations):
@@ -7523,6 +7693,7 @@ def pair_context(name: str, timeout_seconds: int = 60, verbose: bool = False) ->
     Pass verbose=True for the full JSON wrapper (model, tokens_used, tokens_max, percent + markdown).
     """
     spec = reg_mod.get_pair(name)
+    _require_capability(spec, "native_context", "pair_context")
     adapter = _adapter_for(spec)
     note = codex_adapter_mod.compressed_rollout_note(spec)
     if note:

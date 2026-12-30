@@ -159,7 +159,11 @@ def codex_inventory(cwd: str | None = None) -> list[Connector]:
 
 
 def inventory(backend: str, cwd: str | None = None) -> list[Connector]:
-    return claude_inventory(cwd) if backend == "claude" else codex_inventory(cwd)
+    if backend == "claude":
+        return claude_inventory(cwd)
+    if backend == "codex":
+        return codex_inventory(cwd)
+    raise ValueError(f"unknown connector backend {backend!r}")
 
 
 def match(name: str, available: list[Connector]) -> Connector | None:
