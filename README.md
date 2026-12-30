@@ -1487,7 +1487,6 @@ Mutable via `pair_update(allowed_invocations=...)` **without runtime eviction** 
 - **Codex `pair_tool_detail` covers turns run since 0.14.0** (the item sidecar); older turns only have the main.log previews.
 - **Mixed-version MCP processes are unsupported — restart every session after installing.** This protects data, not just behavior: a pre-0.14 process still drops registry entries it can't parse when it next writes the file (a quarantined entry survives only while every writer knows to preserve it); it can only be stopped through the compatibility marker (per-pair, so it stops whatever that process is executing on the pair); and a pre-0.13 process can't read the neutral vocabulary at all.
 - **Codex `queue`** (Codex's native message queue) is deliberately not exposed: a message queued by one MCP process would be consumed by another process's send.
-- Gemini adapter not implemented (Gemini's `--resume` uses index, not UUID — needs more design work).
 - Permission denials are surfaced but not retried automatically; the calling agent decides what to do.
 - No automatic compaction on Claude; the warning at ≥60% is informational. Caller must invoke `pair_compact`.
 

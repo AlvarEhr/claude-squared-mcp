@@ -32,6 +32,19 @@ pair_create("gem", backend="agy", permission_mode="read-only", cwd="...")
   `system_prompt_append` change needs no `pair_clear`). A `/compact` send
   goes without them.
 
+**Linked git worktrees.** A worktree's git data lives in the main repository's
+`.git`, outside the pair's cwd, and agy's command sandbox can't read it there:
+git fails with "gitfile does not point to a valid repository". Pass that folder
+in `extra_dirs`:
+
+```python
+pair_create("gem", backend="agy", permission_mode="read-only",
+            cwd=".../my-worktree", extra_dirs=[".../main-repo/.git"])
+```
+
+With it, `git log` and `git diff` work at read-only, and commits work at auto
+(checked live on agy 1.6.6).
+
 ## Permission levels
 
 | Level | agy process | What claude-squared approves | What it really allows |
