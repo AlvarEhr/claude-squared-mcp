@@ -991,13 +991,6 @@ class WarmRuntime(Protocol):
     def close_stdin(self) -> Any: ...            # the process to wait on, or None (self-update)
 
 
-WARM_RUNTIME_MEMBERS = (
-    "spec", "kind", "started_at", "last_activity", "log_dir", "proc", "busy", "turn_phase",
-    "implicit_turn_open", "background_pending", "wake_at", "last_log_activity_at", "input_in_use", "begin_turn",
-    "is_alive", "pending_work", "pending_background_tasks", "active_task_ids", "has_untracked_turn",
-    "steer", "stop", "close_stdin")
-
-
 def is_claude_runtime(rt: Any) -> bool:
     """Claude's PairRuntime (its handoff, self-woken turns and background
     ceiling apply), as opposed to another backend's WarmRuntime. By ``kind``,
