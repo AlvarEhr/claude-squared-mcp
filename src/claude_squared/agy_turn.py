@@ -1,0 +1,278 @@
+"""Per-task turn state for an agy ACP runtime (copied in shape from
+codex_appserver_events.Turn, not shared).
+
+A task's turn is one or more ``session/prompt`` requests: the send and any
+accepted steers. The *tail* is the prompt whose response ends the turn.
+Every prompt id stays outstanding until its response arrives or the
+connection closes. ``state`` is sticky once terminal: ``stopping``,
+``denied``, ``done`` or ``failed``; after it is set no request is granted
+and no new prompt is written.
+"""
+from __future__ import annotations
+
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import threading
+import time
+from typing import Callable
+import uuid
+
+from claude_squared import runtime
+from claude_squared.models import PermissionDenial, SendResult
+
+OUTPUT_CAP = 64 * 1024
+
+
+def normalise_output(raw) -> dict:
+    """``rawOutput`` arrives as an object ``{output, exit_code}``, a string,
+    or nothing; unknown shapes are kept as JSON text, never fatal."""
+    if raw is None:
+        return {"text": ""}
+    if isinstance(raw, str):
+        return {"text": raw}
+    if isinstance(raw, dict):
+        out = {"text": raw.get("output") if isinstance(raw.get("output"), str) else
+               ("" if not raw else json.dumps(raw, ensure_ascii=False))}
+        code = raw.get("exit_code", raw.get("exitCode"))
+        if type(code) is int:
+            out["exit_code"] = code
+        return out
+    return {"text": json.dumps(raw, ensure_ascii=False, default=str)}
+
+
+def _cap(text: str) -> str:
+    if len(text) <= OUTPUT_CAP:
+        return text
+    return text[:OUTPUT_CAP] + f"\n... [truncated: {len(text)} chars]"
+
+
+@dataclass
+class Turn:
+    task_id: str | None
+    kind: str
+    timeout: float | None
+    should_stop: Callable[[], bool] | None = None
+    on_event: Callable[[dict], None] | None = None
+    override: bool = False
+    started_at: datetime = field(default_factory=datetime.utcnow)
+    started: float = field(default_factory=time.monotonic)
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    result_snapshot: object = None
+    state: str | None = None
+    tail: Future | None = None
+    outstanding: list = field(default_factory=list)
+    provisional: Future | None = None
+    cancel_deadline: float | None = None
+    last_permission: tuple | None = None        # (request id, allowed)
+    answered: dict = field(default_factory=dict)  # request id -> allowed
+    permission_seen: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    context: tuple[int, int] | None = None
+    usage: dict = field(default_factory=dict)
+    earlier: list = field(default_factory=list)
+    steers: list = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    uncertain: str | None = None
+    failure: str | None = None
+    stop_reason: str | None = None
+    denials: list = field(default_factory=list)
+    denied_reply: str | None = None
+    flags: list = field(default_factory=list)
+    tools: dict = field(default_factory=dict)
+    tags: dict = field(default_factory=dict)
+    chunks: list = field(default_factory=list)  # (segment, text)
+    segment: int = 0
+    text_start: int = 0
+    logged: int = 0
+    log_start: int = 0
+    segment_start: int = 0
+    artifacts: list = field(default_factory=list)
+    unattributed: list = field(default_factory=list)
+    last_update: float = field(default_factory=time.monotonic)
+    compacted: bool = False
+
+    def remaining(self):
+        return None if self.timeout is None else self.started + self.timeout - time.monotonic()
+
+    @property
+    def terminal(self) -> bool:
+        return self.state is not None
+
+    def settle(self, state: str) -> bool:
+        """Set the sticky terminal state once; False if one was already set."""
+        with self.lock:
+            if self.state is not None:
+                return False
+            self.state = state
+            return True
+
+    def answer(self, request_id, allowed: bool) -> bool:
+        """Record our answer to a permission request, exactly once. A grant
+        is refused (returns False) once the turn is terminal."""
+        with self.lock:
+            if request_id in self.answered:
+                return self.answered[request_id]
+            if allowed and self.state is not None:
+                allowed = False
+            if not allowed and self.state is None:
+                self.state = "denied"
+            self.answered[request_id] = allowed
+            self.last_permission = (request_id, allowed)
+        self.permission_seen.set()
+        return allowed
+
+    # Text --------------------------------------------------------------
+
+    def text(self, start: int = 0, end: int | None = None, *, last=False) -> str:
+        segments = {}
+        for seg, piece in self.chunks[start:end]:
+            segments.setdefault(seg, []).append(piece)
+        if last and segments:
+            return "".join(next(reversed(segments.values()))).strip()
+        return "\n\n".join("".join(parts) for parts in segments.values()).strip()
+
+    def flush_text(self, rt, end=None):
+        end = len(self.chunks) if end is None else end
+        if end > self.logged:
+            content = self.text(self.logged, end)
+            self.logged = end
+            if content:
+                rt.log("[text] " + runtime._log_preview(content, 2000))
+
+    def injected(self, rt, message, boundary, mid, continuation):
+        count, line, stamp = boundary
+        self.steers.append(mid)
+        before = self.text(self.text_start, count)
+        preview = runtime._log_preview(message, runtime.STEER_LOG_CHARS)
+        if before:
+            self.earlier.append(dict(response=before, log_line_start=self.segment_start or self.log_start,
+                                     log_line_end=line, finished_at=stamp.isoformat(),
+                                     followups=[preview], same_turn=not continuation))
+        elif self.earlier:
+            self.earlier[-1]["followups"].append(preview)
+        self.text_start = count
+        self.segment += 1
+        rt.log(f"[steer {mid}] {preview}")
+        self.segment_start = line + 1
+        rt.writer.note_steer(self.task_id, mid, message, gen=self.run_id)
+
+    # Updates -----------------------------------------------------------
+
+    def update(self, rt, update: dict):
+        self.last_update = time.monotonic()
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            content = update.get("content") or {}
+            if content.get("type") == "text" and isinstance(content.get("text"), str):
+                self.chunks.append((self.segment, content["text"]))
+        elif kind in ("tool_call", "tool_call_update"):
+            self.tool(rt, update)
+        elif kind == "usage_update":
+            used, size = update.get("used"), update.get("size")
+            if type(used) is int and type(size) is int and size > 0 and 0 <= used <= size:
+                self.context = (used, size)
+                rt.note_context(used, size)
+
+    def tool(self, rt, update: dict):
+        from claude_squared import agy_permissions as policy
+        key = update.get("toolCallId")
+        if not isinstance(key, str):
+            return
+        record = self.tools.setdefault(key, {})
+        for name in ("name", "kind", "title", "status", "locations", "rawInput", "rawOutput", "content", "_meta"):
+            if name in update:
+                record[name] = update[name]
+        status = record.get("status")
+        if key not in self.tags:
+            if self.chunks and self.chunks[-1][0] == self.segment:
+                self.flush_text(rt)
+                self.segment += 1
+            tag = rt.counter.next_id_for(key, str(record.get("name") or "?"))
+            self.tags[key] = tag
+            name, target = policy.describe(record)
+            outside, unsandboxed = policy.flags(rt.facts(), record)
+            marks = ("[outside] " if outside else "") + ("[unsandboxed] " if unsandboxed else "")
+            if outside or unsandboxed:
+                self.flags.append(f"{name} {target or ''}".strip() + (" outside the workspace" if outside else "")
+                                  + (" with BypassSandbox" if unsandboxed else ""))
+            rt.log(f"[{tag}] [tool_use] {marks}{name}({runtime._log_preview(target or record.get('title') or '', 300)})")
+        elif record.get("rawInput") and not record.get("_flagged"):
+            # BypassSandbox can first appear on an update.
+            _, unsandboxed = policy.flags(rt.facts(), record)
+            if unsandboxed and not any("BypassSandbox" in f for f in self.flags):
+                record["_flagged"] = True
+                name, target = policy.describe(record)
+                self.flags.append(f"{name} {target or ''} with BypassSandbox".strip())
+                rt.log(f"[{self.tags[key]}] [unsandboxed] {name}")
+        if status in ("completed", "failed") and not record.get("_done"):
+            record["_done"] = True
+            out = normalise_output(record.get("rawOutput"))
+            ours = rt.decision_for(key)
+            err = "" if status == "completed" else (" denied" if ours is False else " failed")
+            code = f"exit {out['exit_code']}: " if "exit_code" in out else ""
+            rt.log(f"[{self.tags[key]}] [tool_result{err}] {code}{runtime._log_preview(out['text'], 300)}")
+            rt.save_tool(self.tags[key], self.run_id, {**{k: v for k, v in record.items() if not k.startswith("_")},
+                                                       "output": _cap(out["text"]), "exit_code": out.get("exit_code"),
+                                                       "decision": None if ours is None else ("allow" if ours else "deny")})
+            if self.on_event:
+                try:
+                    self.on_event({"type": "item.completed", "item": {"type": "tool", "name": record.get("name")}})
+                except Exception:
+                    pass
+
+    def denied(self, rt, decision, request_id, trigger: str | None):
+        rt.log(f"[denied] {decision.tool}({runtime._log_preview(decision.target or '', 200)}): {decision.reason}"
+               + (f" [autoReview {trigger}]" if trigger else ""))
+        self.denials.append(PermissionDenial(tool_name=decision.tool, tool_use_id=str(request_id),
+                                             tool_input={"target": decision.target} if decision.target else None,
+                                             reason=decision.reason))
+        if self.denied_reply is None:
+            target = f" ({decision.target})" if decision.target else ""
+            self.denied_reply = (f"agy ended the turn when {decision.tool} was refused{target}: {decision.reason}. "
+                                 "Work before that stands; resend with guidance or a higher level.")
+
+    # Result ------------------------------------------------------------
+
+    def add_usage(self, usage):
+        if isinstance(usage, dict):
+            for name, value in usage.items():
+                if type(value) is int:
+                    self.usage[name] = self.usage.get(name, 0) + value
+
+    def finish(self, rt) -> SendResult:
+        self.flush_text(rt)
+        answer = self.text(0) if self.uncertain else self.text(self.text_start, last=True)
+        if self.denied_reply:
+            answer = (answer + "\n\n" if answer else "") + self.denied_reply
+        if self.uncertain:
+            self.failure = ((self.failure + ". ") if self.failure else "") + (
+                f"agy outcome uncertain. {self.uncertain}. Check pair_transcript before resending.")
+        result = SendResult(
+            name=rt.spec.name, response=answer, session_id=rt.spec.session_id, model_used=rt.config.model,
+            cost_usd=None, duration_ms=int((time.monotonic() - self.started) * 1000),
+            permission_denials=list(self.denials), log_path=str(rt.log_path),
+            log_line_start=self.log_start or None, log_line_end=rt.lines(), stop_reason=self.stop_reason,
+            backend="antigravity", earlier_responses=None if self.uncertain else self.earlier or None,
+            cache_read_tokens=self.usage.get("cachedReadTokens", 0))
+        if self.context:
+            result.context = rt.context_status(self.context)
+        notes = list(self.notes)
+        if self.usage:
+            notes.append("tokens: " + ", ".join(f"{self.usage.get(k, 0):,} {label}" for k, label in (
+                ("inputTokens", "in"), ("cachedReadTokens", "cached"), ("outputTokens", "out"),
+                ("thoughtTokens", "thinking"))))
+        if self.flags:
+            notes.append("agy auto approved, flagged: " + "; ".join(self.flags[:10]))
+        if self.unattributed:
+            notes.append(f"{len(self.unattributed)} image(s) of unknown origin appeared in the conversation "
+                         "folder (perhaps from an earlier stopped turn): "
+                         + ", ".join(a["path"] for a in self.unattributed))
+        result.notes = notes
+        result.artifacts = list(self.artifacts) or None
+        if self.failure:
+            result.terminal_reason = "runtime_uncertain" if self.uncertain else "runtime_failed"
+            result.safety_signal = self.failure
+        result.compacted = self.compacted
+        return result
