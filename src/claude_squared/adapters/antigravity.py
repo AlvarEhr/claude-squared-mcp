@@ -38,7 +38,10 @@ WORKSPACE_READABLE = ("Everything inside the workspace (cwd and extra_dirs), .en
                       "readable by the pair at every level: agy reads there without asking.")
 WORKSPACE_NOTE = ("workspace on agy: edits inside the workspace are approved; commands run in agy's "
                   "sandbox, which blocks writes and network, so builds and tests that write files fail.")
-_INVENTORY: dict[str, tuple[dict, bool]] = {}  # session id -> (image inventory, last turn unclean)
+
+
+def _entry_key(entry) -> list:
+    return [entry.size, entry.mtime_ns, list(entry.file_id)]
 
 
 def agy_home() -> Path:
@@ -266,10 +269,16 @@ class AntigravityAdapter(PairAdapter):
             writer.turn_closed(task_id, status=status, preview=preview, gen=turn.run_id)
 
     def _turn(self, rt, turn, message):
+        # A fresh image baseline each turn, under the conversation's writer
+        # lock (another MCP process may have run the last turn). The mark
+        # left by the last turn spots late files: anything present now that
+        # wasn't when that turn ended, or new after an unclean turn, is
+        # reported as unattributed.
         collector = self._collector(rt)
-        before, dirty = _INVENTORY.get(rt.spec.session_id, (None, False))
-        if collector is not None and before is None:
-            before = collector.snapshot()
+        before = collector.snapshot() if collector is not None else {}
+        mark = self._image_mark(rt)
+        late = {n for n, e in before.items() if mark is not None and mark["known"].get(n) != _entry_key(e)}
+        dirty = bool(mark and not mark["clean"])
         # A recognised command (/compact) must lead the prompt to dispatch:
         # the preamble waits for the next ordinary send.
         preamble = None if leading_command(rt.commands, message) else rt.preamble_due(rt.config.preamble)
@@ -284,8 +293,38 @@ class AntigravityAdapter(PairAdapter):
         finally:
             if collector is not None:
                 self._collect(rt, turn, collector, before, attributed=clean and not dirty)
-                _INVENTORY[rt.spec.session_id] = (collector.snapshot() if clean else before, not clean)
+                after = collector.snapshot()
+                if late:
+                    self._collect(rt, turn, collector, {n: e for n, e in after.items() if n not in late},
+                                  attributed=False)
+                    after = collector.snapshot()
+                self._save_image_mark(rt, clean, after)
         return turn.finish(rt)
+
+    @staticmethod
+    def _mark_path(rt):
+        return logs_dir() / rt.spec.name / "agy" / f"{rt.spec.session_id}.images.json"
+
+    def _image_mark(self, rt):
+        """{"clean": bool, "known": {name: key}} from the last turn, or None."""
+        try:
+            mark = json.loads(self._mark_path(rt).read_text(encoding="utf-8"))
+            if isinstance(mark, dict) and isinstance(mark.get("known"), dict) and isinstance(mark.get("clean"), bool):
+                return mark
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _save_image_mark(self, rt, clean, entries):
+        path = self._mark_path(rt)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"clean": clean, "known": {n: _entry_key(e) for n, e in entries.items()}}),
+                           encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
 
     @staticmethod
     def _collector(rt):

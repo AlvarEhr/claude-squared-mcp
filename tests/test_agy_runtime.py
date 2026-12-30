@@ -188,6 +188,41 @@ class Lifecycle(Base):
         self.assertTrue(Path(art["path"]).is_file())
         self.assertIn("images", art["path"])
 
+    def test_image_attribution_across_mcp_processes(self):
+        # Review finding 9: two MCP servers with separate in-memory
+        # inventories; server A's next turn claimed server B's image.
+        self.create()
+        server_a, server_b = {}, {}
+        with patch.object(AG, "_INVENTORY", server_a, create=True):
+            self.assertIsNone(self.adapter.send(self.spec, "REPLY:a", task_id="t-a1").artifacts)
+        self.reg.evict(self.name)
+        with patch.object(AG, "_INVENTORY", server_b, create=True):
+            self.assertEqual(len(self.adapter.send(self.spec, "IMAGE REPLY:b", task_id="t-b1").artifacts), 1)
+        self.reg.evict(self.name)
+        with patch.object(AG, "_INVENTORY", server_a, create=True):
+            again = self.adapter.send(self.spec, "REPLY:a", task_id="t-a2")
+        self.assertIsNone(again.artifacts)
+        self.assertFalse(any("unknown origin" in n for n in again.notes))
+
+    def test_late_and_after_unclean_images_unattributed(self):
+        self.create()
+        self.adapter.send(self.spec, "REPLY:one", task_id="t-1")
+        folder = AGY_HOME / "brain" / self.spec.session_id
+        folder.mkdir(parents=True, exist_ok=True)
+        sys.path.insert(0, str(FAKE.parent))
+        import fake_agy_acp
+        (folder / "late.png").write_bytes(fake_agy_acp.png())  # arrived between turns
+        result = self.adapter.send(self.spec, "REPLY:two", task_id="t-2")
+        self.assertIsNone(result.artifacts)
+        self.assertTrue(any(n.startswith("1 image(s) of unknown origin") for n in result.notes), result.notes)
+        # An unclean turn, then a new process (no memory): its image is ambiguous.
+        with self.assertRaises(CommandTimeout):
+            self.adapter.send(self.spec, "HANG", timeout_seconds=1, task_id="t-3")
+        with patch.object(AG, "_INVENTORY", {}, create=True):
+            after = self.adapter.send(self.spec, "IMAGE REPLY:three", task_id="t-4")
+        self.assertIsNone(after.artifacts)
+        self.assertTrue(any("unknown origin" in n for n in after.notes))
+
     def test_context_from_usage(self):
         self.create()
         self.adapter.send(self.spec, "USAGE:5000 REPLY:x")
