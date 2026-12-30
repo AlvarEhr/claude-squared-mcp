@@ -948,7 +948,7 @@ class WarmRuntime(Protocol):
     self-update may use on ANY warm runtime (backend seam, 2026-12-30).
     Taken from what the Claude ``PairRuntime`` and the Codex
     ``AppServerRuntime`` really share; a third backend's runtime implements
-    the same and registers in ``RuntimeRegistry`` (claim_appserver, under the
+    the same and registers in ``RuntimeRegistry`` (claim_turn, under the
     map lock). Anything else on a runtime is that backend's own business:
     code outside it reaches further only behind ``isinstance(rt,
     PairRuntime)`` (Claude's handoff, self-woken turns, background ceiling).
@@ -979,6 +979,7 @@ class WarmRuntime(Protocol):
     def last_log_activity_at(self) -> datetime | None: ...
     @property
     def input_in_use(self) -> bool: ...          # its stdin is being written
+    def begin_turn(self, turn: Any) -> None: ... # RuntimeRegistry.claim_turn, under the map lock
     def is_alive(self) -> bool: ...
     def pending_work(self) -> list[dict[str, Any]]: ...
     def pending_background_tasks(self) -> list[dict[str, Any]]: ...
@@ -992,7 +993,7 @@ class WarmRuntime(Protocol):
 
 WARM_RUNTIME_MEMBERS = (
     "spec", "kind", "started_at", "last_activity", "log_dir", "proc", "busy", "turn_phase",
-    "implicit_turn_open", "background_pending", "wake_at", "last_log_activity_at", "input_in_use",
+    "implicit_turn_open", "background_pending", "wake_at", "last_log_activity_at", "input_in_use", "begin_turn",
     "is_alive", "pending_work", "pending_background_tasks", "active_task_ids", "has_untracked_turn",
     "steer", "stop", "close_stdin")
 
@@ -1041,6 +1042,9 @@ class WarmRuntimeState:
     @property
     def input_in_use(self) -> bool:
         return self._input_lock.locked()
+
+    def begin_turn(self, turn: Any) -> None:
+        self._current_scope = turn
 
 
 class PairRuntime(WarmRuntimeState):
@@ -4086,16 +4090,20 @@ class RuntimeRegistry:
             rt.start()
         return rt
 
-    def claim_appserver(self, rt, turn) -> bool:
-        """Reserve a turn under the map lock. The caller holds the pair lock
-        and has already checked config and rollout freshness outside this lock."""
+    def claim_turn(self, rt: "WarmRuntime", turn: Any, *, started: bool) -> bool:
+        """Reserve a turn on a warm runtime under the map lock (the Codex
+        app-server's, or another backend's; Claude's PairRuntime opens its
+        own scopes). ``started``: the runtime is already running, so it must
+        still be the pair's entry; otherwise no runtime may be registered
+        for the pair yet. On success ``rt.begin_turn(turn)`` takes the turn
+        and ``rt`` is (re)registered. The caller holds the pair lock and has
+        checked its own config and conversation freshness outside this lock."""
         with self._lock:
             refuse_if_shutting_down()
             current = self._runtimes.get(rt.spec.name)
-            expected = rt if rt.rpc is not None else None
-            if current is not expected or rt.busy:
+            if current is not (rt if started else None) or rt.busy:
                 return False
-            rt._current_scope = turn  # the runtime's own turn slot (WarmRuntimeState)
+            rt.begin_turn(turn)
             self._runtimes[rt.spec.name] = rt
             return True
 
@@ -4127,7 +4135,7 @@ class RuntimeRegistry:
         """v0.27 self-update: take ``expected`` out of the map WITHOUT stopping
         it (the caller closes its stdin; see PairRuntime.close_stdin). A later
         send for the pair spawns a fresh runtime. app-server handover checks idle
-        under the same lock as claim_appserver so a busy owner can never retire."""
+        under the same lock as claim_turn so a busy owner can never retire."""
         with self._lock:
             if self._runtimes.get(name) is not expected:
                 return False

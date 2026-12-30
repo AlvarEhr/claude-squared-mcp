@@ -521,6 +521,23 @@ class WarmTaskSemantics(ThirdWarmRuntime):
         self.assertEqual(task.status, "failed")
         self.assertEqual(task.error, "steer delivery could not be confirmed")
         self.assertEqual(task.result.response, "echo: maybe")
+        # Rendered, the failure keeps its partial answer: pair_poll ...
+        polled = self.check("poll", lambda: tool(S.pair_poll)(task.task_id))
+        self.assertIn("failed: steer delivery could not be confirmed", polled)
+        self.assertIn("echo: maybe", polled)
+        # ... and the synchronous pair_send's error.
+        with patch.dict(S._ADAPTERS, {FAKE: UncertainWarmAdapter}):
+            with self.assertRaises(PairError) as cm:
+                asyncio.run(tool(S.pair_send)(self.name, "again"))
+        self.assertIn("steer delivery could not be confirmed", str(cm.exception))
+        self.assertIn("echo: again", str(cm.exception))
+
+    def test_claim_turn_needs_no_codex_attributes(self):
+        reg, turn = RT.registry(), SimpleScope()
+        self.assertFalse(reg.claim_turn(self.rt, turn, started=False))  # one is registered
+        self.assertTrue(reg.claim_turn(self.rt, turn, started=True))
+        self.assertTrue(self.rt.busy)
+        self.assertFalse(reg.claim_turn(self.rt, SimpleScope(), started=True))  # busy
 
     def _foreign_task(self, **extra):
         tid = str(uuid.uuid4())

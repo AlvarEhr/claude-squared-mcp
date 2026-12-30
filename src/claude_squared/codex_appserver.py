@@ -510,10 +510,10 @@ class AppServerAdapter(cx.CodexAdapter):
             rt = None
         if rt is None:
             rt = AppServerRuntime(spec, config, level)
-        if not registry.claim_appserver(rt, turn):
+        if not registry.claim_turn(rt, turn, started=rt.rpc is not None):
             # Idle eviction between the lookup and reservation.
             rt = AppServerRuntime(spec, config, level)
-            if not registry.claim_appserver(rt, turn):
+            if not registry.claim_turn(rt, turn, started=False):
                 raise CLIError("app-server runtime changed while starting")
         try:
             if not rt.rpc:

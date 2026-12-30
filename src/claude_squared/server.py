@@ -3308,7 +3308,7 @@ async def pair_send(
 
     if final.status == "failed":
         detail = final.error or "(no error message)"
-        if isinstance(final.result, SendResult) and final.result.terminal_reason in ("appserver_failed", "appserver_uncertain"):
+        if isinstance(final.result, SendResult) and final.result.terminal_reason in async_tasks.TERMINAL_FAILURE_REASONS:
             detail += "\n" + _fmt_send_result(final.result)
         raise PairError(f"pair_send to '{name}' failed: {detail}")
 
@@ -4020,7 +4020,7 @@ def pair_poll(
             )
         else:
             headline = f"failed: {state.error}"
-            if isinstance(state.result, SendResult) and state.result.terminal_reason in ("appserver_failed", "appserver_uncertain"):
+            if isinstance(state.result, SendResult) and state.result.terminal_reason in async_tasks.TERMINAL_FAILURE_REASONS:
                 headline += "\n" + _fmt_send_result(state.result)
     elif state.status == "stopped":
         headline = f"stopped: {state.error or 'stopped by pair_stop'}"
