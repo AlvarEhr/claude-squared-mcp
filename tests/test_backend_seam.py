@@ -146,6 +146,11 @@ class _Base(unittest.TestCase):
         self.stack.enter_context(patch.object(M, "BACKENDS", M.BACKENDS + ((FAKE,) if FAKE not in M.BACKENDS else ())))
         if self.registered:
             self.stack.enter_context(patch.dict(S._ADAPTERS, {self.backend: FakeAdapter}))
+        else:
+            # A known backend id this server has no adapter for (antigravity
+            # has one since release 2: take it out for this test).
+            self.stack.enter_context(patch.dict(S._ADAPTERS))
+            S._ADAPTERS.pop(self.backend, None)
         self._install_sentinels()
         self.name = f"p{uuid.uuid4().hex[:6]}"
         self.cwd = str(Path(HOME.name) / "work")
@@ -743,6 +748,9 @@ class StoredDefaults(_Base):
         self.addCleanup(lambda: self.path.unlink(missing_ok=True))
         self.new = f"d{uuid.uuid4().hex[:6]}"
         self.addCleanup(lambda: self.new in R.load().pairs and R.remove_pair(self.new))
+        # The stored backend must have no adapter here (agy has one on this branch).
+        self.stack.enter_context(patch.dict(S._ADAPTERS))
+        S._ADAPTERS.pop(KNOWN_UNREGISTERED, None)
         FakeAdapter.calls.clear()
 
     def store(self, **data):

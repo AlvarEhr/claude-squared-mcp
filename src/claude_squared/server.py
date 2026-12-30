@@ -42,6 +42,7 @@ from claude_squared import runtime as runtime_mod
 from claude_squared import settings as settings_mod
 from claude_squared.adapters import BackendCapabilities, ClaudeAdapter, CodexAdapter, PairAdapter
 from claude_squared.adapters import codex as codex_adapter_mod
+from claude_squared.adapters import antigravity as agy_adapter_mod
 from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_project
 from claude_squared.errors import (BillingError, CLIError, PairAlreadyExists, PairError, PairNotFound,
                                    UnsupportedForBackend)
@@ -460,6 +461,10 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
         footer_parts.append(f"log {short_log}:{r.log_line_start}-{r.log_line_end}")
     if r.subagent_logs:
         footer_parts.append(f"+{len(r.subagent_logs)} sub-agent log{'s' if len(r.subagent_logs) != 1 else ''}")
+    if r.artifacts:  # antigravity only: the runtime's own validated copies
+        files = activity_mod.artifact_paths(reg_mod.pairs_dir(), r.name, r.artifacts)
+        if files:
+            lines.append("Generated files: " + ", ".join(files))
     lines.append(f"\n[{r.name}: " + ", ".join(footer_parts) + "]")
     # v0.11.0 model-handling signals — surfaced prominently so a silent model
     # swap or a safety block is obvious rather than buried.
@@ -701,6 +706,15 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
                     f"reliably satisfy the headless classifier, unlike interactive Claude Code). For "
                     f"out-of-sandbox file access, unrestricted OR pair_clear+pair_create with a wider "
                     f"cwd/--add-dir; for a persistent narrow allowlist, pair_update(name, allowed_tools=[...]) (applies at the next send)."
+                )
+            elif backend == "antigravity":
+                # allowed_tools only matters at auto on agy; the constrained
+                # levels decide by level and path alone.
+                remedy = (
+                    f"       2. agy ended the turn on the refusal; nothing was retried. With the USER's OK: "
+                    f"pair_update('{r.name}', extra_dirs=[...]) for files outside the workspace, "
+                    f"permission_mode='workspace' for edits inside it, or 'auto' / 'unrestricted', where "
+                    f"agy approves its own actions (see the auto disclosure). Then re-send."
                 )
             else:
                 remedy = (
@@ -1043,7 +1057,11 @@ def _codex_runtime(spec: PairSpec) -> str:
 # models.BACKENDS with no entry here is known (its registry entries load and
 # list) but has no adapter in this server: its tools raise
 # UnsupportedForBackend. Tests register a fake third backend here.
-_ADAPTERS: dict[str, type[PairAdapter]] = {"claude": ClaudeAdapter, "codex": CodexAdapter}
+_ADAPTERS: dict[str, type[PairAdapter]] = {"claude": ClaudeAdapter, "codex": CodexAdapter,
+                                           "antigravity": agy_adapter_mod.AntigravityAdapter}
+# Input aliases for an explicit backend= (never inferred from a model name:
+# agy also serves Claude models).
+_BACKEND_ALIASES = {"agy": "antigravity", "gemini": "antigravity"}
 
 
 def _no_adapter(backend: str, tool: str = "this tool", name: str | None = None) -> UnsupportedForBackend:
@@ -1102,6 +1120,7 @@ def _create_backend(backend: str | None, model: str | None, defaults: settings_m
     refuses it."""
     if backend is not None:
         be = str(backend).strip().lower()
+        be = _BACKEND_ALIASES.get(be, be)
         if be not in models_mod.BACKENDS:
             raise PairError(f"backend must be one of {list(models_mod.BACKENDS)} (got {backend!r})")
     elif model is not None and model != "match-parent":
@@ -1368,6 +1387,16 @@ def pair_create(
     be = _create_backend(backend, model, _defaults)
     if be not in _ADAPTERS:
         raise _no_adapter(be, "pair_create")
+    _agy_notes: list[str] = []
+    if be == "antigravity":
+        # D10: an explicit level, checked before defaults are layered (what
+        # each level allows differs too much on agy to inherit one). The
+        # model default is agy's own; an effort-suffixed slug is split.
+        if permission_mode is None:
+            raise PairError("antigravity pairs need an explicit permission_mode (read-only, plan, workspace, "
+                            "auto or unrestricted): agy's levels differ from the other backends'. See "
+                            "docs/antigravity.md.")
+        model, effort, _agy_notes = agy_adapter_mod.split_model(model, effort)
     if model is not None and be != infer_backend(model) and model != "match-parent" \
             and be in ("claude", "codex") and (be == "codex" or infer_backend(model) == "codex"):
         raise PairError(
@@ -1410,13 +1439,14 @@ def pair_create(
         backend=be,
         context_window=context_window,
     )
+    transparency_msgs.extend(_agy_notes)
     if mcp_whitelist_norm and not _ADAPTERS[be].capabilities.connectors:
         raise UnsupportedForBackend("mcp_whitelist", be, name, "per-pair connectors are not supported")
     transparency_msgs.extend(connectors.select(mcp_whitelist_norm, be, resolved_cwd)[1])
     backend_options_norm = _check_backend_options(
         be, _coerce_backend_options(backend_options), resolved["permission_mode"])
     disallowed_tools_norm = _coerce_to_str_list(disallowed_tools)
-    _refuse_codex_disallowed(be, disallowed_tools_norm)
+    _refuse_codex_disallowed(be, disallowed_tools_norm, resolved["permission_mode"])
     context_alert_at_norm = _coerce_alert_at(context_alert_at)
     if profile_name:
         _profile = reg_mod.profiles_dir() / f"{profile_name}.md"
@@ -3057,7 +3087,15 @@ def _coerce_alert_at(value: Any) -> int | None:
     return value or None
 
 
-def _refuse_codex_disallowed(backend: str, tools: list[str] | None) -> None:
+def _refuse_codex_disallowed(backend: str, tools: list[str] | None, level: str | None = None) -> None:
+    if backend == "antigravity":
+        # Only entries whose calls always reach our handler (design §5).
+        bad = agy_adapter_mod.policy.check_disallowed(normalize_permission(level), tools or ())
+        if bad:
+            raise PairError(f"disallowed_tools {bad} can't be enforced on an antigravity pair at {level}: only "
+                            "write_file, edit_file and run_command (optionally with a glob) reach claude-squared, "
+                            "and only at read-only, plan and workspace (agy approves most calls itself in auto).")
+        return
     if tools and backend not in ("claude", "codex"):
         # Fails closed: nothing here applies the list to another backend.
         raise UnsupportedForBackend("disallowed_tools", backend, why="nothing applies it to that backend yet")
@@ -3712,7 +3750,7 @@ def _drop_absent_link_fields(data: dict) -> dict:
             data.pop(key, None)
     result = data.get("result")
     if isinstance(result, dict):
-        for key in ("background_launch_ids", "earlier_responses"):
+        for key in ("background_launch_ids", "earlier_responses", "artifacts"):
             if result.get(key) is None:
                 result.pop(key, None)
     return data
@@ -4443,6 +4481,12 @@ def pair_info(name: str, verbose: bool = False) -> str:
         elif spec.system_prompt_append or spec.profile_name:
             bo += ("\n  instructions: in the thread's first message (thread predates 0.19, adopted "
                    "or handed off); pair_clear moves it to developer instructions")
+    elif spec.backend == "antigravity":
+        _rt = runtime_mod.registry().get_or_none(name)
+        _ver = getattr(_rt, "version", None) if getattr(_rt, "kind", None) == "antigravity" else None
+        bo += f"\n  agy: {_ver or 'not running in this MCP server'}"
+        for _n in agy_adapter_mod.level_notes(spec.permission_mode, _ver):
+            bo += f"\n  {_n}"
     return (
         f"{name}:\n"
         f"  backend: {spec.backend}\n"
@@ -4489,13 +4533,15 @@ def pair_transcript(
     """
     spec = reg_mod.get_pair(name)
     adapter = _adapter_for(spec, "pair_transcript")
-    if spec.backend not in ("claude", "codex"):
+    if spec.backend not in ("claude", "codex", "antigravity"):
         # The renderers below read Claude JSONL and Codex rollouts only.
         raise UnsupportedForBackend("pair_transcript", spec.backend, name, "no transcript reader for it yet")
     tpath = adapter.transcript_path(spec)
     if not tpath:
         return "(no transcript found)"
-    if codex_adapter_mod.is_compressed_rollout(tpath):
+    if spec.backend == "antigravity":
+        turns = adapter.transcript(spec, last_n)
+    elif codex_adapter_mod.is_compressed_rollout(tpath):
         return f"Pair '{name}': {codex_adapter_mod.COMPRESSED_NOTE}."
     if spec.backend == "codex":
         inherited = codex_adapter_mod.has_history_base(tpath)
@@ -4508,7 +4554,7 @@ def pair_transcript(
                 turns = codex_adapter_mod.tail_turns_codex(tpath, last_n)
         else:
             turns = codex_adapter_mod.tail_turns_codex(tpath, last_n)
-    else:
+    elif spec.backend == "claude":
         turns = transcript_mod.tail_turns(tpath, last_n=last_n)
     if not turns:
         return "(no turns)"
@@ -4656,7 +4702,9 @@ def pair_update(
         ``pair_clear`` (rotates session) — the Claude CLI keeps a session's
         first appended system prompt. Codex threads created by 0.19+ get their
         instructions re-sent every turn and pick a change up at the next
-        compaction too. ``""`` clears it. ``cwd``/``extra_dirs`` take effect on
+        compaction too. Antigravity pairs carry it in claude-squared's preamble,
+        re-sent with the next ordinary send after a change (no pair_clear).
+        ``""`` clears it. ``cwd``/``extra_dirs`` take effect on
         next spawn after eviction; a Claude ``cwd`` change also moves the session
         JSONL across project dirs (rejected with recovery hint if move fails).
     """
@@ -4752,7 +4800,18 @@ def _update_pair_impl(
                     fields.get("permission_mode", cur_spec.permission_mode))
             if disallowed_tools is not None:
                 fields["disallowed_tools"] = _coerce_to_str_list(disallowed_tools)
-                _refuse_codex_disallowed(cur_spec.backend, fields["disallowed_tools"])
+                _refuse_codex_disallowed(cur_spec.backend, fields["disallowed_tools"],
+                                         fields.get("permission_mode", cur_spec.permission_mode))
+            if cur_spec.backend == "antigravity":
+                if permission_mode is not None and disallowed_tools is None:
+                    _refuse_codex_disallowed(cur_spec.backend, cur_spec.disallowed_tools, fields["permission_mode"])
+                if model is not None or effort is not None:
+                    _m, _e, _n = agy_adapter_mod.split_model(fields.get("model", cur_spec.model),
+                                                             fields.get("effort"), inherited=cur_spec.effort)
+                    fields["model"], fields["effort"] = _m, _e
+                    transparency_msgs.extend(_n)
+                if fields.get("permission_mode") == "auto" and cur_spec.permission_mode != "auto":
+                    transparency_msgs.append(agy_adapter_mod.AUTO_DISCLOSURE)
             if context_alert_at is not None:
                 fields["context_alert_at"] = _coerce_alert_at(context_alert_at)
             if cur_spec.backend == "codex":
@@ -4960,6 +5019,12 @@ def _update_pair_impl(
                         f"Note: this thread carries its instructions in its first message; "
                         f"pair_clear('{name}') starts a thread with the new value (as developer "
                         f"instructions).")
+            elif pinned_changed and spec.backend == "antigravity":
+                # The hashed preamble is re-sent when it changes (§5): no
+                # conversation rotation needed.
+                pinned_warning = (
+                    "Note: the new system_prompt_append reaches this conversation with the next ordinary "
+                    "send (in claude-squared's preamble); no pair_clear needed.")
             elif pinned_changed:
                 pinned_warning = (
                     f"Note: {', '.join(pinned_changed)} pinned to existing session. "
@@ -5199,9 +5264,15 @@ def pair_tool_detail(
     """
     spec = reg_mod.get_pair(name)
     log_dir = reg_mod.logs_dir() / name
-    if spec.backend not in ("claude", "codex"):
-        # [T-N] lookups read Claude JSONL or Codex tool items only.
+    if spec.backend not in _ADAPTERS:
+        raise _no_adapter(spec.backend, "pair_tool_detail", name)
+    if spec.backend not in ("claude", "codex", "antigravity"):
+        # [T-N] lookups read Claude JSONL, Codex tool items or agy's records.
         raise UnsupportedForBackend("pair_tool_detail", spec.backend, name, "no tool-detail reader for it yet")
+    if spec.backend == "antigravity":
+        if subagent is not None:
+            raise PairError("agy sub-agent calls appear in the main log; omit subagent.")
+        return agy_adapter_mod.tool_detail(log_dir, tool_id, max_chars=max_chars)
 
     if spec.backend == "codex":
         if subagent is not None:
@@ -5710,6 +5781,12 @@ def pair_settings_set(
         fields["permission_mode"] = permission_mode
     if backend is not None:
         _be = str(backend).strip().lower()
+        _be = _BACKEND_ALIASES.get(_be, _be)
+        if _be == "antigravity":
+            # Refused as a default until every process runs the tolerant
+            # defaults loader (design §10), and agy needs an explicit level.
+            raise UnsupportedForBackend("pair_settings_set(backend=...)", _be,
+                                        why="create antigravity pairs with backend='antigravity' explicitly")
         if _be in models_mod.BACKENDS and _be not in _ADAPTERS:
             # A default every older process could read but none could use
             # would break each of their pair_create calls (design §10).

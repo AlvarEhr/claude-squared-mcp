@@ -146,7 +146,7 @@ pair_compact(name="reviewer")  # native /compact via stream-json (Claude only)
 pair_compact(name="reviewer", steering_prompt="Focus on what was reviewed and any unresolved findings.")
 ```
 
-## Backends: Claude Code and Codex
+## Backends: Claude Code, Codex and Antigravity
 
 On Windows, tool-capable CLI processes start with a hidden console that ordinary
 console children can inherit. Short version/help queries and cancellation
@@ -182,15 +182,31 @@ pair add a warning line; the send is never blocked.
 
 **`backend_options` on Claude (0.17.0).** Two keys, both re-applied at every spawn: `settings`, a settings JSON object merged with the `ultracode` key into the pair's one `--settings` flag (set Ultracode with its parameter, not here), and `args`, raw CLI tokens that end every spawn's command line (the list starts with a flag). Anything that would loosen the pair outside its `permission_mode` / `allowed_tools` / `extra_dirs` / `mcp_whitelist` is refused. `settings` is an allowlist: `permissions` with only `deny`, `ask` and `blockReadsOutsideWorkingDirectories: true`; `env` with Claude Code's own timeout, output-limit and telemetry variables only (`BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `BASH_MAX_OUTPUT_LENGTH`, `MAX_THINKING_TOKENS`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `MCP_TIMEOUT`, `MCP_TOOL_TIMEOUT`, `MAX_MCP_OUTPUT_TOKENS`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`); and `model` (inert: every spawn passes `--model`), `outputStyle`, `language`, `alwaysThinkingEnabled`, `attribution`, `includeCoAuthoredBy`, `includeGitInstructions` and `bashOutputMaxChars`. Everything else is refused, notably `permissions.allow` / `defaultMode` / `additionalDirectories`, `autoMode` (its rules replace the auto-mode classifier's), `hooks`, the command helpers (`apiKeyHelper`, `awsAuthRefresh`, `otelHeadersHelper` …), `enabledPlugins`, `sandbox` and `cleanupPeriodDays` (it governs all your transcripts); an `env` variable can change what the pair's commands run or where it connects (`CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_CONFIG_DIR`, `ANTHROPIC_*`, `PATH` …), hence the list. In `args`, `--setting-sources`, `--managed-settings`, `--restricted`, `--safe-mode`, `--bare`, `--permission-prompt-tool`, `--plugin-dir` / `--plugin-dir-no-mcp`, `--project-config-root`, `--agent(s)`, the team-member flags (`--team-name` …, whose permission requests go to a team lead), `--chrome` (your real browser, past `mcp_whitelist`), `--disable-slash-commands` (it takes `/compact`, `/context` and `pair_invoke` with it) and the flags that would lose, cut, move, hand off or never start the session (`--no-session-persistence`, `--resume-session-at`, `--worktree`, `--bg`, `--routine`, `--exec`, `--version`, `--` …) are refused. Flags the pair sets itself or a field covers (`--settings`, `--model`, `--permission-mode`, `--disallowed-tools`, `--tools`, `--output-format`, `--resume` …) are refused too, and the refusal names the field to use instead. Other keys are refused on Claude, and `settings` on Codex (Codex takes `config`). A stored value that can't be used refuses the spawn rather than silently dropping, say, a deny rule in `settings`. **Keep secrets out of both:** they travel on the claude command line (visible in a process listing) and sit in `registry.json`; tool results mask `settings.env` values, but that is display only.
 
+### Antigravity (Gemini) pairs
+
+`backend="antigravity"` (aliases `agy`, `gemini`; never inferred from a model)
+runs Gemini, or any other model agy offers, through Google's official
+Antigravity CLI over ACP, on your own Google plan. Each pair gets one warm
+`agy acp` process. The pair supports send, steer and `send_now`, stop, fork,
+`pair_compact`, `pair_context`, transcript and tool detail. Audio and image
+files can be sent by putting their path in the message, and generated images
+are collected into the task's report. `permission_mode` is required at create,
+and the default model is `gemini-4-neon` (effort: agy's thinking level, default
+`high`). Not supported: `pair_invoke`, rewind, handoff, connectors, API
+billing and plan usage. Setup, the level table, the auto disclosure and the
+operating rules are in [docs/antigravity.md](docs/antigravity.md).
+
 ### Permission levels (one vocabulary, translated per backend)
 
-| Level | Meaning | Claude `--permission-mode` | Codex `exec` |
-|---|---|---|---|
-| `read-only` | reads only; every write/exec is denied **and reported back to you** | `manual` (`default` on older CLIs) | `-s read-only` |
-| `plan` | Claude's planning workflow (reads + a written plan) | `plan` | `-s read-only` (nearest) |
-| `workspace` | edits + commands inside cwd/`extra_dirs` without review; outside → denied and reported | `acceptEdits` | `-s workspace-write` |
-| `auto` (default) | in-workspace work auto-approved; escalations judged by the backend's own reviewer | `auto` | `--approve-for-me` (workspace-write sandbox + guardian review) |
-| `unrestricted` | no gates at all (Codex: no sandbox, network included) | `bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` |
+| Level | Meaning | Claude `--permission-mode` | Codex `exec` | Antigravity (`agy acp`) |
+|---|---|---|---|---|
+| `read-only` | reads only; every write/exec is denied **and reported back to you** (agy: approved commands run in its write- and network-blocking sandbox) | `manual` (`default` on older CLIs) | `-s read-only` | `default` + `--sandbox`; sandboxed `run_command` only |
+| `plan` | Claude's planning workflow (reads + a written plan) | `plan` | `-s read-only` (nearest) | `plan` + `--sandbox` |
+| `workspace` | edits + commands inside cwd/`extra_dirs` without review; outside → denied and reported | `acceptEdits` | `-s workspace-write` | `default` + `--sandbox`; edits inside the workspace, commands can't write |
+| `auto` (default) | in-workspace work auto-approved; escalations judged by the backend's own reviewer | `auto` | `--approve-for-me` (workspace-write sandbox + guardian review) | `auto`: agy decides (disclosed at create) |
+| `unrestricted` | no gates at all (Codex: no sandbox, network included) | `bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
+
+Antigravity pairs need an explicit `permission_mode`, and their workspace contents are readable at every level; see [docs/antigravity.md](docs/antigravity.md).
 
 Old spellings (`default`, `dontAsk`, `acceptEdits`, `bypassPermissions`, `workspace-write`, `approve-for-me` …) are accepted as input aliases forever; outputs and the registry use the neutral names. Nuances: Claude's `plan` still allows Bash, so it is looser than `read-only`; Claude's `workspace` auto-accepts edits but Bash still needs permission (denied and reported headless), while Codex's `workspace-write` allows sandboxed commands. On Windows, Codex needs `[windows] sandbox = "elevated"` in `~/.codex/config.toml` for `workspace-write` (the Codex app writes it; without it the sandbox silently runs read-only — the pair's footer says so).
 

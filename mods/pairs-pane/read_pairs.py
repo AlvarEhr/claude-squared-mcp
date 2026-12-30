@@ -1760,7 +1760,7 @@ def context_fill(reader, view, spec, defaults):
 def display_model(spec, view, tasks, parse):
     """Resolve floating aliases only from already-read, same-family evidence."""
     requested = spec.get("model") or "unknown"
-    if not isinstance(requested, str) or re.search(r"\d", requested):
+    if not isinstance(requested, str) or re.search(r"\d", requested) or spec.get("backend") not in (None, "claude", "codex"):
         return requested
     alias = re.escape(re.sub(r"^claude-", "", requested))
     pattern = (r"gpt-\d+(?:\.\d+)?-" + alias + r"(?:-|$)" if spec.get("backend") == "codex"
@@ -2126,7 +2126,11 @@ def _transcript_path(home, name):
     path = None
     if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session):
         return None, "No transcript is recorded for this pair."
-    if spec.get("backend") == "codex":
+    if spec.get("backend") == "antigravity":
+        # The runtime's sidecar (prompts and reply text, design §6).
+        if safe_pair(name):
+            path = root / "pairs" / "logs" / name / "agy" / (session + ".updates.jsonl")
+    elif spec.get("backend") == "codex":
         codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         databases = sorted(Path(e.path) for e in reads.entries(codex) if re.fullmatch(r"state_\d+\.sqlite", e.name))
         if databases:
@@ -2230,6 +2234,11 @@ def _joined_text(content):
 def _transcript_record(raw):
     """A message record as a line; None for tool use/results and metadata."""
     event = json.loads(raw)
+    if isinstance(event, dict) and event.get("kind") in ("prompt", "text") and isinstance(event.get("text"), str):
+        # An antigravity sidecar record: our prompt, or a flushed reply segment.
+        at = event.get("t")
+        at = datetime.fromtimestamp(at, timezone.utc).isoformat() if isinstance(at, (int, float)) else None
+        return _transcript_line("user" if event["kind"] == "prompt" else "assistant", at, event["text"], None)             if event["text"].strip() else None
     if isinstance(event, dict) and event.get("type") == "attachment":
         # Only another session's message is shown from an attachment: it is
         # the one record of a message delivered while the pair was busy.

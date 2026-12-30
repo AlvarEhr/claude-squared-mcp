@@ -4,6 +4,38 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Antigravity backend** (`backend="antigravity"`, aliases `agy` and
+  `gemini`). It runs Gemini and other agy models through Google's official
+  `agy acp` CLI on your own plan, with one warm process per pair. Supported:
+  send, steer, `pair_queue(send_now=True)`, soft and force stop, fork,
+  `pair_compact`, `pair_context`, `pair_transcript`, `pair_tool_detail`, report
+  files and finish notices. Audio and images can be sent by putting their path
+  in the message. Generated images are collected into the task's `artifacts`;
+  reports list them under "Generated files:" and notices add a `Files:` line.
+  See [docs/antigravity.md](docs/antigravity.md).
+- `pair_create` for an antigravity pair requires an explicit `permission_mode`
+  and defaults the model to `gemini-4-neon`. At read-only, plan and workspace,
+  agy runs with `--sandbox`. claude-squared approves only sandboxed
+  `run_command` calls (never `BypassSandbox`, MCP tools or unknown tools), and
+  only on an agy version whose live sandbox gates passed. Workspace edits are
+  approved at workspace. Reads outside the workspace are denied. A refused call
+  ends agy's turn and is reported. At `auto`, a disclosure of what agy decides
+  by itself is shown at create, in `pair_info` and on any change to auto.
+- These levels are refused while agy's own `permissions.allow` settings have
+  entries or can't be read. This is checked at every start and warm reuse.
+- `disallowed_tools` is accepted on antigravity pairs only where it can be
+  enforced: `write_file`, `edit_file` and `run_command` entries at read-only,
+  plan and workspace.
+
+### Changed
+
+- The pairs pane shows an antigravity pair's transcript from its sidecar, and
+  reads any backend's label in steer replies.
+
 ## [0.31.0] — 2026-12-18
 
 ### Added

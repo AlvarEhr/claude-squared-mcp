@@ -853,6 +853,12 @@ class SendResult(BaseModel):
     # manager note delivered with it may be gone from the history. Internal
     # to the send runner: never serialized.
     compacted: bool = Field(default=False, exclude=True)
+    # Antigravity: files the runtime collected for this task (generated
+    # images), each {path, kind, bytes, sha256, source_task, width, height}.
+    # Rendered as "Generated files:" in reports and a "Files:" notice line,
+    # never taken from agent text. None elsewhere (keeps other task files'
+    # shape).
+    artifacts: list[dict[str, Any]] | None = None
 
 
 class CompactResult(BaseModel):
