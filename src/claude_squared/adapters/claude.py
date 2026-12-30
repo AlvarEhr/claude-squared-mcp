@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from claude_squared.adapters.base import PairAdapter
+from claude_squared.adapters.base import BackendCapabilities, PairAdapter
 from claude_squared import connectors, manager_messages
 from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_project
 from claude_squared.errors import BillingError, CLIError, CommandTimeout, PairError, SessionMissing
@@ -814,6 +814,11 @@ def _select_primary_model(model_usage: dict, requested: str) -> str:
 
 class ClaudeAdapter(PairAdapter):
     backend_name = "claude"
+    label = "Claude"
+    capabilities = BackendCapabilities(
+        steer=True, soft_stop=True, fork=True, rewind=True, handoff_source=True,
+        connectors=True, api_billing=True, invoke=True, native_context=True,
+        shutdown_survival=True, warm_runtime=True)
 
     # ---- neutral → native translation ----------------------------------
 

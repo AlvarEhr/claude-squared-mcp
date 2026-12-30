@@ -36,7 +36,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterable, TYPE_CHECKING
+from typing import Any, Callable, Iterable, Protocol, TYPE_CHECKING
 
 from claude_squared.cli_paths import encode_cwd_for_project as _encode_cwd_for_project
 from claude_squared.errors import CLIError, CommandTimeout, ServerShuttingDown, TaskStopped
@@ -943,8 +943,110 @@ class TurnLogScope:
             self.clear_foreground()
 
 
-class PairRuntime:
+class WarmRuntime(Protocol):
+    """What the server, the runtime registry (evictor, stop_all) and
+    self-update may use on ANY warm runtime (backend seam, 2026-12-30).
+    Taken from what the Claude ``PairRuntime`` and the Codex
+    ``AppServerRuntime`` really share; a third backend's runtime implements
+    the same and registers in ``RuntimeRegistry`` (claim_appserver, under the
+    map lock). Anything else on a runtime is that backend's own business:
+    code outside it reaches further only behind ``isinstance(rt,
+    PairRuntime)`` (Claude's handoff, self-woken turns, background ceiling).
+
+    ``stop(reason)`` is the force stop (tree kill; the conversation resumes
+    at the next send). The soft stop is not shared: Claude interrupts
+    in-band (``send_interrupt``), the app-server's worker polls its task's
+    ``.cancel`` file (``async_tasks.request_task_stop``)."""
+
+    spec: PairSpec
+    kind: str                 # "claude", "appserver", …: pair_runtimes, logs
+    started_at: datetime | None
+    last_activity: datetime
+    log_dir: Path
+    proc: Any                 # the child process (Popen-like), None before start
+
+    @property
+    def busy(self) -> bool: ...                  # a turn is open (or closing)
+    @property
+    def turn_phase(self) -> str | None: ...      # None, "open" or "closing"
+    @property
+    def implicit_turn_open(self) -> bool: ...    # a self-woken turn (Claude only so far)
+    @property
+    def background_pending(self) -> bool: ...    # background work or a pending wake
+    @property
+    def wake_at(self) -> datetime | None: ...
+    @property
+    def last_log_activity_at(self) -> datetime | None: ...
+    @property
+    def input_in_use(self) -> bool: ...          # its stdin is being written
+    def is_alive(self) -> bool: ...
+    def pending_work(self) -> list[dict[str, Any]]: ...
+    def pending_background_tasks(self) -> list[dict[str, Any]]: ...
+    def active_task_ids(self) -> set[str]: ...
+    def has_untracked_turn(self) -> bool: ...
+    def steer(self, message: str, *, join_hard_timeout: bool = True,
+              queued_ahead: Iterable[str] = ()) -> tuple[str | None, str]: ...
+    def stop(self, reason: str | None = None) -> Any: ...
+    def close_stdin(self) -> Any: ...            # the process to wait on, or None (self-update)
+
+
+WARM_RUNTIME_MEMBERS = (
+    "spec", "kind", "started_at", "last_activity", "log_dir", "proc", "busy", "turn_phase",
+    "implicit_turn_open", "background_pending", "wake_at", "last_log_activity_at", "input_in_use",
+    "is_alive", "pending_work", "pending_background_tasks", "active_task_ids", "has_untracked_turn",
+    "steer", "stop", "close_stdin")
+
+
+def is_claude_runtime(rt: Any) -> bool:
+    """Claude's PairRuntime (its handoff, self-woken turns and background
+    ceiling apply), as opposed to another backend's WarmRuntime. By ``kind``,
+    as the registry always told the app-server apart: an object without one
+    counts as Claude."""
+    return getattr(rt, "kind", "claude") == "claude"
+
+
+class WarmRuntimeState:
+    """The protocol's read-only properties over the private turn state both
+    runtimes keep (``_current_scope``, ``_implicit_scope``, ``_bg_tasks``,
+    ``_wake_at``, ``_last_log_activity_at``, ``_input_lock``). GIL-atomic
+    attribute reads, as the evictor always did; no lock is taken."""
+
+    @property
+    def busy(self) -> bool:
+        return self._current_scope is not None
+
+    @property
+    def turn_phase(self) -> str | None:
+        scope = self._current_scope
+        if scope is None:
+            return None
+        return "open" if scope.result_snapshot is None else "closing"
+
+    @property
+    def implicit_turn_open(self) -> bool:
+        return self._implicit_scope is not None
+
+    @property
+    def background_pending(self) -> bool:
+        return bool(self._bg_tasks or self._wake_at is not None)
+
+    @property
+    def wake_at(self) -> datetime | None:
+        return self._wake_at
+
+    @property
+    def last_log_activity_at(self) -> datetime | None:
+        return self._last_log_activity_at
+
+    @property
+    def input_in_use(self) -> bool:
+        return self._input_lock.locked()
+
+
+class PairRuntime(WarmRuntimeState):
     """A single long-running stream-json subprocess for a specific pair."""
+
+    kind = "claude"
 
     def __init__(self, spec: PairSpec, adapter: "ClaudeAdapter"):
         self.spec = spec
@@ -3991,9 +4093,9 @@ class RuntimeRegistry:
             refuse_if_shutting_down()
             current = self._runtimes.get(rt.spec.name)
             expected = rt if rt.rpc is not None else None
-            if current is not expected or rt._current_scope is not None:
+            if current is not expected or rt.busy:
                 return False
-            rt._current_scope = turn
+            rt._current_scope = turn  # the runtime's own turn slot (WarmRuntimeState)
             self._runtimes[rt.spec.name] = rt
             return True
 
@@ -4029,7 +4131,7 @@ class RuntimeRegistry:
         with self._lock:
             if self._runtimes.get(name) is not expected:
                 return False
-            if idle_only and (expected._current_scope is not None or expected._input_lock.locked()):
+            if idle_only and (expected.busy or expected.input_in_use):
                 return False
             self._runtimes.pop(name)
         return True
@@ -4053,9 +4155,10 @@ class RuntimeRegistry:
             publishers = []
             deadline = time.monotonic() + .1
             for rt in runtimes:
-                if getattr(rt, "kind", None) == "appserver":
-                    # No Claude handoff. Windows closes the job on exit.
-                    # POSIX descendants can survive abrupt owner death.
+                if not is_claude_runtime(rt):
+                    # No Claude handoff (app-server: Windows closes the job
+                    # on exit; POSIX descendants can survive abrupt owner
+                    # death).
                     rt.close_stdin()
                     continue
                 rt._handed_off = True
@@ -4099,7 +4202,7 @@ class RuntimeRegistry:
             for worker in publishers:
                 worker.join(timeout=max(0, deadline - time.monotonic()))
             for rt in runtimes:
-                if getattr(rt, "kind", None) == "appserver":
+                if not is_claude_runtime(rt):
                     continue
                 proc = rt.proc
                 if proc is not None and proc.stdin is not None:
@@ -4129,7 +4232,7 @@ class RuntimeRegistry:
                     "persistent": rt.spec.persistent,
                     "model": rt.spec.model,
                     "log_dir": str(rt.log_dir),
-                    "kind": getattr(rt, "kind", "claude"),
+                    "kind": rt.kind,
                     "version": getattr(rt, "version", None),
                 }
                 for name, rt in self._runtimes.items()
@@ -4164,7 +4267,7 @@ class RuntimeRegistry:
             # it in flight indefinitely. Persistent runtimes too. The abort
             # does NOT kill the runtime: if the background work resumes
             # later, a fresh self-woken turn simply opens.
-            if (rt._implicit_scope is not None  # noqa: SLF001
+            if (is_claude_runtime(rt) and rt._implicit_scope is not None  # noqa: SLF001
                     and rt._last_log_activity_at is not None  # noqa: SLF001
                     and rt._last_log_activity_at < cutoff):  # noqa: SLF001
                 rt._abort_implicit_turn(  # noqa: SLF001
@@ -4196,7 +4299,7 @@ class RuntimeRegistry:
             # at 10 min. ``hard_timeout_seconds`` (None by default) or
             # explicit ``pair_stop`` are the intended recovery paths;
             # ``pair_status`` reports likely-hung at 120s+.
-            if rt._current_scope is not None:  # noqa: SLF001
+            if rt.busy:
                 continue
             # v0.16.0: death and the background ceiling are checked BEFORE the
             # persistence exemption — a crashed persistent runtime used to
@@ -4214,7 +4317,8 @@ class RuntimeRegistry:
                 # reader) and stay protected, persistent or not (critic,
                 # 2026-09-25). A persistent runtime with nothing pending is
                 # never idle-evicted either.
-                if rt.pending_background_tasks() and rt.last_activity < ceiling:
+                if (is_claude_runtime(rt) and rt.pending_background_tasks()
+                        and rt.last_activity < ceiling):
                     rt.mark_background_stale(
                         f"no log activity for {BACKGROUND_EVICT_CEILING_SECONDS // 3600} h with "
                         f"background work still pending — it may already have finished (no "
@@ -4225,9 +4329,9 @@ class RuntimeRegistry:
             if rt.last_activity < cutoff:
                 to_evict.append((rt, None))
         for rt, reason in to_evict:
-            if getattr(rt, "kind", None) == "appserver":
+            if not is_claude_runtime(rt):
                 with self._lock:
-                    if (self._runtimes.get(rt.spec.name) is not rt or rt._current_scope is not None
+                    if (self._runtimes.get(rt.spec.name) is not rt or rt.busy
                             or (rt.is_alive() and (rt.spec.persistent or rt.last_activity >= cutoff))):
                         continue
                     self._runtimes.pop(rt.spec.name)
@@ -4245,7 +4349,7 @@ def handoff_work_pending(name: str) -> bool:
     while awaiting that reader. Shutdown rechecks the same pending-work fields.
     """
     rt = _REGISTRY._runtimes.get(name) if _REGISTRY is not None else None
-    return rt is not None and bool(rt._bg_tasks or rt._wake_at is not None or rt._implicit_scope is not None)
+    return rt is not None and (rt.background_pending or rt.implicit_turn_open)
 
 
 # v0.18.0 (Incident 2026-10-04, fix A): set FIRST by the exit handler. Stopping

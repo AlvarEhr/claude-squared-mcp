@@ -17,6 +17,7 @@ import time
 
 from claude_squared import activity, async_tasks, codex_plan, runtime, codex_appserver_writer, codex_appserver_evidence as evidence
 from claude_squared.adapters import codex as cx
+from claude_squared.adapters.base import BackendCapabilities
 from claude_squared.codex_appserver_config import build_config, initialize_params, open_thread, turn_policy, validate_layers, validate_settings
 from claude_squared.codex_appserver_events import Turn, DECLINE, quota_text
 from claude_squared.codex_appserver_process import AppServerProcess
@@ -72,7 +73,7 @@ def prepare_external_writer(spec, should_stop=None, timeout=None):
     codex_appserver_writer.handover(spec, should_stop, remaining)
 
 
-class AppServerRuntime:
+class AppServerRuntime(runtime.WarmRuntimeState):
     kind = "appserver"
     version = "starting"
     # RuntimeRegistry and self_update inspect these under the map lock.
@@ -474,6 +475,10 @@ class AppServerRuntime:
 
 
 class AppServerAdapter(cx.CodexAdapter):
+    # Warm and steerable; the job object ends the runtime with its server.
+    capabilities = BackendCapabilities(
+        steer=True, soft_stop=True, fork=True, rewind=True, handoff_target=True,
+        connectors=True, native_context=True, warm_runtime=True)
     """Keep exec's rollout readers, result formatting and maintenance helpers."""
     appserver = True
 
