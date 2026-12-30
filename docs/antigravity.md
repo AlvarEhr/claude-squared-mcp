@@ -1,0 +1,137 @@
+# Antigravity (Gemini) pairs
+
+`backend="antigravity"` (aliases `agy`, `gemini`) runs a pair through Google's
+official Antigravity CLI, `agy acp`, on your own Google plan. It is never
+inferred from a model name, since agy also serves Claude models.
+
+## Setup
+
+Install the Antigravity CLI so `agy` is on `PATH`, and sign in once by running
+`agy` yourself. claude-squared only ever starts the unmodified binary with its
+own sign-in. It never reads agy's sign-in files, never calls Google endpoints
+itself, and passes `--disable-telemetry`. The Antigravity terms allow the CLI
+to run headless "as a tool or subagent from another harness".
+
+## Creating a pair
+
+```python
+pair_create("gem", backend="agy", permission_mode="read-only", cwd="...")
+```
+
+- **`permission_mode` is required** for this backend: what each level allows
+  differs too much from the other backends to inherit a default. It is checked
+  before `defaults.json` is applied. `antigravity` can't be the default backend.
+- **Model:** default `gemini-4-neon`. Any model agy lists works, including the
+  orchestrator and Claude-through-agy models. An effort-suffixed slug
+  (`gemini-4-hydrogen-low`) is split into model and effort.
+- **Effort:** agy's thinking level: `low`, `medium`, `high` (default) or `xhigh`.
+- **Creating a pair makes no model call.** The pair's name, purpose, profile,
+  `system_prompt_append` and level rules go with its first ordinary prompt.
+  They are sent again only when they change.
+
+## Permission levels
+
+| Level | agy process | What claude-squared approves | What it really allows |
+|---|---|---|---|
+| `read-only` | `default` mode, `--sandbox` | Reads outside the workspace: denied. Commands: only `run_command`, without `BypassSandbox`, on an agy version whose live gates passed. Edits, MCP tools and unknown tools are denied. | Everything inside the workspace is readable. Commands run in agy's sandbox, which blocks writes, network and reads outside the workspace (gated live). |
+| `plan` | `plan` mode, `--sandbox` | as read-only | agy writes its plan into its own conversation folder. |
+| `workspace` | `default` mode, `--sandbox` | as read-only, plus edits inside cwd and `extra_dirs` | Edits in the workspace. Commands can't write, so builds and tests that write files fail. |
+| `auto` | `auto` mode | Only agy's escalations reach us; they are denied unless `allowed_tools` matches. | agy decides; see the disclosure below. |
+| `unrestricted` | `--dangerously-skip-permissions` | nothing reaches us | no gates |
+
+**Workspace contents are readable at every level**, `.env` files included.
+agy reads inside the workspace without asking, and an approved sandboxed
+command can read there too. Keep secrets out of a pair's cwd and `extra_dirs`.
+Requests that do reach claude-squared (outside reads, edits) are refused for
+known credential locations: agy's own folder, `~/.claude.json`, Claude and
+Codex credentials, the pair API key, `~/.ssh`, `~/.aws`, `~/.azure`, gcloud,
+Docker, `.netrc`, git credentials, Windows Credentials and `.env*` files.
+
+**The auto disclosure** (shown at create, in `pair_info`, and on any change to
+auto):
+
+> Antigravity auto can write outside the workspace without asking, including
+> additive changes and edits in other version-controlled projects. It can
+> approve commands outside its sandbox and read outside the workspace. We flag
+> visible outside file edits and explicit sandbox bypasses. Sub-agent tool
+> calls and the filesystem effects of commands are not fully observable, so
+> those flags are not a complete audit.
+
+Flagged calls appear as `[outside]` and `[unsandboxed]` in `main.log` and in
+the result's notes.
+
+**A refused call ends agy's turn.** The task then ends with the refusal
+reported and a short note ("agy ended the turn when <tool> was refused"). Work
+before that stands. Nothing is resent automatically.
+
+**Sub-agents.** At read-only, plan and workspace, a general-purpose
+sub-agent's tool requests are relayed to claude-squared and judged like the
+parent's. At auto they are invisible. agy's image generator writes only into
+agy's own conversation folder.
+
+**`disallowed_tools`** is accepted only where claude-squared can enforce it:
+`write_file`, `edit_file` and `run_command` entries (optionally with a glob,
+such as `run_command(git push*)`) at read-only, plan and workspace. Read tools,
+unknown names and any entry at auto are refused.
+
+**Your own agy settings.** Global `permissions.allow` rules in
+`~/.gemini/antigravity-cli/settings.json` could approve calls before they reach
+claude-squared. So read-only, plan and workspace are refused while that key
+has entries, or while the file can't be read or parsed. Only that key is read,
+and its contents are never logged. The check runs before every start and
+every warm reuse, and a change retires the warm process. A change made during
+a running turn takes effect at the next turn. Whether agy's allow rules really
+bypass the protocol request is untested, because testing it would mean
+changing your own settings.
+
+**Version gate.** Commands at the constrained levels are approved only on agy
+versions whose live gates passed (`GATED_VERSIONS` in `agy_runtime.py`; last
+passed: see the CHANGELOG). agy updates itself. On another version, commands
+are refused and replies note "untested agy version"; everything else works.
+
+## What works
+
+| Capability | |
+|---|---|
+| `pair_send`, `pair_send_async`, queue | yes |
+| steer and `pair_queue(send_now=True)` | yes |
+| `pair_stop` (soft: `session/cancel`; force: closes the process) | yes |
+| `pair_fork` | yes |
+| `pair_compact(steering_prompt)` | yes (`/compact`) |
+| `pair_context` | yes (agy's reported window, ~1M) |
+| `pair_transcript`, `pair_tool_detail`, report files, finish notices | yes |
+| audio and image input | yes: put the path in the message; the file must be inside cwd or `extra_dirs` at the constrained levels |
+| image generation and editing | yes: collected from agy's conversation folder (below) |
+| `pair_invoke`, slash commands other than `/compact` | no (a send starting with another agy command is refused) |
+| rewind, `pair_handoff`, connectors, API billing, plan usage, turns surviving their server | no |
+
+## Generated images
+
+agy writes generated and edited images into its own conversation folder.
+After each turn, claude-squared copies new images from that folder (the pair's
+own conversation only) into `~/.claude/pairs/logs/<pair>/images/<task>/`. It
+copies only regular files, checks that each is a complete PNG, JPEG, WebP or
+GIF, and caps each file at 25 MB and 50 megapixels. The task result carries
+them as `artifacts`. Reports list them under "Generated files:", and finish
+notices add a `Files:` line. File names are ours, never the model's. An image
+that appears after a stopped or failed turn is reported as being of unknown
+origin, apart from the next task's files.
+
+## Operating notes
+
+- **One writer per conversation.** Two agy processes resuming one
+  conversation lose turns. claude-squared holds a lock per conversation across
+  MCP servers and hands an idle runtime over when another server needs it.
+  It can't coordinate with the Antigravity app or a manual `agy`, so don't open
+  a pair's conversation there while the pair is in use.
+- **A stopped server** ends its agy processes (stdin EOF, plus a Windows job
+  object). A running turn dies with it, but the conversation is intact: resend.
+- **A quiet turn** (no updates for 2 minutes) gets a note. Background commands
+  and sub-agents can be silent that long.
+- **Limits of a client-side check.** A path is checked when the request
+  arrives. A junction swapped in afterwards isn't caught, and nothing agy
+  approves itself is ever seen.
+- **Logs:** `main.log` as for the other backends. The sidecar
+  `logs/<pair>/agy/<conversation>.updates.jsonl` holds agy's events, our
+  prompts and every permission decision (tool output capped at 64 KB; it
+  rotates at 20 MB).
