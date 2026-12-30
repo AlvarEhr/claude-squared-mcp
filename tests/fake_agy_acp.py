@@ -13,7 +13,8 @@
   CRASH               exit at once
   DRIFT               send a current_mode_update with another mode
 Prompts that start with "/compact" report usage 100. Env: FAKE_AGY_VERSION,
-FAKE_AGY_LOG (a JSONL file of every frame received).
+FAKE_AGY_LOG (a JSONL file of every frame received), FAKE_AGY_CLOSE (error:
+session/close fails; hang: it is never answered).
 """
 import json
 import os
@@ -158,6 +159,10 @@ def main():
             send({"id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake", "version": VERSION}}})
         elif method == "session/new":
             send({"id": rid, "result": {"sessionId": str(uuid.uuid4()), "configOptions": config_options()}})
+        elif method == "session/close" and os.environ.get("FAKE_AGY_CLOSE") == "error":
+            send({"id": rid, "error": {"code": -32603, "message": "close failed"}})
+        elif method == "session/close" and os.environ.get("FAKE_AGY_CLOSE") == "hang":
+            pass
         elif method in ("session/resume", "session/close"):
             send({"id": rid, "result": {}})
         elif method == "session/fork":

@@ -3,6 +3,7 @@ in a real child process for the integration paths, and an in-process fake
 connection for the steer/stop/denial permutations. No model calls; all
 package state in a fresh home; agy's own folder is a temp dir."""
 from concurrent.futures import Future
+import io
 import itertools
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 import uuid
@@ -25,9 +27,9 @@ AGY_HOME = Path(HOME.name) / "agy-home"
 os.environ["FAKE_BRAIN"] = str(AGY_HOME / "brain")
 FAKE = Path(__file__).with_name("fake_agy_acp.py")
 
-from claude_squared import agy_process, agy_runtime, agy_writer, registry, runtime  # noqa: E402
+from claude_squared import agy_process, agy_rpc, agy_runtime, agy_writer, registry, runtime  # noqa: E402
 from claude_squared.adapters import antigravity as AG  # noqa: E402
-from claude_squared.agy_rpc import PermissionPending, PromptFuture  # noqa: E402
+from claude_squared.agy_rpc import AgyConnection, PromptFuture  # noqa: E402
 from claude_squared.agy_turn import Turn, normalise_output  # noqa: E402
 from claude_squared.errors import CLIError, CommandTimeout, PairError, TaskStopped  # noqa: E402
 from claude_squared.models import PairSpec  # noqa: E402
@@ -117,7 +119,45 @@ class Lifecycle(Base):
     def test_slash_command_refused(self):
         self.create()
         with self.assertRaises(PairError):
-            self.adapter.send(self.spec, "/goal finish everything")
+            self.adapter.send(self.spec, "/goal finish everything")  # cold
+        self.adapter.send(self.spec, "REPLY:warm")
+        with self.assertRaises(PairError):
+            self.adapter.send(self.spec, "/goal finish everything")  # warm
+
+    def test_compact_send_dispatches_without_preamble(self):
+        # Review finding 15: an ordinary first send of /compact got the
+        # preamble in front, so agy read it as text.
+        self.create()
+        self.adapter.send(self.spec, "/compact keep")
+        self.assertEqual(self.frames("session/prompt")[-1]["params"]["prompt"][0]["text"], "/compact keep")
+        self.assertEqual(self.adapter.send(self.spec, "REPLY:next").response, "PREAMBLE next")  # deferred
+
+    def test_steer_refuses_slash_commands(self):
+        # Review finding 15: steering (and send_now) bypassed the check.
+        self.create()
+        worker = threading.Thread(target=lambda: self.adapter.send(self.spec, "REPLY:a SLOW:2", task_id="t-cmd"))
+        worker.start()
+        deadline = time.monotonic() + 5
+        while (self.rt is None or self.rt._current_scope is None or self.rt._current_scope.tail is None)                 and time.monotonic() < deadline:
+            time.sleep(.02)
+        task, why = self.rt.steer("/goal do it all")
+        self.assertIsNone(task)
+        self.assertIn("slash command", why)
+        worker.join(8)
+        self.assertFalse(any("/goal" in f["params"]["prompt"][0]["text"] for f in self.frames("session/prompt")))
+
+    def test_fork_close_failure_retires_the_source_first(self):
+        # Review finding 7: a failed or timed-out session/close returned the
+        # fork while the source process still held it open.
+        for mode in ("error", "hang"):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"FAKE_AGY_CLOSE": mode}),                     patch.object(agy_runtime, "SETUP_TIMEOUT", 1.0):
+                self.spec = self.spec.model_copy(update={"session_id": "pending-create"})
+                self.create()
+                source = self.rt
+                forked = self.adapter.fork(self.spec)
+                self.assertNotEqual(forked, self.spec.session_id)
+                self.assertIsNotNone(source.proc.poll())  # exited before the id was returned
+                self.assertIsNone(self.rt)
 
     def test_fork_closes_child_and_differs(self):
         self.create()
@@ -155,6 +195,40 @@ class Lifecycle(Base):
         self.assertEqual((report.tokens_used, report.tokens_max), (5000, 1048576))
         self.reg.evict(self.name)
         self.assertEqual(self.adapter.context(self.spec).tokens_used, 5000)  # from the sidecar
+
+
+class PlanStartup(Base):
+    level = "plan"
+
+    def test_stop_at_every_startup_step_retires_the_runtime(self):
+        # Review finding 1: a plan-mode send stopped after model and effort
+        # left an unconfigured runtime that the next send reused (no mode set).
+        self.create()
+        self.reg.evict(self.name)
+        original = agy_runtime.AgyRuntime.call
+        steps = ("initialize", "session/resume", "model", "thought_level", "mode", "configured")
+        for n, step in enumerate(steps):
+            with self.subTest(step=step):
+                stop, seen = threading.Event(), []
+
+                def call(rt, method, params, _n=n):
+                    if len(seen) == _n:
+                        stop.set()
+                    seen.append(method)
+                    out = original(rt, method, params)
+                    if len(seen) == _n:
+                        stop.set()  # after the last setting's reply
+                    return out
+                with patch.object(agy_runtime.AgyRuntime, "call", call), self.assertRaises(TaskStopped):
+                    self.adapter.send(self.spec, "REPLY:x", should_stop=stop.is_set)
+                self.assertIsNone(self.rt)
+                starts = len(self.frames("initialize"))
+                self.addCleanup(self.reg.evict, self.name)
+                self.assertTrue(self.adapter.send(self.spec, "REPLY:fresh").response.endswith("fresh"))
+                self.assertEqual(len(self.frames("initialize")), starts + 1)  # a new, configured process
+                last = [(f["params"]["configId"], f["params"]["value"]) for f in self.frames("session/set_config_option")][-3:]
+                self.assertEqual(last, [("model", "gemini-4-hydrogen"), ("thought_level", "low"), ("mode", "plan")])
+                self.reg.evict(self.name)
 
 
 class Permissions(Base):
@@ -213,22 +287,30 @@ class Permissions(Base):
 
 class Stopping(Base):
     def test_soft_stop_settles_both_prompts_and_keeps_runtime(self):
+        # Two prompts outstanding (the send and an accepted steer) when the
+        # stop arrives; both settle and the runtime is kept.
         self.create()
         stop = threading.Event()
         box = {}
 
         def run():
             try:
-                self.adapter.send(self.spec, "HANG", should_stop=stop.is_set, task_id="t-stop")
+                self.adapter.send(self.spec, "REPLY:first SLOW:5", should_stop=stop.is_set, task_id="t-stop")
             except TaskStopped as exc:
                 box["stopped"] = exc
 
         worker = threading.Thread(target=run)
         worker.start()
-        time.sleep(.5)
+        deadline = time.monotonic() + 5
+        while (self.rt is None or self.rt._current_scope is None or self.rt._current_scope.tail is None)                 and time.monotonic() < deadline:
+            time.sleep(.02)
+        turn = self.rt._current_scope
+        self.assertEqual(self.rt.steer("HANG")[0], "t-stop")
+        self.assertEqual(len(turn.outstanding), 2)
         stop.set()
         worker.join(8)
         self.assertIn("stopped", box)
+        self.assertTrue(all(f.done() for f in turn.outstanding))
         self.assertTrue(self.rt is not None and self.rt.is_alive())
         self.assertEqual(len(self.frames("session/cancel")), 1)
         self.assertEqual(self.adapter.send(self.spec, "REPLY:next").response, "next")
@@ -309,133 +391,351 @@ def written(future):
     future.written.set()
 
 
-class SteerPermutations(unittest.TestCase):
-    def setUp(self):
-        spec = PairSpec(name="perm-" + uuid.uuid4().hex[:6], backend="antigravity", session_id=str(uuid.uuid4()),
-                        model="m", permission_mode="workspace", cwd=HOME.name)
-        config = agy_runtime.AgyConfig(level="workspace", cwd=HOME.name, model="m", effort="low")
-        self.rt = agy_runtime.AgyRuntime(spec, config)
-        self.rt.rpc, self.rt.proc = FakeConn(), FakeProc()
-        self.turn = Turn("t-1", "send", None)
-        self.prev = PromptFuture()
-        written(self.prev)
-        self.turn.tail = self.prev
-        self.turn.outstanding.append(self.prev)
-        self.rt._current_scope = self.turn
+# The real AgyConnection (writer queue, reader thread, permission handler)
+# over in-memory pipes: the test plays agy on the other ends.
 
-    def steer_async(self):
+class Sink:
+    """agy's stdin for the real writer thread. A write containing ``hold``
+    waits until released; once broken, writes fail like a dead pipe."""
+
+    def __init__(self, hold=None):
+        self.data, self.hold, self.broken = bytearray(), hold, False
+        self.cv = threading.Condition()
+
+    def write(self, data):
+        with self.cv:
+            while self.hold and self.hold in data and not self.broken:
+                self.cv.wait(.05)
+            if self.broken:
+                raise BrokenPipeError("agy exited")
+            self.data += data
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+    def release(self):
+        with self.cv:
+            self.hold = None
+            self.cv.notify_all()
+
+    def frames(self):
+        with self.cv:
+            lines = bytes(self.data).decode().split("\n")[:-1]
+        return [json.loads(line) for line in lines]
+
+
+class WireProcess:
+    """Stands in for AgyProcess."""
+    sandboxed = True
+    stdin_owned = False
+
+    def __init__(self, hold=None):
+        r, w = os.pipe()
+        self._out = os.fdopen(w, "wb", buffering=0)
+        self.code = None
+        self.sink = Sink(hold)
+        self.proc = types.SimpleNamespace(stdin=self.sink, stdout=os.fdopen(r, "rb"), stderr=io.BytesIO(), pid=0,
+                                          poll=lambda: self.code, wait=lambda timeout=None: 0)
+
+    def send(self, frame):
+        try:
+            self._out.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
+        except (OSError, ValueError):
+            pass  # agy has "exited"
+
+    def close(self, grace=0.0):
+        self.code = 0
+        with self.sink.cv:
+            self.sink.broken = True
+            self.sink.cv.notify_all()
+        try:
+            self._out.close()
+        except OSError:
+            pass
+
+
+class Wire(unittest.TestCase):
+    hold = None
+
+    def setUp(self):
+        self.ws = Path(HOME.name) / ("wire-" + uuid.uuid4().hex[:8])
+        self.ws.mkdir()
+        spec = PairSpec(name=self.ws.name, backend="antigravity", session_id=str(uuid.uuid4()), model="m",
+                        permission_mode="workspace", cwd=str(self.ws))
+        config = agy_runtime.AgyConfig(level="workspace", cwd=str(self.ws), model="m", effort="low")
+        self.agy = WireProcess(self.hold)
+        rt = self.rt = agy_runtime.AgyRuntime(spec, config)
+        rt.process, rt.proc = self.agy, self.agy.proc
+        rt.rpc = AgyConnection(self.agy, rt._receive, rt._request)
+        rt._configured, rt.version = True, "1.6.6"
+        self.stop = threading.Event()
+        self.turn = Turn("t-" + uuid.uuid4().hex[:8], "send", None, should_stop=self.stop.is_set)
+        rt._current_scope = self.turn
+        self.addCleanup(self.agy.proc.stdout.close)
+        self.addCleanup(lambda: rt.rpc.reader.join(3))
+        self.addCleanup(rt.stop)
+        self.done = {}
+
+    # agy's side
+    def update(self, body):
+        self.agy.send({"method": "session/update", "params": {"sessionId": self.rt.spec.session_id, "update": body}})
+
+    def say(self, text):
+        self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+
+    def reply(self, rid, reason="end_turn"):
+        self.agy.send({"id": rid, "result": {"stopReason": reason}})
+
+    def error(self, rid, code=-32603, message="Can't add this prompt: the running prompt is "
+                                              "waiting for a permission or question answer"):
+        self.agy.send({"id": rid, "error": {"code": code, "message": message}})
+
+    def call(self, inside=True, call_id="c1"):
+        path = str(self.ws / "a.txt") if inside else str(Path(HOME.name) / "elsewhere" / "a.txt")
+        return {"name": "write_file", "toolCallId": call_id, "kind": "edit",
+                "rawInput": {"Path": path, "Content": "x"}, "locations": [{"path": path}]}
+
+    def ask(self, rid, inside=True, call_id="c1"):
+        self.agy.send({"id": rid, "method": "session/request_permission",
+                       "params": {"sessionId": self.rt.spec.session_id, "toolCall": self.call(inside, call_id)}})
+
+    # our side
+    def frames(self):
+        return self.agy.sink.frames()
+
+    def prompts(self, text=None):
+        return [f for f in self.frames() if f.get("method") == "session/prompt"
+                and (text is None or f["params"]["prompt"][0]["text"] == text)]
+
+    def answers(self, rid):
+        return [f["result"]["outcome"]["optionId"] for f in self.frames() if f.get("id") == rid and "result" in f]
+
+    def until(self, predicate, seconds=3.0):
+        end = time.monotonic() + seconds
+        while not predicate():
+            if time.monotonic() > end:
+                self.fail("timed out waiting")
+            time.sleep(.005)
+
+    def worker(self, first="FIRST"):
+        def run():
+            try:
+                self.rt.prompt("send")
+                self.done["result"] = self.turn.finish(self.rt)
+            except BaseException as exc:  # noqa: BLE001 - recorded for the assertions
+                self.done["error"] = exc
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.until(lambda: self.prompts("send"))
+        if first:
+            self.say(first)
+            self.until(lambda: self.turn.chunks)
+        return thread
+
+    def steer_async(self, text="STEER"):
         box = {}
 
         def run():
             try:
-                box["result"] = self.rt.steer("more")
+                box["result"] = self.rt.steer(text)
             except CLIError as exc:
                 box["error"] = exc
-        thread = threading.Thread(target=run)
+        thread = threading.Thread(target=run, daemon=True)
         thread.start()
         return thread, box
 
-    def wait_request(self, n):
-        deadline = time.monotonic() + 2
-        while len(self.rt.rpc.requests) < n and time.monotonic() < deadline:
-            time.sleep(.002)
-        return self.rt.rpc.requests[n - 1][1]
 
-    def outcome(self, box):
-        if "error" in box:
-            return "uncertain"
-        return "accepted" if box["result"][0] else "rejected"
+class Regressions(Wire):
+    """Review 2026-12-30 reproductions, each through the real writer queue."""
 
-    def test_orders(self):
-        ok = {"stopReason": "end_turn"}
-        cases = {
-            ("W", "P"): "accepted",
-            ("P", "W"): "accepted",
-            ("W", "C"): "accepted",
-            ("W", "L"): "uncertain",
-            ("L",): "rejected",
-            ("W", "E", "A", "W2", "P"): "accepted",
-            ("W", "E", "D"): "rejected",
-            ("W", "A", "E", "W2", "P"): "accepted",
-            ("W", "D", "E"): "rejected",
-            ("W", "E", "C"): "rejected",
-        }
-        for order, expected in cases.items():
-            with self.subTest(order=order):
-                self.setUp()
-                with patch.object(agy_runtime, "STEER_DEADLINE", 1.0):
-                    thread, box = self.steer_async()
-                    steer = self.wait_request(1)
-                    for step in order:
-                        if step == "W":
-                            written(steer)
-                        elif step == "W2":
-                            steer = self.wait_request(2)
-                            written(steer)
-                        elif step == "P":
-                            self.prev.set_result(ok)
-                        elif step == "E":
-                            steer.set_exception(PermissionPending("pending"))
-                        elif step in ("A", "D"):
-                            self.turn.answer(f"r-{step}", step == "A")
-                        elif step == "C":
-                            self.turn.settle("stopping")
-                            if not self.prev.done():
-                                self.prev.set_result({"stopReason": "cancelled"})
-                            if not steer.done():
-                                steer.set_result({"stopReason": "cancelled"})
-                        elif step == "L":
-                            self.rt.rpc.closed = True
-                            steer.set_exception(CLIError("agy exited during session/prompt."))
-                        time.sleep(.02)
-                    thread.join(3)
-                self.assertFalse(thread.is_alive())
-                got = self.outcome(box)
-                self.assertEqual(got, expected, box)
-                if got == "accepted":
-                    self.assertIs(self.turn.tail, steer)
-                else:
-                    self.assertIs(self.turn.tail, self.prev)
-                if got == "uncertain":
-                    self.assertIn(steer, self.turn.outstanding)  # kept outstanding
-                prompts = [m for m, _ in self.rt.rpc.requests if m == "session/prompt"]
-                self.assertLessEqual(len(prompts), 2)
+    def test_no_grant_once_the_task_is_stopping(self):  # finding 2
+        self.worker()
+        self.stop.set()
+        self.ask("p1")
+        self.until(lambda: self.answers("p1"))
+        self.assertEqual(self.answers("p1"), ["deny"])
+        self.assertEqual(self.turn.denials, [])  # a stop, not a policy denial
 
-    def test_deadline_without_signal_is_uncertain(self):
-        with patch.object(agy_runtime, "STEER_DEADLINE", .2):
-            thread, box = self.steer_async()
-            written(self.wait_request(1))
-            thread.join(2)
-        self.assertEqual(self.outcome(box), "uncertain")
-        self.assertEqual(self.turn.uncertain, "Steer delivery uncertain")
-
-    def test_gates(self):
-        self.turn.settle("denied")
-        self.assertIsNone(self.rt.steer("x")[0])
-        self.assertEqual(self.rt.rpc.requests, [])
-
-    def test_answer_exactly_once_and_no_grant_after_stop(self):
-        call = {"name": "write_file", "toolCallId": "c1", "rawInput": {"Path": str(Path(HOME.name) / "a.txt")},
-                "locations": [{"path": str(Path(HOME.name) / "a.txt")}]}
-        params = {"sessionId": self.rt.spec.session_id, "toolCall": call}
-        first = self.rt._request("session/request_permission", params, "7")
-        again = self.rt._request("session/request_permission", params, "7")
-        self.assertEqual(first, again)
-        self.assertEqual(first["outcome"]["optionId"], "allow")
+    def test_repeated_request_id_gets_no_second_grant(self):  # finding 2
+        self.worker()
+        self.ask("p1")
+        self.until(lambda: self.answers("p1"))
         self.turn.settle("stopping")
-        late = self.rt._request("session/request_permission", params, "8")
-        self.assertEqual(late["outcome"]["optionId"], "deny")
-        self.assertIsNone(self.rt._request("fs/read_text_file", {}, "9"))
+        self.ask("p1")  # identical repeat: no second reply
+        self.ask("p1", call_id="c2")  # the id reused for another call: refused
+        self.until(lambda: len(self.answers("p1")) >= 2)
+        time.sleep(.1)
+        self.assertEqual(self.answers("p1"), ["allow", "deny"])
 
-    def test_denial_is_sticky(self):
-        outside = {"name": "write_file", "toolCallId": "c2", "rawInput": {"Path": "C:\\elsewhere\\x.txt"},
-                   "locations": [{"path": "C:\\elsewhere\\x.txt"}]}
-        self.rt._request("session/request_permission", {"sessionId": self.rt.spec.session_id, "toolCall": outside}, "1")
-        self.assertEqual(self.turn.state, "denied")
-        inside = {"name": "write_file", "toolCallId": "c3", "rawInput": {"Path": str(Path(HOME.name) / "b.txt")},
-                  "locations": [{"path": str(Path(HOME.name) / "b.txt")}]}
-        reply = self.rt._request("session/request_permission", {"sessionId": self.rt.spec.session_id, "toolCall": inside}, "2")
-        self.assertEqual(reply["outcome"]["optionId"], "deny")
+    def test_denial_or_cancel_during_steer_bookkeeping_blocks_the_prompt(self):  # finding 3
+        for interrupt in ("deny", "cancel"):
+            with self.subTest(interrupt=interrupt):
+                if interrupt == "cancel":
+                    self.doCleanups()
+                    self.setUp()
+                self.worker()
+                real = Turn.flush_text
+
+                def flush(turn, rt, end=None, _how=interrupt):
+                    if _how == "deny":
+                        self.rt._request("session/request_permission", {
+                            "sessionId": self.rt.spec.session_id, "toolCall": self.call(inside=False)}, "p9")
+                    else:
+                        self.rt.cancel(turn)
+                    return real(turn, rt, end)
+                with patch.object(Turn, "flush_text", flush):
+                    task, why = self.rt.steer("STEER")
+                self.assertIsNone(task, why)
+                time.sleep(.05)
+                self.assertEqual(self.prompts("STEER"), [])
+
+    def test_retry_is_queued_after_its_grant(self):  # finding 3
+        self.worker()
+        real = self.rt.sidecar
+
+        def slow(record):
+            if record.get("kind") == "decision":
+                time.sleep(.3)  # the old reply was queued only after this
+            real(record)
+        self.rt.sidecar = slow
+        thread, box = self.steer_async()
+        self.until(lambda: self.prompts("STEER"))
+        self.error(self.prompts("STEER")[0]["id"])
+        self.ask("p1")
+        self.until(lambda: len(self.prompts("STEER")) == 2 and self.answers("p1"))
+        frames = self.frames()
+        grant = next(i for i, f in enumerate(frames) if f.get("id") == "p1")
+        retry = [i for i, f in enumerate(frames) if f.get("method") == "session/prompt"][-1]
+        self.assertLess(grant, retry)
+        self.reply(1)
+        thread.join(3)
+        self.assertEqual(box["result"][0], self.turn.task_id)
+
+    def test_error_after_a_flushed_steer_is_uncertain(self):  # finding 4
+        worker = self.worker()
+        thread, box = self.steer_async()
+        self.until(lambda: self.prompts("STEER"))
+        steer_id = self.prompts("STEER")[0]["id"]
+        self.error(steer_id, -32602, "invalid params")
+        thread.join(3)
+        self.assertIn("error", box)  # uncertain: the queued send is withdrawn, not kept
+        self.assertEqual(self.turn.uncertain, "Steer delivery uncertain")
+        self.reply(1)
+        worker.join(3)
+        result = self.done["result"]
+        self.assertEqual(result.terminal_reason, "runtime_uncertain")
+        self.assertIn("FIRST", result.response)
+
+    def test_failed_accepted_steer_keeps_the_first_answer(self):  # finding 4
+        worker = self.worker()
+        thread, box = self.steer_async()
+        self.until(lambda: self.prompts("STEER"))
+        self.reply(1)
+        thread.join(3)
+        self.assertEqual(box["result"][0], self.turn.task_id)
+        self.error(self.prompts("STEER")[0]["id"], -32603, "internal error")
+        worker.join(3)
+        self.assertNotIn("error", self.done)
+        result = self.done["result"]
+        self.assertEqual(result.terminal_reason, "runtime_uncertain")
+        self.assertIn("FIRST", result.response)
+
+
+class Permutations(Wire):
+    """Steer write (W), -32603 on it (E), our answer to an open permission
+    request (A allow / D deny), predecessor completion (P), with a cancel
+    (C) or a connection loss (L) anywhere, in every order E-after-W allows,
+    through the real writer queue. Invariants from the design (§4, §11)."""
+    hold = b"STEER"
+
+    def run_order(self, order):
+        self.doCleanups()
+        self.setUp()
+        worker = self.worker()
+        thread, box = self.steer_async()
+        self.until(lambda: self.turn.provisional is not None or box)
+        sent_e = 0
+        for step in order:
+            if step == "W":
+                self.agy.sink.release()
+            elif step == "E":
+                if self.agy.code is None:
+                    self.until(lambda: self.prompts("STEER") or self.agy.code is not None)
+                    if self.prompts("STEER"):
+                        self.error(self.prompts("STEER")[0]["id"])
+                        sent_e = 1
+            elif step in "AD":
+                self.ask("p1", inside=step == "A")
+            elif step == "P":
+                self.reply(1)
+            elif step == "C":
+                self.stop.set()
+                self.rt.cancel(self.turn)
+            elif step == "L":
+                self.agy.close()
+            time.sleep(.01)
+        self.agy.sink.release()
+        answered = {1} if "P" in order else set()
+        end = time.monotonic() + 6
+        while (worker.is_alive() or thread.is_alive()) and time.monotonic() < end:
+            for f in self.prompts():
+                rid = f["id"]
+                if rid not in answered and not (sent_e and rid == self.prompts("STEER")[0]["id"]):
+                    answered.add(rid)
+                    self.reply(rid, "cancelled" if "C" in order else "end_turn")
+            time.sleep(.01)
+        self.assertFalse(worker.is_alive() or thread.is_alive(), "hung")
+        self.assertEqual(len(self.done), 1)  # exactly one terminal publication
+        return box, sent_e
+
+    def check(self, order, box, sent_e):
+        frames = self.frames()
+        outcome = "uncertain" if "error" in box else ("accepted" if box["result"][0] else "rejected")
+        stops = [i for i, f in enumerate(frames) if f.get("method") == "session/cancel"
+                 or f.get("id") == "p1" and f.get("result", {}).get("outcome", {}).get("optionId") == "deny"]
+        prompts = [i for i, f in enumerate(frames) if f.get("method") == "session/prompt"]
+        grants = [i for i, f in enumerate(frames) if f.get("id") == "p1"
+                  and f.get("result", {}).get("outcome", {}).get("optionId") == "allow"]
+        steers = [i for i in prompts if frames[i]["params"]["prompt"][0]["text"] == "STEER"]
+        if stops:
+            self.assertFalse([i for i in prompts + grants if i > stops[0]], "written after a stop or denial")
+        self.assertLessEqual(len(steers), 1 + sent_e, "duplicate delivery")
+        if len(steers) == 2:
+            self.assertTrue(grants and grants[0] < steers[1], "retry before its grant")
+        if outcome == "rejected":
+            self.assertEqual(len(steers), sent_e, "rejected but delivered")
+        elif outcome == "accepted":
+            self.assertTrue(self.turn.steers)
+        else:
+            self.assertTrue(self.turn.uncertain)
+        self.assertTrue(self.turn.terminal)
+        if "result" in self.done:
+            self.assertTrue(all(f.done() for f in self.turn.outstanding))
+            result = self.done["result"]
+            kept = result.response + json.dumps(result.earlier_responses or [])
+            self.assertIn("FIRST", kept)
+        return outcome
+
+    def test_every_order(self):
+        base = []
+        for answer in "AD":
+            base += [o for o in itertools.permutations(("W", "E", answer, "P")) if o.index("W") < o.index("E")]
+        orders = list(base)
+        for o in base:
+            for extra in "CL":
+                orders += [o[:i] + (extra,) + o[i:] for i in range(len(o) + 1)]
+        seen = {}
+        with patch.object(agy_runtime, "STEER_DEADLINE", .6), patch.object(agy_runtime, "CANCEL_SETTLE", 2):
+            for order in orders:
+                with self.subTest(order="".join(order)):
+                    box, sent_e = self.run_order(order)
+                    outcome = self.check(order, box, sent_e)
+                    seen[outcome] = seen.get(outcome, 0) + 1
+        self.assertEqual(set(seen), {"accepted", "rejected", "uncertain"}, seen)
 
 
 class Writer(unittest.TestCase):
@@ -485,6 +785,27 @@ class Writer(unittest.TestCase):
         agy_writer.monitor(owner, Reg())
         agy_writer.acquire(spec, timeout=3).release(force=True)
         self.assertTrue(owner.stopped.is_set())
+
+
+class BlockedStdin(unittest.TestCase):
+    def test_force_stop_with_a_blocked_stdin_write(self):
+        # Review finding 5: closing stdin on the stopping thread waited for
+        # the writer, blocked on a child that stopped reading.
+        sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with patch.object(agy_process, "agy_command", return_value=sleeper):
+            process = agy_process.AgyProcess(HOME.name, "workspace")
+        self.addCleanup(lambda: process.proc.poll() is None and process.proc.kill())
+        rpc = AgyConnection(process, lambda *a: None, lambda *a: None)
+        rpc.request("session/prompt", {"prompt": [{"type": "text", "text": "x" * (8 << 20)}]}, future=PromptFuture())
+        time.sleep(.5)  # the writer is now blocked on the full pipe
+        with patch.object(agy_rpc, "EOF_GRACE", .5):
+            closer = threading.Thread(target=rpc.close, daemon=True)
+            started = time.monotonic()
+            closer.start()
+            closer.join(12)
+        self.assertFalse(closer.is_alive(), "force stop hung behind the blocked write")
+        self.assertLess(time.monotonic() - started, 12)
+        self.assertIsNotNone(process.proc.poll())
 
 
 class Normaliser(unittest.TestCase):

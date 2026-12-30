@@ -4,7 +4,10 @@ Copied from codex_appserver_rpc (not shared, by design). One reader orders
 updates, replies and agent->client requests; one writer drains a queue, so
 a blocked pipe write never stops the owner from enforcing a timeout or a
 stop. Agent->client requests (``session/request_permission``) are answered
-on the reader thread by a handler that never takes the runtime's locks.
+on the reader thread by a handler that never takes the runtime's locks; it
+submits its own reply (``respond``) inside the turn's lock, or returns a
+result for the reader to send, or ``NO_REPLY``. Only the writer closes
+stdin (a close on another thread could wait behind a blocked write).
 """
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ from claude_squared.async_tasks import CRASHED_ERROR_PREFIX
 from claude_squared.errors import CLIError
 
 PERMISSION_PENDING = "waiting for a permission or question answer"
+NO_REPLY = object()  # the handler replied itself, or the request gets no reply
 
 
 class PromptFuture(Future):
@@ -62,6 +66,7 @@ class AgyConnection:
         self._lock = threading.Lock()
         self.closed = False
         self._exited = threading.Event()
+        process.stdin_owned = True
         self.reader = threading.Thread(target=self._read, name="agy-reader", daemon=True)
         for target in (self._write, self._drain):
             threading.Thread(target=target, name="agy-" + target.__name__, daemon=True).start()
@@ -82,6 +87,14 @@ class AgyConnection:
         with self._lock:
             if not self.closed:
                 self._out.put(dict(method=method, params=params))
+
+    def respond(self, request_id, result) -> bool:
+        """Queue our reply to an agent->client request; False once closed."""
+        with self._lock:
+            if self.closed:
+                return False
+            self._out.put(dict(id=request_id, result=result))
+            return True
 
     def _write(self):
         try:
@@ -104,9 +117,13 @@ class AgyConnection:
                 self.proc.stdin.flush()
                 if isinstance(future, PromptFuture):
                     future.written.set()
-            self.proc.stdin.close()
         except (OSError, ValueError, TypeError):
             self.close()
+        finally:
+            try:
+                self.proc.stdin.close()  # EOF: agy's graceful exit
+            except (OSError, ValueError):
+                pass
 
     def _drain(self):
         # Diagnostics can contain prompts or account data: never kept.
@@ -132,6 +149,8 @@ class AgyConnection:
                             result = self.request_handler(frame["method"], params, frame["id"])
                         except Exception:
                             result = None
+                        if result is NO_REPLY:
+                            continue
                         response = (dict(result=result) if result is not None else
                                     dict(error={"code": -32601, "message": "Unsupported client method"}))
                         with self._lock:

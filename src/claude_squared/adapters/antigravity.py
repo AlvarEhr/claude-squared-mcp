@@ -17,7 +17,8 @@ import time
 
 from claude_squared import activity, agy_media, agy_permissions as policy, agy_writer, async_tasks, runtime
 from claude_squared.adapters.base import BackendCapabilities, PairAdapter
-from claude_squared.agy_runtime import GATED_VERSIONS, AgyConfig, AgyRuntime, preamble_text
+from claude_squared.agy_runtime import (GATED_VERSIONS, AgyConfig, AgyRuntime, command_refusal,
+                                       leading_command, preamble_text)
 from claude_squared.agy_turn import Turn
 from claude_squared.errors import CLIError, CommandTimeout, PairError, TaskStopped, UnsupportedForBackend
 from claude_squared.models import CompactResult, ContextReport, CreateResult, normalize_permission
@@ -27,9 +28,6 @@ DEFAULT_MODEL = "gemini-4-neon"
 EFFORTS = ("low", "medium", "high", "xhigh")
 DEFAULT_EFFORT = "high"
 CONSTRAINED = ("read-only", "plan", "workspace")
-# Commands agy advertised in probes; the live list (available_commands_update)
-# replaces it once a runtime has started.
-KNOWN_COMMANDS = frozenset("goal compact schedule browser plan grill-me usage teamwork swarm learn boost".split())
 AUTO_DISCLOSURE = (
     "Antigravity auto can write outside the workspace without asking, including additive changes and "
     "edits in other version-controlled projects. It can approve commands outside its sandbox and read "
@@ -165,7 +163,7 @@ class AntigravityAdapter(PairAdapter):
             if isinstance(rt, AgyRuntime):
                 registry.evict_if_current(spec.name, rt)
             raise
-        if rt is not None and (new or not isinstance(rt, AgyRuntime) or not rt.is_alive()
+        if rt is not None and (new or not isinstance(rt, AgyRuntime) or not rt.is_alive() or not rt._configured
                                or rt.spec.session_id != spec.session_id or rt.config != config):
             registry.evict_if_current(spec.name, rt)
             rt = None
@@ -175,6 +173,7 @@ class AntigravityAdapter(PairAdapter):
             rt = AgyRuntime(spec, config)
             if not registry.claim_turn(rt, turn, started=False):
                 raise CLIError("agy runtime changed while starting")
+        ready = False
         try:
             if not rt.rpc:
                 try:
@@ -190,19 +189,29 @@ class AntigravityAdapter(PairAdapter):
                 rt.spec = spec
                 rt.config = config
             rt.counter.reload()
+            ready = True
             yield rt
+            if not rt.is_alive():
+                self._retire(registry, spec.name, rt)
         except TaskStopped:
-            # Keep a runtime whose prompts all settled after the cancel.
-            if not rt.is_alive() or any(not f.done() for f in turn.outstanding):
-                registry.evict_if_current(spec.name, rt)
+            # Keep a started runtime whose prompts all settled after the
+            # cancel; an interrupted start is never reused.
+            if not ready or not rt.is_alive() or any(not f.done() for f in turn.outstanding):
+                self._retire(registry, spec.name, rt)
             raise
         except BaseException as exc:
             rt.log(f"=== AGY TURN FAILED ({type(exc).__name__}) ===")
-            registry.evict_if_current(spec.name, rt)
+            self._retire(registry, spec.name, rt)
             raise
         finally:
             rt.last_activity = datetime.utcnow()
             rt._current_scope = None
+
+    @staticmethod
+    def _retire(registry, name, rt):
+        """Stop ``rt`` whether or not it is still the pair's entry."""
+        if not registry.evict_if_current(name, rt):
+            rt.stop()
 
     # Create / send -----------------------------------------------------
 
@@ -219,10 +228,9 @@ class AntigravityAdapter(PairAdapter):
 
     @staticmethod
     def _refuse_command(rt, message):
-        match = re.match(r"\s*/([\w-]+)", message or "")
-        if match and match[1] != "compact" and match[1] in (rt.commands or KNOWN_COMMANDS):
-            raise PairError(f"/{match[1]} is an agy slash command, which agy pairs don't run in v1. "
-                            "Rephrase without the leading slash.")
+        refusal = command_refusal(rt.commands, message)
+        if refusal:
+            raise PairError(refusal)
 
     def send(self, spec, message, *, model=None, effort=None, permission_mode=None,
              timeout_seconds=300, on_event=None, should_stop=None, task_id=None):
@@ -262,7 +270,9 @@ class AntigravityAdapter(PairAdapter):
         before, dirty = _INVENTORY.get(rt.spec.session_id, (None, False))
         if collector is not None and before is None:
             before = collector.snapshot()
-        preamble = rt.preamble_due(rt.config.preamble)
+        # A recognised command (/compact) must lead the prompt to dispatch:
+        # the preamble waits for the next ordinary send.
+        preamble = None if leading_command(rt.commands, message) else rt.preamble_due(rt.config.preamble)
         clean = False
         try:
             try:
@@ -349,8 +359,17 @@ class AntigravityAdapter(PairAdapter):
                 raise CLIError("agy session/fork did not return a new conversation id")
             try:
                 rt.call("session/close", {"sessionId": forked})
-            except CLIError:
-                pass
+            except CLIError as exc:
+                # The fork is still open in this process: retire it, and
+                # publish the fork only once the process has exited.
+                rt.log(f"[fork] session/close failed ({str(exc)[:120]}); retiring the source runtime")
+                self._retire(runtime.registry(), spec.name, rt)
+                try:
+                    rt.proc.wait(timeout=10)
+                except Exception:
+                    raise CLIError("agy fork could not be closed and its process did not exit; the fork "
+                                   "was not created. Retry pair_fork.") from exc
+                rt.release_writer()
             rt.log(f"=== AGY FORK {forked} ===")
             return forked
 

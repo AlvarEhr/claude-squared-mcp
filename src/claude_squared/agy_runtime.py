@@ -6,7 +6,9 @@ response and seals the result under ``_input_lock``. A steer holds
 ``_input_lock`` from its write to its outcome (2 s at most), so the worker
 can't seal the turn or yield the pair lock while a steer is provisional.
 The permission handler runs on the reader thread and takes neither
-``_input_lock`` nor the control lock, only the turn's own small lock.
+``_input_lock`` nor the control lock, only the turn's own small lock, the
+boundary every prompt admission, permission answer and terminal transition
+passes through (agy_turn.Turn).
 """
 from __future__ import annotations
 
@@ -16,14 +18,15 @@ from datetime import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
 
 from claude_squared import activity, agy_permissions as policy, agy_writer, async_tasks, runtime
 from claude_squared.agy_process import AgyProcess
-from claude_squared.agy_rpc import AgyConnection, PermissionPending, PromptFuture
-from claude_squared.agy_turn import Turn
+from claude_squared.agy_rpc import NO_REPLY, AgyConnection, PermissionPending, PromptFuture
+from claude_squared.agy_turn import STOPPING, Turn
 from claude_squared.errors import CLIError, CommandTimeout, TaskStopped
 from claude_squared.models import ContextStatus
 from claude_squared.registry import logs_dir
@@ -264,8 +267,11 @@ class AgyRuntime(runtime.WarmRuntimeState):
         return sid
 
     def _configure(self, sid):
-        for key, value in (("model", self.config.model), ("thought_level", self.config.effort),
-                           ("mode", self.config.mode)):
+        """Set model, effort and mode, then check the whole effective set in
+        the final reply. Until this returns the runtime admits no prompt and
+        grants nothing, and an interrupted start retires it (the adapter)."""
+        current = {}
+        for key, value in self.expected().items():
             if value is None:
                 continue
             reply = self.call("session/set_config_option", {"sessionId": sid, "configId": key, "value": value})
@@ -273,6 +279,10 @@ class AgyRuntime(runtime.WarmRuntimeState):
                        if isinstance(o, dict)}
             if current.get(key) != value:
                 raise CLIError(f"agy did not apply {key}={value!r} (it reports {current.get(key)!r}).")
+        for key, value in self.expected().items():
+            if value is not None and current.get(key) != value:
+                raise CLIError(f"agy reports {key}={current.get(key)!r} after configuration (expected {value!r}).")
+        self._check_stop(self._current_scope)
         self._configured = True
 
     def expected(self):
@@ -329,9 +339,23 @@ class AgyRuntime(runtime.WarmRuntimeState):
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             self.log(f"[agy update skipped] {type(exc).__name__}")
 
+    def _blocker(self, turn):
+        """Why nothing may be granted or prompted in ``turn`` now, or None."""
+        if self._policy_error:
+            return self._policy_error
+        if not self._configured:
+            return "the agy runtime is not configured yet"
+        if not self.is_alive():
+            return "the agy runtime is closed"
+        if (turn.should_stop and turn.should_stop()) or (turn.task_id and (
+                async_tasks.was_stopped(turn.task_id) or async_tasks.force_requested(turn.task_id))):
+            return STOPPING
+        return None
+
     def _request(self, method, params, request_id):
-        """Agent->client requests. Only permission requests are answered;
-        anything else gets an error reply (the caller sends -32601)."""
+        """Agent->client requests. Only permission requests are answered
+        (the reply is queued inside the turn's boundary); anything else gets
+        an error reply (the reader sends -32601)."""
         if method != "session/request_permission":
             self.log(f"[agy] unsupported client method {str(method)[:60]}")
             return None
@@ -346,20 +370,27 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 decision = policy.decide(self.facts(), call)
             except Exception as exc:
                 decision = policy.Decision(False, f"policy error ({type(exc).__name__})", *policy.describe(call))
-        allowed = decision.allow
+
+        def respond(allowed):
+            self.rpc.respond(request_id, {"outcome": {"outcome": "selected",
+                                                      "optionId": "allow" if allowed else "deny"}})
         if turn is None:
-            allowed = False
-            decision = policy.Decision(False, "no turn is running", decision.tool, decision.target)
+            allowed, why, ended = False, "no turn is running", False
+            respond(False)
         else:
-            was_terminal = turn.terminal
-            allowed = turn.answer(request_id, decision.allow)
-            if decision.allow and not allowed:
-                decision = policy.Decision(False, "the turn is stopping or already ended", decision.tool,
-                                           decision.target)
-            if not allowed and not was_terminal:
-                turn.denied(self, decision, request_id, trigger)
-            elif not allowed:
-                self.log(f"[denied] {decision.tool}: {decision.reason}")
+            fingerprint = json.dumps([call.get("toolCallId"), call.get("name"), call.get("title"),
+                                      call.get("rawInput")], sort_keys=True, default=str)
+            allowed, why, ended = turn.answer(request_id, fingerprint, decision.allow,
+                                              lambda: self._blocker(turn), respond)
+            if why == "duplicate":
+                self.log(f"[agy] repeated permission request {str(request_id)[:40]}: already answered")
+                return NO_REPLY
+        if why:
+            decision = policy.Decision(False, why, decision.tool, decision.target)
+        if ended and turn.state == "denied":
+            turn.denied(self, decision, request_id, trigger)
+        elif not allowed:
+            self.log(f"[denied] {decision.tool}: {decision.reason}")
         if isinstance(call.get("toolCallId"), str):
             self.decisions[call["toolCallId"]] = allowed
             if len(self.decisions) > 512:
@@ -367,7 +398,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
         self.sidecar(dict(kind="decision", request=request_id, tool=decision.tool, target=decision.target,
                           decision="allow" if allowed else "deny", reason=decision.reason, trigger=trigger,
                           toolCallId=call.get("toolCallId")))
-        return {"outcome": {"outcome": "selected", "optionId": "allow" if allowed else "deny"}}
+        return NO_REPLY
 
     # Stop and wait ------------------------------------------------------
 
@@ -376,12 +407,11 @@ class AgyRuntime(runtime.WarmRuntimeState):
         prompt future. Every outstanding prompt must settle within 3 s."""
         if turn.cancel_deadline is not None:
             return
-        turn.settle("stopping")
         turn.cancel_deadline = time.monotonic() + CANCEL_SETTLE
         self.log("[stop] session/cancel")
         self.sidecar(dict(kind="cancel", task=turn.task_id))
-        if self.rpc:
-            self.rpc.notify("session/cancel", {"sessionId": self.spec.session_id})
+        turn.settle("stopping", lambda: self.rpc and self.rpc.notify(
+            "session/cancel", {"sessionId": self.spec.session_id}))
 
     def _check_stop(self, turn):
         if self._policy_error:
@@ -450,9 +480,21 @@ class AgyRuntime(runtime.WarmRuntimeState):
 
     # Turns -------------------------------------------------------------
 
+    def _submit(self, turn, future, text, *, primary=False):
+        """Queue one prompt (inside the turn's boundary: Turn.admit)."""
+        self.rpc.request("session/prompt", {"sessionId": self.spec.session_id,
+                                            "prompt": [{"type": "text", "text": text}]}, future=future)
+        turn.outstanding.append(future)
+        if primary:
+            turn.tail = future
+        else:
+            turn.provisional = future
+
     def prompt(self, message, *, preamble=None):
         """One turn: write the send, follow the tail through accepted steers,
-        and return the tail's response. Raises TaskStopped on a stop."""
+        and return the tail's response. Raises TaskStopped on a stop. An
+        accepted steer that then fails makes the turn uncertain (its earlier
+        text is kept) rather than failing it."""
         turn = self._current_scope
         self._check_stop(turn)
         text = f"{preamble}\n\n{message}" if preamble else message
@@ -463,21 +505,25 @@ class AgyRuntime(runtime.WarmRuntimeState):
             self.log(f"=== AGY TURN START ({turn.kind}) ===")
             self._check_stop(turn)
             future = PromptFuture()
-            turn.tail = future
-            turn.outstanding.append(future)
-            self.rpc.request("session/prompt", {"sessionId": self.spec.session_id,
-                                                "prompt": [{"type": "text", "text": text}]}, future=future)
+            why = turn.admit(lambda: self._blocker(turn), lambda: self._submit(turn, future, text, primary=True))
+            if why == STOPPING or turn.state == "stopping":
+                raise TaskStopped("agy stopped before delivery")
+            if why:
+                raise CLIError(f"agy prompt not sent: {why}")
             self.sidecar(dict(kind="prompt", task=turn.task_id, role="send", id=future.request_id,
                               text=message, turn_kind=turn.kind))
+        failed = None
         try:
             while True:
                 tail = turn.tail
                 try:
                     reply = self._wait(tail, None)
-                except CLIError:
+                except CLIError as exc:
                     if turn.cancel_deadline is not None and tail.done():
                         raise TaskStopped("agy turn cancelled") from None
-                    raise
+                    if tail is future:
+                        raise  # the send itself: nothing was accepted on top of it
+                    failed, reply = exc, {}
                 with self._input_lock:
                     if turn.tail is not tail:
                         continue  # a steer was accepted meanwhile
@@ -493,18 +539,24 @@ class AgyRuntime(runtime.WarmRuntimeState):
                         if f.done() and not f.exception():
                             turn.add_usage(f.result().get("usage"))
                     turn.result_snapshot = reply
+                    turn.settle("failed" if failed else "done")  # no steer is admitted after this
                     break
         except BaseException:
             if turn.result_snapshot is None:
                 turn.settle("failed")
             raise
+        if failed is not None:
+            why = f"agy accepted a follow-up that then failed ({str(failed)[:200]})"
+            turn.uncertain = f"{turn.uncertain}; {why}" if turn.uncertain else why
+            self.log("=== AGY TURN FAILED AFTER A STEER ===")
+            self.sidecar(dict(kind="turn_end", task=turn.task_id, stopReason=None, state="uncertain"))
+            return reply
         turn.stop_reason = reply.get("stopReason")
         if turn.stop_reason == "cancelled" or turn.cancel_deadline is not None:
             self.log("=== AGY TURN STOPPED ===")
             raise TaskStopped("agy turn cancelled")
         if turn.stop_reason not in ("end_turn", None):
             turn.notes.append(f"agy stop reason: {turn.stop_reason}")
-        turn.settle("done")
         self.log(f"=== AGY TURN END ({turn.stop_reason}) ===")
         self.sidecar(dict(kind="turn_end", task=turn.task_id, stopReason=turn.stop_reason,
                           state=turn.state, usage=reply.get("usage")))
@@ -512,8 +564,9 @@ class AgyRuntime(runtime.WarmRuntimeState):
 
     def steer(self, message: str, *, join_hard_timeout=True, queued_ahead=()):
         """Write a follow-up into the running turn. Returns (task_id, note)
-        when accepted, (None, why) when not delivered; raises CLIError when
-        delivery is uncertain (the caller withdraws a queued send)."""
+        when accepted, (None, why) when positively not delivered; raises
+        CLIError when delivery is uncertain (the caller withdraws a queued
+        send). Admission is final only inside the turn's boundary."""
         with self._input_lock:
             turn = self._current_scope
             if (not turn or turn.kind != "send" or not turn.task_id or turn.tail is None
@@ -530,6 +583,9 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 return None, f"the running send has hard_timeout_seconds={turn.timeout}"
             if set(queued_ahead) - {turn.task_id}:
                 return None, "a send queued earlier for this pair has not run yet"
+            refusal = command_refusal(self.commands, message)
+            if refusal:
+                return None, refusal
             count = len(turn.chunks)
             turn.flush_text(self, count)
             boundary = count, self.lines(), datetime.utcnow()
@@ -540,28 +596,24 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 seen = turn.last_permission
                 turn.permission_seen.clear()
                 future = PromptFuture()
-                turn.provisional = future
                 try:
-                    self.rpc.request("session/prompt", {"sessionId": self.spec.session_id,
-                                                        "prompt": [{"type": "text", "text": message}]}, future=future)
+                    why = turn.admit(lambda: self._blocker(turn), lambda: self._submit(turn, future, message))
                 except CLIError:
-                    turn.provisional = None
                     return None, "the agy connection closed before delivery"
-                turn.outstanding.append(future)
+                if why:
+                    return None, ("agy is waiting for a permission answer and the turn ended on it" if attempt
+                                  else f"not delivered: {why}")
                 self.sidecar(dict(kind="prompt", task=turn.task_id, role="steer", id=future.request_id,
                                   text=message, attempt=attempt))
                 outcome, continuation = self._steer_outcome(turn, prev, future, deadline)
-                if outcome == "pending" and attempt == 0:
-                    # Retry once, only after our handler granted the open request.
-                    answer = turn.last_permission
-                    while (answer is None or answer == seen) and time.monotonic() < deadline:
-                        turn.permission_seen.wait(.02)
-                        answer = turn.last_permission
-                    if answer is not None and answer != seen and answer[1] and not turn.terminal \
-                            and time.monotonic() < deadline:
-                        continue
-                    outcome = "rejected"
                 turn.provisional = None
+                if outcome == "pending" and attempt == 0 and self._granted_since(turn, seen, deadline):
+                    continue  # retry once, after our grant was queued ahead of it
+                if outcome in ("pending", "rejected"):
+                    self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome="rejected"))
+                    return None, ("agy is waiting for a permission answer and the turn ended on it"
+                                  if outcome == "pending" else "agy refused the follow-up before delivery")
+                self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome=outcome))
                 if outcome == "accepted":
                     turn.tail = future
                     try:
@@ -573,30 +625,36 @@ class AgyRuntime(runtime.WarmRuntimeState):
                         return turn.task_id, ("Follow-up arrived after the agy turn finished; it runs as a "
                                               "continuation of the same task")
                     return turn.task_id, "Follow-up written to the running agy turn"
-                if outcome == "rejected" or outcome == "pending":
-                    return None, ("agy is waiting for a permission answer and the turn ended on it"
-                                  if outcome == "pending" or attempt else "agy refused the follow-up")
                 turn.uncertain = "Steer delivery uncertain"
                 self.log("[steer] delivery uncertain")
                 raise CLIError("agy steer delivery uncertain. Check pair_poll before resending.")
-            return None, "agy refused the follow-up"
+            return None, "agy refused the follow-up before delivery"
+
+    @staticmethod
+    def _granted_since(turn, seen, deadline):
+        """Our handler queued an allow after ``seen`` (before the deadline)."""
+        answer = turn.last_permission
+        while (answer is None or answer == seen) and time.monotonic() < deadline:
+            turn.permission_seen.wait(.02)
+            answer = turn.last_permission
+        return answer is not None and answer != seen and answer[1] and time.monotonic() < deadline
 
     def _steer_outcome(self, turn, prev, future, deadline):
-        """("accepted" | "rejected" | "pending" | "uncertain", continuation)."""
+        """("accepted" | "rejected" | "pending" | "uncertain", continuation).
+        Rejected only on positive evidence that agy never got the prompt (a
+        write that failed before the closing brace) or refused it before
+        acceptance (-32603 permission pending). Any other error after the
+        write, a closed connection after it, or the deadline: uncertain."""
         finished_before = None
         while True:
             if future.done() and future.exception() is not None:
-                exc = future.exception()
-                if isinstance(exc, PermissionPending):
+                if isinstance(future.exception(), PermissionPending):
                     turn.outstanding.remove(future)
                     return "pending", False
-                if future.delivery_possible and (self.rpc.closed or exc.args and "exited" in str(exc)):
-                    return "uncertain", False
                 if not future.delivery_possible:
                     turn.outstanding.remove(future)
                     return "rejected", False
-                turn.outstanding.remove(future)
-                return "rejected", False
+                return "uncertain", False
             if future.written.is_set():
                 if finished_before is None:
                     finished_before = prev.done()
@@ -607,9 +665,13 @@ class AgyRuntime(runtime.WarmRuntimeState):
                         continue
                     return "accepted", bool(finished_before)
             if self.rpc.closed:
-                return ("uncertain" if future.delivery_possible else "rejected"), False
+                # delivery_possible is only set while open, under the RPC lock.
+                if future.delivery_possible:
+                    return "uncertain", False
+                turn.outstanding.remove(future)
+                return "rejected", False
             if time.monotonic() >= deadline:
-                return ("uncertain" if future.delivery_possible else "uncertain"), False
+                return "uncertain", False  # still queued: it may yet be written
             time.sleep(.005)
 
     # Preamble ----------------------------------------------------------
@@ -635,6 +697,28 @@ class AgyRuntime(runtime.WarmRuntimeState):
             path.write_text(hashlib.sha256(text.encode()).hexdigest(), encoding="utf-8")
         except OSError:
             pass
+
+
+# Commands agy advertised in probes; the live list (available_commands_update)
+# replaces it once a runtime has started.
+KNOWN_COMMANDS = frozenset("goal compact schedule browser plan grill-me usage teamwork swarm learn boost".split())
+
+
+def leading_command(commands, message) -> str | None:
+    """The agy slash command ``message`` starts with, or None."""
+    match = re.match(r"\s*/([\w-]+)", message or "")
+    return match[1] if match and match[1] in (commands or KNOWN_COMMANDS) else None
+
+
+def command_refusal(commands, message) -> str | None:
+    """Why ``message`` can't be sent (an agy slash command other than
+    /compact, which agy pairs don't run in v1), or None. Every prompt entry
+    point checks it: send, steer and queue promotion."""
+    name = leading_command(commands, message)
+    if name and name != "compact":
+        return (f"/{name} is an agy slash command, which agy pairs don't run in v1. "
+                "Rephrase without the leading slash.")
+    return None
 
 
 def preamble_text(spec, level: str, profile: str | None) -> str:

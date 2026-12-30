@@ -2,8 +2,9 @@
 
 Copied from codex_appserver_process (not shared, by design): a hidden child
 in a Windows job object with KILL_ON_JOB_CLOSE, or a POSIX process group.
-The graceful close is stdin EOF (agy exits within 0.2 s and kills its
-command tree); the job / killpg is the backstop.
+The graceful close is stdin EOF, sent by the connection's writer thread
+(agy exits within 0.2 s and kills its command tree); the job / killpg is
+the backstop once the grace period is over.
 """
 from __future__ import annotations
 
@@ -78,6 +79,7 @@ class AgyProcess:
         self.sandboxed = level in ("read-only", "plan", "workspace")
         args = [*agy_command(), "acp", "--disable-telemetry", *LEVEL_FLAGS[level]]
         self.job = None
+        self.stdin_owned = False  # set when a connection's writer owns stdin
         try:
             self.proc = subprocess.Popen(args, **hidden_process_kwargs(dict(
                 cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -93,12 +95,10 @@ class AgyProcess:
                 raise
 
     def close(self, grace: float = 0.0):
-        """Stdin EOF first when ``grace`` is set, then the tree kill."""
+        """Wait up to ``grace`` for the exit the writer's stdin EOF asks for,
+        then kill the owned tree. Never closes stdin while a writer owns it:
+        that close can wait forever behind a write blocked on a full pipe."""
         if grace and self.proc.poll() is None:
-            try:
-                self.proc.stdin.close()
-            except (OSError, ValueError):
-                pass
             try:
                 self.proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
@@ -113,7 +113,8 @@ class AgyProcess:
         elif self.proc.poll() is None:
             self.proc.kill()
         self.proc.wait(timeout=10)
-        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+        pipes = (self.proc.stdout, self.proc.stderr) if self.stdin_owned else             (self.proc.stdin, self.proc.stdout, self.proc.stderr)
+        for pipe in pipes:
             try:
                 pipe.close()
             except (OSError, ValueError):

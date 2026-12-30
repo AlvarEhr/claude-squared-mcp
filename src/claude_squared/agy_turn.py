@@ -7,6 +7,12 @@ Every prompt id stays outstanding until its response arrives or the
 connection closes. ``state`` is sticky once terminal: ``stopping``,
 ``denied``, ``done`` or ``failed``; after it is set no request is granted
 and no new prompt is written.
+
+``lock`` is the one boundary: every prompt admission (``admit``), every
+permission answer (``answer``) and every terminal transition (``settle``)
+runs under it, and the RPC submission (queueing the prompt or the reply
+for the writer) happens inside it. So a grant or a prompt is either queued
+before a terminal state is set, or not at all.
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ from claude_squared import runtime
 from claude_squared.models import PermissionDenial, SendResult
 
 OUTPUT_CAP = 64 * 1024
+STOPPING = "the task is being stopped"
 
 
 def normalise_output(raw) -> dict:
@@ -66,7 +73,7 @@ class Turn:
     provisional: Future | None = None
     cancel_deadline: float | None = None
     last_permission: tuple | None = None        # (request id, allowed)
-    answered: dict = field(default_factory=dict)  # request id -> allowed
+    answered: dict = field(default_factory=dict)  # request id -> (fingerprint, allowed)
     permission_seen: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     context: tuple[int, int] | None = None
@@ -100,28 +107,50 @@ class Turn:
     def terminal(self) -> bool:
         return self.state is not None
 
-    def settle(self, state: str) -> bool:
-        """Set the sticky terminal state once; False if one was already set."""
+    def settle(self, state: str, then: Callable[[], None] | None = None) -> bool:
+        """Set the sticky terminal state once (False if one was already set);
+        ``then`` runs inside the boundary either way (cancel's write)."""
         with self.lock:
-            if self.state is not None:
-                return False
-            self.state = state
-            return True
+            first = self.state is None
+            if first:
+                self.state = state
+            if then is not None:
+                then()
+            return first
 
-    def answer(self, request_id, allowed: bool) -> bool:
-        """Record our answer to a permission request, exactly once. A grant
-        is refused (returns False) once the turn is terminal."""
+    def admit(self, blocker: Callable[[], str | None], submit: Callable[[], None]) -> str | None:
+        """Admit one prompt: refused (the reason) once terminal or while
+        ``blocker`` names a reason; otherwise ``submit`` queues it."""
         with self.lock:
-            if request_id in self.answered:
-                return self.answered[request_id]
-            if allowed and self.state is not None:
-                allowed = False
-            if not allowed and self.state is None:
-                self.state = "denied"
-            self.answered[request_id] = allowed
+            why = self.state and f"the turn is {self.state}" or blocker()
+            if why:
+                return why
+            submit()
+            return None
+
+    def answer(self, request_id, fingerprint, allow: bool, blocker: Callable[[], str | None],
+               respond: Callable[[bool], None]):
+        """Answer a permission request exactly once, queueing the reply
+        inside the boundary. Returns (allowed, why, ended): why is
+        "duplicate" for an identical repeat (no second reply), the blocker's
+        reason, a conflicting reuse of the id, or None; ``ended`` when this
+        refusal made the turn terminal (``stopping`` for a stop, else
+        ``denied``)."""
+        with self.lock:
+            prior = self.answered.get(request_id)
+            if prior is not None and prior[0] == fingerprint:
+                return prior[1], "duplicate", False
+            why = ("agy reused a permission request id for another call" if prior is not None
+                   else self.state and f"the turn is {self.state}" or blocker())
+            allowed = allow and not why
+            ended = not allowed and self.state is None
+            if ended:
+                self.state = "stopping" if why == STOPPING else "denied"
+            self.answered[request_id] = (fingerprint, allowed)
+            respond(allowed)
             self.last_permission = (request_id, allowed)
         self.permission_seen.set()
-        return allowed
+        return allowed, why, ended
 
     # Text --------------------------------------------------------------
 
