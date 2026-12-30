@@ -405,12 +405,20 @@ class AntigravityAdapter(PairAdapter):
 
     def transcript(self, spec, last_n):
         turns, current, tools = [], None, []
-        for record in self._sidecar(spec):
+        records = list(self._sidecar(spec))
+        # A steer's disposition is recorded after its prompt (by request id).
+        fate = {r.get("id"): r.get("outcome") for r in records if r.get("kind") == "steer"}
+        marks = {"rejected": "[follow-up not delivered] ", "uncertain": "[follow-up delivery uncertain] "}
+        for record in records:
             kind = record.get("kind")
             stamp = datetime.utcfromtimestamp(record["t"]).isoformat() + "Z" if record.get("t") else None
             if kind == "prompt":
+                outcome = fate.get(record.get("id")) if record.get("role") == "steer" else None
+                if outcome == "retried":
+                    continue  # the same text follows as the retry
                 current = None
-                turns.append(dict(role="user", content=record.get("text") or "", timestamp=stamp))
+                turns.append(dict(role="user", content=marks.get(outcome, "") + (record.get("text") or ""),
+                                  timestamp=stamp))
             elif kind == "update":
                 update = record.get("update") or {}
                 what = update.get("sessionUpdate")

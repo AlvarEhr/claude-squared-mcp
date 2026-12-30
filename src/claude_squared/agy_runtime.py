@@ -26,7 +26,7 @@ import uuid
 from claude_squared import activity, agy_permissions as policy, agy_writer, async_tasks, runtime
 from claude_squared.agy_process import AgyProcess
 from claude_squared.agy_rpc import NO_REPLY, AgyConnection, PermissionPending, PromptFuture
-from claude_squared.agy_turn import STOPPING, Turn
+from claude_squared.agy_turn import STOPPING, Turn, bound
 from claude_squared.errors import CLIError, CommandTimeout, TaskStopped
 from claude_squared.models import ContextStatus
 from claude_squared.registry import logs_dir
@@ -327,10 +327,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
             if type(used) is int and type(size) is int and 0 <= used <= size and size:
                 self.note_context(used, size)
             return
-        record = dict(update)
-        out = record.get("rawOutput")
-        if isinstance(out, (dict, str)) and len(json.dumps(out, default=str)) > 64 * 1024:
-            record["rawOutput"] = {"truncated": True, "chars": len(json.dumps(out, default=str))}
+        record = {k: bound(v) if k in ("rawInput", "rawOutput", "content") else v for k, v in update.items()}
         self.sidecar(dict(kind="update", task=turn.task_id if turn else None, update=record))
         if turn is None:
             return
@@ -608,6 +605,7 @@ class AgyRuntime(runtime.WarmRuntimeState):
                 outcome, continuation = self._steer_outcome(turn, prev, future, deadline)
                 turn.provisional = None
                 if outcome == "pending" and attempt == 0 and self._granted_since(turn, seen, deadline):
+                    self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome="retried"))
                     continue  # retry once, after our grant was queued ahead of it
                 if outcome in ("pending", "rejected"):
                     self.sidecar(dict(kind="steer", task=turn.task_id, id=future.request_id, outcome="rejected"))

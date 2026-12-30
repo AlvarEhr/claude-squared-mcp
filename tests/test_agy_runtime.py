@@ -645,6 +645,56 @@ class Regressions(Wire):
         self.assertIn("FIRST", result.response)
 
 
+class Visibility(Wire):
+    def tool(self, kind, key, **body):
+        self.update({"sessionUpdate": kind, "toolCallId": key, **body})
+
+    def test_flags_from_later_updates_once_per_call(self):  # finding 13
+        self.worker()
+        for key in ("k1", "k2"):  # two commands whose BypassSandbox arrives on an update
+            self.tool("tool_call", key, status="pending")
+            self.tool("tool_call_update", key, name="run_command", rawInput={"CommandLine": "dir", "BypassSandbox": True})
+            self.tool("tool_call_update", key, rawInput={"CommandLine": "dir", "BypassSandbox": True}, status="completed")
+        outside = str(Path(HOME.name) / "elsewhere" / "x.txt")
+        self.tool("tool_call", "k3", status="pending")  # an edit named and placed only later
+        self.tool("tool_call_update", "k3", name="write_file", rawInput={"Path": outside, "Content": "x"},
+                  locations=[{"path": outside}], status="completed")
+        self.until(lambda: self.turn.tools.get("k3", {}).get("_done"))
+        self.reply(1)
+        self.until(lambda: self.done)
+        note = next(n for n in self.done["result"].notes if n.startswith("flagged:"))
+        self.assertEqual(note.count("BypassSandbox"), 2)
+        self.assertEqual(note.count("outside the workspace"), 1)
+        self.assertIn("no permission request reached claude-squared, completed", note)
+        self.assertFalse(any("auto approved" in n for n in self.done["result"].notes))
+
+    def test_sidecar_and_tool_detail_bounded(self):  # finding 18
+        self.worker()
+        big = ["y" * 1000] * 100
+        self.update({"sessionUpdate": "tool_call", "toolCallId": "b1", "name": "run_command", "status": "pending",
+                     "rawInput": {"CommandLine": "dir"}})
+        self.update({"sessionUpdate": "tool_call_update", "toolCallId": "b1", "status": "completed",
+                     "rawOutput": big, "content": [{"type": "content", "content": {"type": "text", "text": "z" * 90000}}]})
+        self.until(lambda: self.turn.tools.get("b1", {}).get("_done"))
+        sidecar = self.rt.log_dir / "agy" / f"{self.rt.spec.session_id}.updates.jsonl"
+        last = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()
+                if '"b1"' in line][-1]["update"]
+        self.assertTrue(last["rawOutput"]["truncated"] and last["content"]["truncated"])
+        detail = json.loads((self.rt.log_dir / "agy-tool-items" / f"{self.turn.tags['b1']}.json").read_text("utf-8"))
+        self.assertTrue(detail["item"]["rawOutput"]["truncated"] and detail["item"]["content"]["truncated"])
+
+    def test_transcript_marks_an_undelivered_steer(self):  # finding 18
+        self.worker()
+        thread, box = self.steer_async()
+        self.until(lambda: self.prompts("STEER"))
+        self.error(self.prompts("STEER")[0]["id"])
+        self.ask("p1", inside=False)  # denied: the steer is not retried
+        thread.join(3)
+        self.assertIsNone(box["result"][0])
+        users = [t["content"] for t in AG.AntigravityAdapter().transcript(self.rt.spec, 0) if t["role"] == "user"]
+        self.assertEqual(users, ["send", "[follow-up not delivered] STEER"])
+
+
 class Permutations(Wire):
     """Steer write (W), -32603 on it (E), our answer to an open permission
     request (A allow / D deny), predecessor completion (P), with a cancel

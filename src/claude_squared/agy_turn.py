@@ -49,6 +49,15 @@ def normalise_output(raw) -> dict:
     return {"text": json.dumps(raw, ensure_ascii=False, default=str)}
 
 
+def bound(value, cap: int = OUTPUT_CAP):
+    """``value`` if its JSON form fits ``cap``, else a truncation marker
+    with a preview: every retained copy of tool input or output is bounded."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    if len(text) <= cap:
+        return value
+    return {"truncated": True, "chars": len(text), "preview": text[:2000]}
+
+
 def _cap(text: str) -> str:
     if len(text) <= OUTPUT_CAP:
         return text
@@ -215,27 +224,29 @@ class Turn:
             if name in update:
                 record[name] = update[name]
         status = record.get("status")
-        if key not in self.tags:
+        first = key not in self.tags
+        if first:
             if self.chunks and self.chunks[-1][0] == self.segment:
                 self.flush_text(rt)
                 self.segment += 1
-            tag = rt.counter.next_id_for(key, str(record.get("name") or "?"))
-            self.tags[key] = tag
-            name, target = policy.describe(record)
-            outside, unsandboxed = policy.flags(rt.facts(), record)
-            marks = ("[outside] " if outside else "") + ("[unsandboxed] " if unsandboxed else "")
-            if outside or unsandboxed:
-                self.flags.append(f"{name} {target or ''}".strip() + (" outside the workspace" if outside else "")
-                                  + (" with BypassSandbox" if unsandboxed else ""))
-            rt.log(f"[{tag}] [tool_use] {marks}{name}({runtime._log_preview(target or record.get('title') or '', 300)})")
-        elif record.get("rawInput") and not record.get("_flagged"):
-            # BypassSandbox can first appear on an update.
-            _, unsandboxed = policy.flags(rt.facts(), record)
-            if unsandboxed and not any("BypassSandbox" in f for f in self.flags):
-                record["_flagged"] = True
-                name, target = policy.describe(record)
-                self.flags.append(f"{name} {target or ''} with BypassSandbox".strip())
-                rt.log(f"[{self.tags[key]}] [unsandboxed] {name}")
+            self.tags[key] = rt.counter.next_id_for(key, str(record.get("name") or "?"))
+        new = []
+        if first or any(k in update for k in ("name", "rawInput", "args", "locations", "content")):
+            # Name, target or BypassSandbox can first appear on an update:
+            # recomputed each time, noted once per call and flag type.
+            done = record.setdefault("_flags", set())
+            for kind, hit in zip(("outside", "unsandboxed"), policy.flags(rt.facts(), record)):
+                if hit and kind not in done:
+                    done.add(kind)
+                    new.append(kind)
+                    self.flags.append((key, kind))
+        name, target = policy.describe(record)
+        marks = "".join(f"[{kind}] " for kind in new)
+        if first:
+            rt.log(f"[{self.tags[key]}] [tool_use] {marks}{name}"
+                   f"({runtime._log_preview(target or record.get('title') or '', 300)})")
+        elif new:
+            rt.log(f"[{self.tags[key]}] {marks}{name}({runtime._log_preview(target or '', 300)})")
         if status in ("completed", "failed") and not record.get("_done"):
             record["_done"] = True
             out = normalise_output(record.get("rawOutput"))
@@ -243,14 +254,31 @@ class Turn:
             err = "" if status == "completed" else (" denied" if ours is False else " failed")
             code = f"exit {out['exit_code']}: " if "exit_code" in out else ""
             rt.log(f"[{self.tags[key]}] [tool_result{err}] {code}{runtime._log_preview(out['text'], 300)}")
-            rt.save_tool(self.tags[key], self.run_id, {**{k: v for k, v in record.items() if not k.startswith("_")},
-                                                       "output": _cap(out["text"]), "exit_code": out.get("exit_code"),
+            kept = {k: bound(v) if k in ("rawInput", "rawOutput", "content") else v
+                    for k, v in record.items() if not k.startswith("_")}
+            rt.save_tool(self.tags[key], self.run_id, {**kept, "output": _cap(out["text"]), "exit_code": out.get("exit_code"),
                                                        "decision": None if ours is None else ("allow" if ours else "deny")})
             if self.on_event:
                 try:
                     self.on_event({"type": "item.completed", "item": {"type": "tool", "name": record.get("name")}})
                 except Exception:
                     pass
+
+    def flag_text(self, rt, key, kind) -> str:
+        """One flagged action with what became of it: approved here, by agy
+        itself (no request reached us), denied, failed, or only observed."""
+        from claude_squared import agy_permissions as policy
+        record = self.tools.get(key, {})
+        name, target = policy.describe(record)
+        what = f"{name} {target or ''}".strip() + (" outside the workspace" if kind == "outside" else
+                                                   " with BypassSandbox")
+        ours, status = rt.decision_for(key), record.get("status")
+        if ours is False:
+            fate = "denied by claude-squared"
+        else:
+            fate = "approved by claude-squared" if ours else "no permission request reached claude-squared"
+            fate += {"completed": ", completed", "failed": ", failed"}.get(status, ", not seen to finish")
+        return f"{what} ({fate})"
 
     def denied(self, rt, decision, request_id, trigger: str | None):
         rt.log(f"[denied] {decision.tool}({runtime._log_preview(decision.target or '', 200)}): {decision.reason}"
@@ -294,7 +322,7 @@ class Turn:
                 ("inputTokens", "in"), ("cachedReadTokens", "cached"), ("outputTokens", "out"),
                 ("thoughtTokens", "thinking"))))
         if self.flags:
-            notes.append("agy auto approved, flagged: " + "; ".join(self.flags[:10]))
+            notes.append("flagged: " + "; ".join(self.flag_text(rt, key, kind) for key, kind in self.flags[:10]))
         if self.unattributed:
             notes.append(f"{len(self.unattributed)} image(s) of unknown origin appeared in the conversation "
                          "folder (perhaps from an earlier stopped turn): "
