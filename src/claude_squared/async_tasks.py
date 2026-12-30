@@ -25,7 +25,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from filelock import FileLock, Timeout as FileLockTimeout
 
@@ -188,6 +188,10 @@ APPSERVER_ORPHAN = (ORPHAN_ERROR_PREFIX + "the app-server lost its MCP owner. Ch
               "Conversation intact. Check pair_transcript and any partial file changes, then resend.")
 
 
+WARM_ORPHAN = (ORPHAN_ERROR_PREFIX + "the pair's runtime died with its MCP owner. Conversation intact. "
+               "Check pair_transcript and any partial file changes, then resend.")
+
+
 def _orphan_message(state: AsyncTaskState) -> str:
     from claude_squared import registry
     if state.queued:
@@ -196,6 +200,8 @@ def _orphan_message(state: AsyncTaskState) -> str:
         return NOT_DELIVERED_MESSAGE
     if getattr(state, "codex_runtime", "exec") == "appserver":
         return APPSERVER_ORPHAN
+    if getattr(state, "execution", None) == "warm":
+        return WARM_ORPHAN
     try:
         backend = registry.get_pair(state.pair_name).backend
     except Exception:
@@ -535,6 +541,20 @@ def force_requested(task_id: str | None) -> bool:
         return False
 
 
+# A warm runtime's SendResult.terminal_reason for a turn that failed or whose
+# completion is uncertain: the task fails, keeping the result (any final
+# reply) for its readers.
+TERMINAL_FAILURE_REASONS = ("appserver_failed", "appserver_uncertain", "runtime_failed", "runtime_uncertain")
+
+
+def runs_in_warm_runtime(state: Any) -> bool:
+    """The task's turn runs in a warm runtime that polls its .cancel file and
+    takes a force request: the Codex app-server, or another backend's
+    (``AsyncTaskState.execution == "warm"``)."""
+    return (getattr(state, "codex_runtime", None) == "appserver"
+            or getattr(state, "execution", None) == "warm")
+
+
 def request_task_stop(task_id: str, *, force: bool = False) -> bool:
     """Request cancellation of exactly one task, including in another process."""
     with _states_guard:
@@ -552,7 +572,7 @@ def request_task_stop(task_id: str, *, force: bool = False) -> bool:
         if current.owner_pid == os.getpid():
             mark_task_stopped(task_id)  # local cancellation survives write failure
         # Old owners only test for existence. Never downgrade a force request.
-        if getattr(current, "codex_runtime", "exec") == "appserver" and (force or force_requested(task_id)):
+        if runs_in_warm_runtime(current) and (force or force_requested(task_id)):
             _publish_cancel(task_id, "force")
         else:
             _publish_cancel(task_id, "stop requested")
@@ -580,7 +600,7 @@ def raise_if_stopped(task_id: str | None) -> None:
         raise TaskStopped("stopped before backend execution")
 
 
-def mark_task_executing(task_id: str | None, *, appserver: bool = False) -> None:
+def mark_task_executing(task_id: str | None, *, appserver: bool = False, warm: bool = False) -> None:
     """Called under the pair lock immediately before invoking the backend.
 
     pair_queue edits and cancels a queued send under the same control lock,
@@ -607,6 +627,8 @@ def mark_task_executing(task_id: str | None, *, appserver: bool = False) -> None
             state.queued = False
             if appserver:
                 state.codex_runtime = "appserver"
+            elif warm:
+                state.execution = "warm"
             state.execution_started_at = datetime.utcnow()
             _save(state)
 
@@ -1017,12 +1039,14 @@ def start_task(pair_name: str, message: str,
             if _was_stopped(task_id):
                 state.status = "stopped"
                 state.error = stop_error(state)
-            elif (getattr(state, "codex_runtime", None) == "appserver" and isinstance(result, SendResult)
-                  and result.terminal_reason in ("appserver_failed", "appserver_uncertain")):
+            elif (runs_in_warm_runtime(state) and isinstance(result, SendResult)
+                  and result.terminal_reason in TERMINAL_FAILURE_REASONS):
                 # Preserve the actual answer, including a final reply that
                 # raced a dropped steer. Waiters must see a failed task.
                 state.status = "failed"
-                state.error = result.safety_signal or "app-server completion uncertain"
+                state.error = result.safety_signal or (
+                    "app-server completion uncertain" if getattr(state, "codex_runtime", None) == "appserver"
+                    else "runtime completion uncertain")
             else:
                 state.status = "done"
         except Exception as e:
@@ -1418,7 +1442,8 @@ def _sweep_running_tasks(predicate: Callable[[dict], bool], message: str) -> Non
                 # v0.18.0: a send still queued never ran — say so, never "may
                 # have completed" (Incident 2026-10-04).
                 data["error"] = (NOT_DELIVERED_MESSAGE if data.get("queued") else
-                                 APPSERVER_ORPHAN if data.get("codex_runtime") == "appserver" else message)
+                                 APPSERVER_ORPHAN if data.get("codex_runtime") == "appserver" else
+                                 WARM_ORPHAN if data.get("execution") == "warm" else message)
                 data["finished_at"] = now_iso
                 tmp = p.with_suffix(".tmp")
                 with open(tmp, "w", encoding="utf-8") as f:

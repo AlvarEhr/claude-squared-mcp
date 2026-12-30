@@ -31,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from claude_squared.adapters.base import PairAdapter
+from claude_squared.adapters.base import BackendCapabilities, PairAdapter
 from claude_squared import codex_plan, connectors
 from claude_squared.adapters.appserver import AppServerClient, error_kind
 from claude_squared.codex_models import (
@@ -2507,6 +2507,18 @@ class HandoffSize:
 
 class CodexAdapter(PairAdapter):
     backend_name = "codex"
+    label = "Codex"
+    # codex exec: one process per turn (no steer or soft stop), detached
+    # turns survive their server (async_tasks recovery), no slash commands.
+    capabilities = BackendCapabilities(
+        fork=True, rewind=True, handoff_target=True, connectors=True,
+        native_context=True, shutdown_survival=True)
+
+    @classmethod
+    def prepare_exclusive_writer(cls, spec: PairSpec, should_stop=None, timeout=None) -> None:
+        # An app-server runtime in another MCP process may hold the thread.
+        from claude_squared.codex_appserver import prepare_external_writer
+        prepare_external_writer(spec, should_stop, timeout)
 
     # ---- public surface ------------------------------------------------
 

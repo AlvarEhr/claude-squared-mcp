@@ -60,10 +60,14 @@ def fake_runtime(scope=None, pending=(), active_ago=3600, exits=True):
         proc.closed = True
         return proc
     then = datetime.utcnow() - timedelta(seconds=active_ago)
-    return SimpleNamespace(_current_scope=scope, pending_work=lambda: list(pending),
-                           _input_lock=threading.Lock(), last_activity=then,
-                           _last_log_activity_at=then, close_stdin=Mock(side_effect=close_stdin),
-                           proc=proc, _reader_thread=None)
+    return FakeRuntime(_current_scope=scope, pending_work=lambda: list(pending),
+                       _input_lock=threading.Lock(), last_activity=then,
+                       _last_log_activity_at=then, close_stdin=Mock(side_effect=close_stdin),
+                       proc=proc, _reader_thread=None)
+
+
+class FakeRuntime(SimpleNamespace, RT.WarmRuntimeState):
+    """The private turn state plus the runtime.WarmRuntime properties over it."""
 
 
 class Base(unittest.TestCase):
@@ -296,7 +300,7 @@ class IdleGateTests(Base):
             self.assertEqual(U._completion_reasons(), [])
 
     def test_failing_probe_counts_as_busy(self):
-        self.registry._runtimes["p"] = SimpleNamespace(_current_scope=None, pending_work=Mock(
+        self.registry._runtimes["p"] = FakeRuntime(_current_scope=None, pending_work=Mock(
             side_effect=RuntimeError("x")), _input_lock=threading.Lock())
         self.assertBusy("idle check failed")
 

@@ -42,6 +42,18 @@ class BillingError(PairError):
     key itself."""
 
 
+class UnsupportedForBackend(PairError):
+    """A tool or option the pair's backend does not support (backend seam,
+    release 1 of the Antigravity design). Raised instead of letting a third
+    backend fall into a Claude or Codex path; the message names the tool, the
+    backend and, when known, the pair and why."""
+
+    def __init__(self, tool: str, backend: str, name: str | None = None, why: str | None = None):
+        where = f"{backend} pair '{name}'" if name else f"the {backend} backend"
+        super().__init__(f"{tool} is not available for {where}" + (f": {why}" if why else "."))
+        self.tool, self.backend, self.name = tool, backend, name
+
+
 class PairNotFound(PairError):
     def __init__(self, name: str):
         super().__init__(
@@ -70,6 +82,10 @@ class SessionMissing(PairError):
                     f"under {where or '~/.codex/sessions'} nor where Codex's state database records it. "
                     f"The thread may have been deleted (codex delete, or in the Codex app).")
             sid = "thread id"
+        elif backend != "claude":
+            body = (f"Pair '{name}' references {backend} conversation '{session_id}' but it was not found"
+                    + (f" under {where}." if where else "."))
+            sid = "conversation id"
         else:
             body = (f"Pair '{name}' references session '{session_id}' but its transcript was not found "
                     f"under {where or '~/.claude/projects/'}. The session may have been deleted manually.")

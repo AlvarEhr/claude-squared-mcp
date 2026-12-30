@@ -401,9 +401,12 @@ def _dead_owner_exit(data, now) -> int | None:
     elif _backend(str(data.get("pair_name") or "")) == "codex":
         how = ("A codex turn from before v0.16 dies with its MCP server; the thread is intact — "
                "pair_send resumes it.")
-    else:
+    elif _backend(str(data.get("pair_name") or "")) == "claude":
         how = ("The pair's claude process usually runs the turn to completion anyway — check "
                "pair_poll / pair_transcript / git, then pair_send to resume.")
+    else:
+        how = ("The turn died with its MCP server; the conversation is intact — check partial "
+               "work, then pair_send to resume.")
     print(f"orphaned: owner MCP server (pid {owner}) is no longer alive; the task was running "
           f"but its supervisor died mid-turn. {how}", file=sys.stderr)
     return 4

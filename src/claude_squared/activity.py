@@ -411,9 +411,12 @@ def _av_dead_owner_state(data, pid):
     elif d.get("backend") == "codex":
         why = ("owner MCP process (PID %d) died — the codex turn may continue detached "
                "(see its task's state)" % pid)
-    else:
+    elif d.get("backend") in (None, "claude"):
         why = ("owner MCP process (PID %d) died — the pair's claude process may have finished "
                "this unobserved; check pair_transcript" % pid)
+    else:
+        why = ("owner MCP process (PID %d) died — the turn died with it; the conversation is "
+               "intact, check partial work, then resend" % pid)
     lost = d.setdefault("background_lost", [])
     for b in d.get("background") or []:
         rec = dict(b)
@@ -441,7 +444,10 @@ _AV_COMPACT_MARGIN = 30000
 
 
 def compaction_point(window, backend="claude", auto_compact_token_limit=None):
-    """Estimated context size at which the CLI auto-compacts, or None."""
+    """Estimated context size at which the CLI auto-compacts, or None (also
+    for a backend with no estimate here: no alert rather than Claude's)."""
+    if backend not in ("claude", "codex"):
+        return None
     if backend == "codex":
         if not isinstance(window, int) or window <= 0:
             return None
@@ -1636,8 +1642,9 @@ class ActivityWriter:
                 # The session/thread measured: after pair_clear rotates it,
                 # readers that know the pair's current id skip this figure.
                 self._state["context"]["session_id"] = str(session_id)
-            if self.backend == "codex":
-                self._state["context"].update(backend="codex", auto_compact_token_limit=auto_compact_token_limit)
+            if self.backend != "claude":
+                self._state["context"].update(backend=self.backend,
+                                              auto_compact_token_limit=auto_compact_token_limit)
             self._mark(_LAZY)
         _poke()
 
@@ -1653,8 +1660,8 @@ class ActivityWriter:
             return
         rec = {"tokens": int(tokens), "model_key": model_key, "model": model,
                "source": source, "at": _av_iso(_av_now())}
-        if self.backend == "codex":
-            rec.update(backend="codex", auto_compact_token_limit=auto_compact_token_limit)
+        if self.backend != "claude":
+            rec.update(backend=self.backend, auto_compact_token_limit=auto_compact_token_limit)
         with self._lock:
             # v0.16.1: the first turn of a runtime notes its live context
             # against a GUESSED window before the result reports the real one;

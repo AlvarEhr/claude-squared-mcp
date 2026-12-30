@@ -274,17 +274,15 @@ def add_busy_probe(name: str, probe: Callable[[], list[str]]) -> None:
 
 def _runtime_busy(name: str, rt: Any, quiet: float) -> list[str]:
     out = []
-    scope = rt._current_scope
-    if scope is not None and scope.result_snapshot is None:
-        out.append(f"{name}: turn open")
-    elif scope is not None:
-        out.append(f"{name}: turn closing")
+    phase = rt.turn_phase  # runtime.WarmRuntime
+    if phase is not None:
+        out.append(f"{name}: turn {phase}")
     for item in rt.pending_work():
         out.append(f"{name}: {item.get('kind') or 'background'} pending")
-    if rt._input_lock.locked():
+    if rt.input_in_use:
         out.append(f"{name}: input in use")
     if quiet > 0:
-        stamps = [t for t in (getattr(rt, "last_activity", None), getattr(rt, "_last_log_activity_at", None))
+        stamps = [t for t in (getattr(rt, "last_activity", None), getattr(rt, "last_log_activity_at", None))
                   if isinstance(t, datetime)]
         if stamps and datetime.utcnow() - max(stamps) < timedelta(seconds=quiet):
             out.append(f"{name}: active {(datetime.utcnow() - max(stamps)).total_seconds():.0f}s ago")

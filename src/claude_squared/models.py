@@ -13,13 +13,28 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 
-Backend = Literal["claude", "codex"]
-BACKENDS: tuple[str, ...] = ("claude", "codex")
+# Backend ids a registry entry may carry. "antigravity" (Gemini through the
+# official agy CLI) is known before its adapter ships (backend seam,
+# 2026-12-30), so a server without the adapter reads such an entry and
+# refuses its tools (UnsupportedForBackend) instead of quarantining it; no
+# REGISTRY_VERSION bump, which would make every older process read-only.
+# Which backends can actually run pairs is server._ADAPTERS.
+BACKENDS: tuple[str, ...] = ("claude", "codex", "antigravity")
+
+
+def _check_backend(value: str) -> str:
+    # Read at call time (not bound at import) so a test can widen BACKENDS.
+    if value not in BACKENDS:
+        raise ValueError(f"backend must be one of {list(BACKENDS)} (got {value!r})")
+    return value
+
+
+Backend = Annotated[str, AfterValidator(_check_backend)]
 
 # Kept as a public name for backward compatibility with older imports. Effort is
 # validated per backend (see ``coerce_effort_for_model``), NOT by this alias —
@@ -185,7 +200,9 @@ def permission_native(level: str, backend: str) -> str:
         if appr == "approve-for-me":
             return "--approve-for-me (workspace-write + guardian review)"
         return f"-s {sandbox}"
-    return f"--permission-mode {CLAUDE_PERMISSION_MAP[lvl]}"
+    if backend == "claude":
+        return f"--permission-mode {CLAUDE_PERMISSION_MAP[lvl]}"
+    return f"{lvl}, as the {backend} adapter maps it"
 
 
 def permission_help_text() -> str:
@@ -240,6 +257,8 @@ def is_pinned_model(model: str, backend: str | None = None) -> bool:
     be = backend or infer_backend(m)
     if be == "codex":
         return parse_codex_model(m) is not None
+    if be != "claude":
+        return False  # no model vocabulary here for other backends
     _fam, ver = parse_model_id(m)
     return bool(ver)
 
@@ -296,9 +315,13 @@ def _model_family(model: str) -> str:
     return "unknown"
 
 
-def _allowed_efforts(model: str, backend: str | None = None) -> list[str]:
-    """Effort levels the model accepts. Empty list = model has no effort knob."""
+def _allowed_efforts(model: str, backend: str | None = None) -> list[str] | None:
+    """Effort levels the model accepts. Empty list = model has no effort knob;
+    None = a backend with no effort vocabulary here (kept as typed, never
+    coerced against Claude's levels — backend seam, 2026-12-30)."""
     be = backend or infer_backend(model)
+    if be not in ("claude", "codex"):
+        return None
     if be == "codex":
         try:
             from claude_squared.codex_models import resolve_codex_model, supported_efforts
@@ -339,6 +362,8 @@ def coerce_effort_for_model(model: str, effort: str | None,
         return None, None
     eff = str(effort).strip().lower()
     allowed = _allowed_efforts(model, backend)
+    if allowed is None:
+        return eff, None
     if not allowed:
         return None, (
             f"model '{model}' doesn't support effort levels — using None (was '{eff}')."
@@ -921,6 +946,14 @@ class AsyncTaskState(BaseModel):
     # Keep the child identity until terminal task persistence, including the
     # interval after child exit but before the owner's bookkeeping finishes.
     codex_runtime: Literal["appserver"] | None = None  # absent on detached exec and older tasks
+    # Backend-neutral (backend seam, 2026-12-30): "warm" = the turn runs in
+    # another backend's warm runtime (runtime.WarmRuntime), whose worker
+    # polls this task's .cancel file, honours a "force" request, and may end
+    # with a runtime_failed / runtime_uncertain result. The Codex app-server
+    # keeps codex_runtime instead (older readers and the pane key on it).
+    # Never set together with the Codex recovery fields below. Absent on
+    # older records and other tasks; an older server ignores it.
+    execution: Literal["warm"] | None = None
     child_pid: int | None = None
     child_started_at: float | None = None  # process creation time, UTC epoch seconds
     events_path: str | None = None

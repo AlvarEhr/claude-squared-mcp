@@ -32,10 +32,10 @@ import json
 import logging
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 
 from filelock import FileLock
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 
 from claude_squared.models import (
     BACKENDS,
@@ -56,6 +56,13 @@ class PairDefaults(BaseModel):
 
     Each field is Optional. Unset (None) means "use the hardcoded default."
     """
+
+    # Keys from the file this process can't use — unknown (written by a newer
+    # server) or invalid here — kept verbatim and written back on every save
+    # (backend seam, 2026-12-30; design review): a whole-file validation used to
+    # drop the lot and the next pair_settings_set saved a near-empty file
+    # over everyone's defaults. Setting a field drops its preserved value.
+    _preserved: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     # v0.13.0: default backend for pairs created without a model or backend.
     # None → "claude" (or inferred from ``model`` when that is a Codex id).
@@ -116,6 +123,18 @@ class PairDefaults(BaseModel):
     # v0.27: quiet self-update (self_update). None = on; False = every server
     # keeps the code it loaded until restarted. Server-wide, read per check.
     auto_update: bool | None = None
+
+    def ignored_fields(self) -> list[str]:
+        """Known settings whose stored value this process could not use (kept
+        in the file, treated as unset). pair_create refuses when one of them
+        would otherwise have decided ``backend`` or ``permission_mode``
+        (review 2026-12-30): unset there means Claude / ``auto``, which a
+        newer or restrictive value never asked for."""
+        return sorted(k for k in self._preserved if k in type(self).model_fields)
+
+    def unknown_keys(self) -> list[str]:
+        """Keys this process does not know (a newer server's), kept in the file."""
+        return sorted(k for k in self._preserved if k not in type(self).model_fields)
 
     @field_validator("interim_triage")
     @classmethod
@@ -197,11 +216,8 @@ def _load_unlocked() -> PairDefaults:
         return PairDefaults()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        # Older setters allowed arbitrarily large integers. Keep other defaults intact.
-        after = data.get("steer_background_after_seconds") if isinstance(data, dict) else None
-        if isinstance(after, int) and after > MAX_STEER_BACKGROUND_SECONDS:
-            data["steer_background_after_seconds"] = MAX_STEER_BACKGROUND_SECONDS
-        return PairDefaults.model_validate(data)
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
     except (json.JSONDecodeError, ValueError, OSError) as e:
         logger.warning(
             "defaults.json at %s is corrupt or unreadable (%s); falling back to "
@@ -209,12 +225,35 @@ def _load_unlocked() -> PairDefaults:
             p, e,
         )
         return PairDefaults()
+    # Per key: one bad or unknown value no longer costs the others.
+    usable: dict[str, Any] = {}
+    preserved: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in PairDefaults.model_fields:
+            preserved[key] = value
+            continue
+        if key == "steer_background_after_seconds" and isinstance(value, int) \
+                and not isinstance(value, bool) and value > MAX_STEER_BACKGROUND_SECONDS:
+            # Older setters allowed arbitrarily large integers.
+            value = MAX_STEER_BACKGROUND_SECONDS
+        try:
+            usable[key] = getattr(PairDefaults.model_validate({key: value}), key)
+        except (ValidationError, ValueError, TypeError) as e:
+            logger.warning("defaults.json at %s: ignoring %s=%r (%s); it is kept in the file.",
+                           p, key, value, e)
+            preserved[key] = value
+    d = PairDefaults.model_construct(**usable)
+    d._preserved = preserved
+    return d
 
 
 def _save_unlocked(d: PairDefaults) -> None:
     p = defaults_path()
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(d.model_dump_json(indent=2, exclude_none=True), encoding="utf-8")
+    data = json.loads(d.model_dump_json(exclude_none=True))
+    for key, value in d._preserved.items():
+        data.setdefault(key, value)
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     tmp.replace(p)
 
 
@@ -225,9 +264,9 @@ def locked_defaults() -> Iterator[PairDefaults]:
     lock = FileLock(str(defaults_lock_path()), timeout=30)
     with lock:
         d = _load_unlocked()
-        before = d.model_dump_json()
+        before = (d.model_dump_json(), json.dumps(d._preserved, sort_keys=True, default=str))
         yield d
-        after = d.model_dump_json()
+        after = (d.model_dump_json(), json.dumps(d._preserved, sort_keys=True, default=str))
         if before != after:
             _save_unlocked(d)
 
@@ -296,6 +335,7 @@ def update_defaults(**fields) -> tuple[PairDefaults, list[str]]:
 
         for k, v in fields.items():
             setattr(d, k, v)
+            d._preserved.pop(k, None)  # a set value replaces a kept invalid one
 
         # Pydantic re-validates on assignment by default? No — BaseModel
         # doesn't unless validate_assignment=True. Validate manually by
