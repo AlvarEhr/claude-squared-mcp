@@ -492,6 +492,86 @@ class ThirdWarmRuntime(_Base):
         self.assertEqual(why, "Fakeback pairs can't be steered")
 
 
+class UncertainWarmAdapter(FakeWarmAdapter):
+    def send(self, spec, message, **kwargs):
+        result = super().send(spec, message, **kwargs)
+        result.terminal_reason = "runtime_uncertain"
+        result.safety_signal = "steer delivery could not be confirmed"
+        return result
+
+
+class WarmTaskSemantics(ThirdWarmRuntime):
+    """Task-level behaviour for another backend's warm runtime, keyed on the
+    persisted AsyncTaskState.execution, never on the Codex fields."""
+
+    def test_local_send_is_classified_warm(self):
+        asyncio.run(tool(S.pair_send)(self.name, "hello"))
+        task = self.last_task()
+        self.assertEqual((task.status, task.execution, task.codex_runtime), ("done", "warm", None))
+        self.assertIsNone(task.events_path)
+        self.assertIsNone(task.child_pid)
+        raw = json.loads((R.async_dir() / f"{task.task_id}.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw["execution"], "warm")
+
+    def test_uncertain_result_fails_and_keeps_the_reply(self):
+        with patch.dict(S._ADAPTERS, {FAKE: UncertainWarmAdapter}):
+            tool(S.pair_send_async)(self.name, "maybe", steer=False)
+            self._settle()
+        task = A.load_task(A.latest_task_id_for_pair(self.name))
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(task.error, "steer delivery could not be confirmed")
+        self.assertEqual(task.result.response, "echo: maybe")
+
+    def _foreign_task(self, **extra):
+        tid = str(uuid.uuid4())
+        state = A.AsyncTaskState(task_id=tid, pair_name=self.name, message="foreign", status="running",
+                                 started_at=datetime.utcnow(), owner_pid=os.getppid(), **extra)
+        (R.async_dir() / f"{tid}.json").write_text(state.model_dump_json(), encoding="utf-8")
+        self.addCleanup(lambda: [p.unlink(missing_ok=True) for p in R.async_dir().glob(f"{tid}*")])
+        return tid
+
+    def test_force_stop_from_another_process(self):
+        tid = self._foreign_task(execution="warm")
+        out = self.check("force stop", lambda: tool(S.pair_stop)(self.name, force=True), settle=False)
+        self.assertEqual((R.async_dir() / f"{tid}.cancel").read_bytes(), b"force")
+        self.assertIn("stop marker written", out)
+        # A soft request never downgrades a force already published.
+        self.assertTrue(A.request_task_stop(tid))
+        self.assertEqual((R.async_dir() / f"{tid}.cancel").read_bytes(), b"force")
+
+    def test_soft_stop_from_another_process_stays_soft(self):
+        tid = self._foreign_task(execution="warm")
+        self.check("soft stop", lambda: tool(S.pair_stop)(self.name), settle=False)
+        self.assertEqual((R.async_dir() / f"{tid}.cancel").read_bytes(), b"stop requested")
+
+    def test_plain_task_force_stays_a_plain_request(self):
+        # A task not classified warm (an older record, or a one-shot backend).
+        tid = self._foreign_task()
+        self.check("force stop", lambda: tool(S.pair_stop)(self.name, force=True), settle=False)
+        self.assertEqual((R.async_dir() / f"{tid}.cancel").read_bytes(), b"stop requested")
+
+    def test_untracked_synchronous_operation(self):
+        self.rt.has_untracked_turn = lambda: True
+        out = self.check("soft stop", lambda: tool(S.pair_stop)(self.name))
+        self.assertIn("synchronous operation with no task", out)
+        self.assertEqual(self.rt.stopped, 0)
+        self.check("force stop", lambda: tool(S.pair_stop)(self.name, force=True))
+        self.assertEqual(self.rt.stopped, 1)
+
+    def test_orphan_wording_and_old_records(self):
+        tid = self._foreign_task(execution="warm")
+        state = A.load_task(tid)
+        self.assertTrue(A.runs_in_warm_runtime(state))
+        self.assertEqual(A._orphan_message(state), A.WARM_ORPHAN)
+        self.assertEqual(backend_words(A.WARM_ORPHAN), [])
+        # A record written before the field existed reads as before.
+        raw = json.loads((R.async_dir() / f"{tid}.json").read_text(encoding="utf-8"))
+        raw.pop("execution")
+        old = A.AsyncTaskState.model_validate(raw)
+        self.assertIsNone(old.execution)
+        self.assertFalse(A.runs_in_warm_runtime(old))
+
+
 class SimpleScope:
     result_snapshot = None
 

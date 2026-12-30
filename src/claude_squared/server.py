@@ -1098,6 +1098,13 @@ def _require_rewind(spec: PairSpec, tool: str) -> None:
         raise UnsupportedForBackend(tool, spec.backend, spec.name, "no rewind implementation for it here yet")
 
 
+def _in_warm_runtime(spec: PairSpec, adapter: PairAdapter) -> bool:
+    """A turn of another backend's warm runtime (runtime.WarmRuntime): its
+    task is classified ``execution="warm"``. Not Claude (its own runtime
+    bookkeeping) and not Codex (``codex_runtime``)."""
+    return spec.backend not in ("claude", "codex") and adapter.capabilities.warm_runtime
+
+
 def _pair_backend(name: str) -> str | None:
     try:
         return reg_mod.get_pair(name).backend
@@ -2351,6 +2358,9 @@ def _build_send_runner(
                 runtime_mod.refuse_if_shutting_down()
                 if isinstance(adapter, AppServerAdapter):
                     async_tasks.mark_task_executing(task_id, appserver=True)
+                elif _in_warm_runtime(current, adapter):
+                    # Its runtime hands over at its own start (as the app-server's).
+                    async_tasks.mark_task_executing(task_id, warm=True)
                 else:
                     async_tasks.mark_task_executing(task_id)
                     _prepare_exclusive_writer(current, should_stop, hard_timeout_seconds)
@@ -2603,9 +2613,14 @@ def _build_compact_runner(
                 async_tasks.wait_for_detached(name, should_stop, task_id)
             adapter = _adapter_for(current)
             appserver = isinstance(adapter, AppServerAdapter)
+            # Another backend's warm runtime compacts in place, like the
+            # app-server: never evicted first (Claude's runs a one-shot).
+            in_runtime = appserver or _in_warm_runtime(current, adapter)
             lost: list[dict] = []
             if appserver:
                 async_tasks.mark_task_executing(task_id, appserver=True)
+            elif in_runtime:
+                async_tasks.mark_task_executing(task_id, warm=True)
             else:
                 async_tasks.mark_task_executing(task_id)
                 _prepare_exclusive_writer(current, should_stop, compact_timeout_seconds)
@@ -2627,7 +2642,7 @@ def _build_compact_runner(
                     steering_prompt=steering_prompt,
                     timeout_seconds=compact_timeout_seconds,
                     should_stop=should_stop,
-                    **({"task_id": task_id} if appserver else {}),
+                    **({"task_id": task_id} if in_runtime else {}),
                 )
             except BaseException:
                 writer.turn_closed(task_id, status="failed")
@@ -6970,8 +6985,9 @@ def pair_stop(
                 )
                 continue
             try:
-                force_appserver = force and spec.backend == "codex" and getattr(state, "codex_runtime", "exec") == "appserver"
-                if async_tasks.request_task_stop(tid, **({"force": True} if force_appserver else {})):
+                force_runtime = force and async_tasks.runs_in_warm_runtime(state) and (
+                    spec.backend != "codex" or getattr(state, "codex_runtime", "exec") == "appserver")
+                if async_tasks.request_task_stop(tid, **({"force": True} if force_runtime else {})):
                     actions.append(f"cancellation requested for {'queued' if state.queued else 'executing'} task {tid}")
                     if not state.queued and state.owner_pid != os.getpid():
                         foreign_executing = True
@@ -7033,6 +7049,11 @@ def pair_stop(
                         actions.append("stopped the runtime process tree (next send resumes the conversation)")
                 else:
                     actions.append("selected turn already ended; runtime left alive for its successor")
+            elif runtime_obj.has_untracked_turn():
+                # A synchronous operation (create, fork, a history read) holds
+                # the runtime with no task to cancel: only force reaches it.
+                actions.append("a synchronous operation with no task is running in the runtime; "
+                               "pair_stop(force=True) stops it")
         elif runtime_obj is not None and runtime_obj.is_alive():
             active = runtime_obj.active_task_ids()
             untracked = runtime_obj.has_untracked_turn()

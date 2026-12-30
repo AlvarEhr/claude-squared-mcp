@@ -946,6 +946,14 @@ class AsyncTaskState(BaseModel):
     # Keep the child identity until terminal task persistence, including the
     # interval after child exit but before the owner's bookkeeping finishes.
     codex_runtime: Literal["appserver"] | None = None  # absent on detached exec and older tasks
+    # Backend-neutral (backend seam, 2026-12-30): "warm" = the turn runs in
+    # another backend's warm runtime (runtime.WarmRuntime), whose worker
+    # polls this task's .cancel file, honours a "force" request, and may end
+    # with a runtime_failed / runtime_uncertain result. The Codex app-server
+    # keeps codex_runtime instead (older readers and the pane key on it).
+    # Never set together with the Codex recovery fields below. Absent on
+    # older records and other tasks; an older server ignores it.
+    execution: Literal["warm"] | None = None
     child_pid: int | None = None
     child_started_at: float | None = None  # process creation time, UTC epoch seconds
     events_path: str | None = None
