@@ -64,6 +64,8 @@ from claude_squared.models import (  # noqa: E402
 
 FAKE = "fakeback"
 KNOWN_UNREGISTERED = "antigravity"
+# Outcome categories for _Base.check.
+OK, REFUSE, ERROR, EXIT = "ok", "refuse", "error", "exit"
 
 
 def tool(value):
@@ -117,7 +119,8 @@ class FakeAdapter(PairAdapter):
 
 # Replies about every backend (global settings, the tool catalogue), where
 # naming Claude and Codex is the content, not a leak.
-GLOBAL_TEXT = {"pair_settings_get", "pair_actions", "pair_actions all", "cli notifications"}
+GLOBAL_TEXT = {"pair_settings_get", "pair_actions", "pair_actions all", "pair_actions verbose",
+               "cli notifications"}
 
 # Text that may legitimately contain a backend's name in any reply: our own
 # package/home names, and the test's temp home.
@@ -201,30 +204,51 @@ class _Base(unittest.TestCase):
                 sentinel = staticmethod(sentinel)
             self.stack.enter_context(patch.object(owner, attr, sentinel))
             del original
+        # Backend-only adapter methods (Claude's _run_stream_json, …) on the
+        # fake adapter: a Claude or Codex branch that runs on its adapter
+        # instance records a leak here instead of an AttributeError a tool
+        # may swallow (review 2026-12-30: pair_actions caught it and passed).
+        for cls in (ClaudeAdapter, CX.CodexAdapter, CXA.AppServerAdapter):
+            for attr, value in vars(cls).items():
+                if attr.startswith("__") or hasattr(FakeAdapter, attr):
+                    continue
+                if callable(value) or isinstance(value, (staticmethod, classmethod)):
+                    self.stack.enter_context(patch.object(
+                        FakeAdapter, attr, self._sentinel(f"{cls.__name__}.{attr} on the fake adapter"),
+                        create=True))
 
     # One call: works, or a clean refusal naming the backend; never a leak,
-    # another exception, or a reply that names Claude or Codex.
-    def check(self, label, call, settle=True):
+    # another exception, or a reply that names Claude or Codex. ``expect``
+    # pins the outcome (OK, REFUSE, ERROR, EXIT) so a fallback cannot turn a
+    # refusal into a neutral-looking error or reply and still pass (review
+    # 2026-12-30: an ordinary PairError used to stand in for the refusal).
+    def check(self, label, call, settle=True, expect=None):
         with self.subTest(label):
             before = len(self.leaks)
             out = io.StringIO()
+            outcome = OK
             try:
                 with redirect_stdout(out), redirect_stderr(io.StringIO()):
                     result = call()
             except UnsupportedForBackend as exc:
                 self.assertIn(self.backend, str(exc), f"{label}: refusal must name the backend")
-                result = str(exc)
+                result, outcome = str(exc), REFUSE
             except Leak:
-                result = None
+                result, outcome = None, "leak"
             except PairError as exc:
                 # A backend-neutral error is the tool working ("no log yet");
                 # a wrapped refusal must be raised as UnsupportedForBackend.
                 self.assertNotIn("UnsupportedForBackend", str(exc), f"{label}: refusal wrapped, raise it directly")
-                result = str(exc)
+                result, outcome = str(exc), ERROR
             except SystemExit as exc:
-                result = out.getvalue() + f"\n(exit {exc.code})"
+                result, outcome = out.getvalue() + f"\n(exit {exc.code})", EXIT
             except Exception:
                 self.fail(f"{label} raised instead of working or refusing:\n{traceback.format_exc()}")
+            if os.environ.get("SEAM_DUMP_OUTCOMES"):
+                print(f"OUTCOME {type(self).__name__} {label!r}: {outcome}", file=sys.__stderr__)
+            if expect is not None:
+                self.assertEqual(outcome, expect, f"{label}: expected {expect}, got {outcome}:\n"
+                                                  f"{str(result)[:800]}")
             if settle:
                 self._settle()
             self.assertEqual(self.leaks[before:], [], f"{label} fell into a Claude/Codex path")
@@ -242,69 +266,81 @@ class _Base(unittest.TestCase):
             time.sleep(0.05)
         self.fail("async task still running after 10 s")
 
+    def _foreign_task(self, **extra):
+        """A running task owned by another live process (the test's parent)."""
+        tid = str(uuid.uuid4())
+        extra.setdefault("owner_pid", os.getppid())
+        state = A.AsyncTaskState(task_id=tid, pair_name=self.name, message="foreign", status="running",
+                                 started_at=datetime.utcnow(), **extra)
+        (R.async_dir() / f"{tid}.json").write_text(state.model_dump_json(), encoding="utf-8")
+        self.addCleanup(lambda: [p.unlink(missing_ok=True) for p in R.async_dir().glob(f"{tid}*")])
+        return tid
+
     def last_task(self):
         tid = A.latest_task_id_for_pair(self.name)
         return A.load_task(tid) if tid else None
 
     def table(self):
+        """(label, expected with the fake adapter registered, expected for a
+        known backend with no adapter, call), run in order on one pair."""
         n = self.name
         tid = lambda: A.latest_task_id_for_pair(n) or "missing"  # noqa: E731
         return [
-            ("pair_send", lambda: asyncio.run(tool(S.pair_send)(n, "hello"))),
-            ("pair_send_async", lambda: tool(S.pair_send_async)(n, "hello again")),
-            ("pair_send_async steer=True", lambda: tool(S.pair_send_async)(n, "steer me", steer=True)),
-            ("pair_send_async steer=False", lambda: tool(S.pair_send_async)(n, "queue me", steer=False)),
-            ("pair_poll", lambda: tool(S.pair_poll)(tid())),
-            ("pair_poll summary", lambda: tool(S.pair_poll)(tid(), summary=True, with_turn_log=True)),
-            ("pair_list", lambda: tool(S.pair_list)()),
-            ("pair_list verbose", lambda: tool(S.pair_list)(verbose=True)),
-            ("pair_info", lambda: tool(S.pair_info)(n)),
-            ("pair_info verbose", lambda: tool(S.pair_info)(n, verbose=True)),
-            ("pair_status", lambda: tool(S.pair_status)(n)),
-            ("pair_status verbose", lambda: tool(S.pair_status)(n, verbose=True)),
-            ("pair_transcript", lambda: tool(S.pair_transcript)(n)),
-            ("pair_actions", lambda: tool(S.pair_actions)(n)),
-            ("pair_actions all", lambda: tool(S.pair_actions)()),
-            ("pair_update purpose", lambda: tool(S.pair_update)(n, purpose="new purpose")),
-            ("pair_update permission", lambda: tool(S.pair_update)(n, permission_mode="read-only")),
-            ("pair_update effort", lambda: tool(S.pair_update)(n, effort="medium")),
-            ("pair_update model", lambda: tool(S.pair_update)(n, model="fake-model-2")),
-            ("pair_update backend_options", lambda: tool(S.pair_update)(n, backend_options={"x": 1})),
-            ("pair_update disallowed_tools", lambda: tool(S.pair_update)(n, disallowed_tools=["Bash"])),
-            ("pair_update mcp_whitelist", lambda: tool(S.pair_update)(n, mcp_whitelist=["github"])),
-            ("pair_billing api", lambda: tool(S.pair_billing)(n, "api")),
-            ("pair_billing plan", lambda: tool(S.pair_billing)(n, "plan")),
-            ("pair_persist", lambda: tool(S.pair_persist)(n, True)),
-            ("pair_tool_detail", lambda: tool(S.pair_tool_detail)(n, "T-1")),
-            ("pair_log", lambda: tool(S.pair_log)(n)),
-            ("pair_tail", lambda: tool(S.pair_tail)(n)),
-            ("pair_runtimes", lambda: tool(S.pair_runtimes)()),
-            ("pair_queue list", lambda: tool(S.pair_queue)(n)),
-            ("pair_compact", lambda: tool(S.pair_compact)(n, steering_prompt="keep the plan")),
-            ("pair_context", lambda: tool(S.pair_context)(n)),
-            ("pair_invoke", lambda: tool(S.pair_invoke)(n, "review", "now")),
-            ("pair_fork", lambda: tool(S.pair_fork)(n, n + "-fork")),
-            ("pair_rewind_points", lambda: tool(S.pair_rewind_points)(n)),
-            ("pair_rewind", lambda: tool(S.pair_rewind)(n, 1)),
-            ("pair_handoff", lambda: tool(S.pair_handoff)(n, n + "-h")),
-            ("pair_stop", lambda: tool(S.pair_stop)(n)),
-            ("pair_stop force", lambda: tool(S.pair_stop)(n, force=True)),
-            ("pair_stop hard", lambda: tool(S.pair_stop)(n, hard=True)),
-            ("pair_clear", lambda: tool(S.pair_clear)(n)),
-            ("pair_settings_get", lambda: tool(S.pair_settings_get)(verbose=True)),
-            ("pair_agent_list", lambda: tool(S.pair_agent_list)()),
+            ("pair_send", OK, REFUSE, lambda: asyncio.run(tool(S.pair_send)(n, "hello"))),
+            ("pair_send_async", OK, REFUSE, lambda: tool(S.pair_send_async)(n, "hello again")),
+            ("pair_send_async steer=True", OK, REFUSE, lambda: tool(S.pair_send_async)(n, "steer me", steer=True)),
+            ("pair_send_async steer=False", OK, REFUSE, lambda: tool(S.pair_send_async)(n, "queue me", steer=False)),
+            ("pair_poll", OK, ERROR, lambda: tool(S.pair_poll)(tid())),
+            ("pair_poll summary", OK, ERROR, lambda: tool(S.pair_poll)(tid(), summary=True, with_turn_log=True)),
+            ("pair_list", OK, OK, lambda: tool(S.pair_list)()),
+            ("pair_list verbose", OK, OK, lambda: tool(S.pair_list)(verbose=True)),
+            ("pair_info", OK, OK, lambda: tool(S.pair_info)(n)),
+            ("pair_info verbose", OK, OK, lambda: tool(S.pair_info)(n, verbose=True)),
+            ("pair_status", OK, OK, lambda: tool(S.pair_status)(n)),
+            ("pair_status verbose", OK, OK, lambda: tool(S.pair_status)(n, verbose=True)),
+            ("pair_transcript", REFUSE, REFUSE, lambda: tool(S.pair_transcript)(n)),
+            ("pair_actions", OK, REFUSE, lambda: tool(S.pair_actions)(n)),
+            ("pair_actions all", OK, OK, lambda: tool(S.pair_actions)()),
+            ("pair_update purpose", OK, OK, lambda: tool(S.pair_update)(n, purpose="new purpose")),
+            ("pair_update permission", OK, REFUSE, lambda: tool(S.pair_update)(n, permission_mode="read-only")),
+            ("pair_update effort", OK, REFUSE, lambda: tool(S.pair_update)(n, effort="medium")),
+            ("pair_update model", OK, REFUSE, lambda: tool(S.pair_update)(n, model="fake-model-2")),
+            ("pair_update backend_options", REFUSE, REFUSE, lambda: tool(S.pair_update)(n, backend_options={"x": 1})),
+            ("pair_update disallowed_tools", REFUSE, REFUSE, lambda: tool(S.pair_update)(n, disallowed_tools=["Bash"])),
+            ("pair_update mcp_whitelist", REFUSE, REFUSE, lambda: tool(S.pair_update)(n, mcp_whitelist=["github"])),
+            ("pair_billing api", REFUSE, REFUSE, lambda: tool(S.pair_billing)(n, "api")),
+            ("pair_billing plan", REFUSE, REFUSE, lambda: tool(S.pair_billing)(n, "plan")),
+            ("pair_persist", OK, OK, lambda: tool(S.pair_persist)(n, True)),
+            ("pair_tool_detail", REFUSE, REFUSE, lambda: tool(S.pair_tool_detail)(n, "T-1")),
+            ("pair_log", ERROR, ERROR, lambda: tool(S.pair_log)(n)),
+            ("pair_tail", OK, OK, lambda: tool(S.pair_tail)(n)),
+            ("pair_runtimes", OK, OK, lambda: tool(S.pair_runtimes)()),
+            ("pair_queue list", OK, OK, lambda: tool(S.pair_queue)(n)),
+            ("pair_compact", OK, REFUSE, lambda: tool(S.pair_compact)(n, steering_prompt="keep the plan")),
+            ("pair_context", OK, REFUSE, lambda: tool(S.pair_context)(n)),
+            ("pair_invoke", OK, REFUSE, lambda: tool(S.pair_invoke)(n, "review", "now")),
+            ("pair_fork", REFUSE, REFUSE, lambda: tool(S.pair_fork)(n, n + "-fork")),
+            ("pair_rewind_points", REFUSE, REFUSE, lambda: tool(S.pair_rewind_points)(n)),
+            ("pair_rewind", REFUSE, REFUSE, lambda: tool(S.pair_rewind)(n, 1)),
+            ("pair_handoff", REFUSE, REFUSE, lambda: tool(S.pair_handoff)(n, n + "-h")),
+            ("pair_stop", OK, OK, lambda: tool(S.pair_stop)(n)),
+            ("pair_stop force", OK, OK, lambda: tool(S.pair_stop)(n, force=True)),
+            ("pair_stop hard", OK, REFUSE, lambda: tool(S.pair_stop)(n, hard=True)),
+            ("pair_clear", OK, REFUSE, lambda: tool(S.pair_clear)(n)),
+            ("pair_settings_get", OK, OK, lambda: tool(S.pair_settings_get)(verbose=True)),
+            ("pair_agent_list", OK, OK, lambda: tool(S.pair_agent_list)()),
             # Terminal commands (python -m claude_squared …).
-            ("cli list", lambda: CLI._cmd_list([])),
-            ("cli info", lambda: CLI._cmd_info([n])),
-            ("cli context", lambda: CLI._cmd_context([n])),
-            ("cli status", lambda: CLI._cmd_status([n])),
-            ("cli log", lambda: CLI._cmd_log([n])),
-            ("cli transcript", lambda: CLI._cmd_transcript([n])),
-            ("cli poll", lambda: CLI._cmd_poll([n])),
-            ("cli wait", lambda: CLI._cmd_wait([n, "--timeout", "1"])),
-            ("cli stop", lambda: CLI._cmd_stop([n])),
-            ("cli notifications", lambda: CLI._cmd_notifications([])),
-            ("pair_forget", lambda: tool(S.pair_forget)(n)),
+            ("cli list", OK, OK, lambda: CLI._cmd_list([])),
+            ("cli info", OK, OK, lambda: CLI._cmd_info([n])),
+            ("cli context", OK, OK, lambda: CLI._cmd_context([n])),
+            ("cli status", OK, OK, lambda: CLI._cmd_status([n])),
+            ("cli log", OK, OK, lambda: CLI._cmd_log([n])),
+            ("cli transcript", OK, OK, lambda: CLI._cmd_transcript([n])),
+            ("cli poll", OK, OK, lambda: CLI._cmd_poll([n])),
+            ("cli wait", OK, OK, lambda: CLI._cmd_wait([n, "--timeout", "1"])),
+            ("cli stop", OK, OK, lambda: CLI._cmd_stop([n])),
+            ("cli notifications", OK, OK, lambda: CLI._cmd_notifications([])),
+            ("pair_forget", OK, REFUSE, lambda: tool(S.pair_forget)(n)),
         ]
 
 
@@ -312,8 +348,8 @@ class ThirdBackendGuard(_Base):
     """A registered third backend: every tool works or refuses cleanly."""
 
     def test_every_tool_and_command(self):
-        for label, call in self.table():
-            self.check(label, call)
+        for label, with_adapter, without, call in self.table():
+            self.check(label, call, expect=with_adapter if self.registered else without)
 
     def test_create_and_adopt(self):
         name = f"c{uuid.uuid4().hex[:6]}"
@@ -345,6 +381,14 @@ class ThirdBackendGuard(_Base):
     def test_steer_is_refused_or_queued_neutrally(self):
         out = self.check("steer=True", lambda: tool(S.pair_send_async)(self.name, "steer", steer=True))
         self.assertIn("Fakeback pairs cannot be steered", out or "")
+
+    def test_actions_structured_result(self):
+        # Review 2026-12-30, finding 6: a Claude command probe on this pair
+        # failed inside pair_actions' own try and the text reply still passed.
+        out = self.check("pair_actions verbose", lambda: tool(S.pair_actions)(self.name, verbose=True), expect=OK)
+        data = json.loads(out)
+        self.assertEqual((data["pair_skills"], data["pair_agents"]), ([], []))
+        self.assertEqual(data["pair_skills_error"], f"listing a {FAKE} pair's commands is not supported yet")
 
     def test_refusals_name_the_capability(self):
         for label, call, word in (
@@ -383,13 +427,37 @@ class KnownBackendWithoutAdapter(_Base):
     registered = False
 
     def test_every_tool_and_command(self):
-        for label, call in self.table():
-            self.check(label, call)
+        for label, with_adapter, without, call in self.table():
+            self.check(label, call, expect=with_adapter if self.registered else without)
 
     def test_create_refused(self):
         with self.assertRaises(UnsupportedForBackend) as cm:
             tool(S.pair_create)(f"c{uuid.uuid4().hex[:6]}", backend=KNOWN_UNREGISTERED, model="x", cwd=self.cwd)
         self.assertIn(KNOWN_UNREGISTERED, str(cm.exception))
+
+    def test_forget_refused_but_list_and_info_work(self):
+        # Review 2026-12-30: forgetting here raced a send being queued and a
+        # re-registration, so it refuses outright, before touching anything.
+        tid = self._foreign_task(execution="warm")
+        with self.assertRaises(UnsupportedForBackend) as cm:
+            tool(S.pair_forget)(self.name)
+        self.assertIn(f"can't run {KNOWN_UNREGISTERED} pairs", str(cm.exception))
+        self.assertIn(self.name, R.load().pairs)
+        self.assertFalse((R.async_dir() / f"{tid}.cancel").exists())
+        self.assertIn(self.name, self.check("pair_list", lambda: tool(S.pair_list)(), settle=False, expect=OK))
+        self.assertIn(self.name, self.check("pair_info", lambda: tool(S.pair_info)(self.name), settle=False,
+                                            expect=OK))
+
+    def test_hard_stop_refuses_before_cancelling(self):
+        # Review 2026-12-30, finding 5: the refusal used to come after the
+        # .cancel file was written, so work was interrupted anyway.
+        tid = self._foreign_task(execution="warm")
+        with self.assertRaises(UnsupportedForBackend):
+            tool(S.pair_stop)(self.name, hard=True)
+        self.assertFalse((R.async_dir() / f"{tid}.cancel").exists())
+        # A plain stop still reaches the owner's worker.
+        self.check("pair_stop", lambda: tool(S.pair_stop)(self.name), settle=False, expect=OK)
+        self.assertTrue((R.async_dir() / f"{tid}.cancel").exists())
 
 
 class FakeWarmAdapter(FakeAdapter):
@@ -544,14 +612,6 @@ class WarmTaskSemantics(ThirdWarmRuntime):
         self.assertTrue(self.rt.busy)
         self.assertFalse(reg.claim_turn(self.rt, SimpleScope(), started=True))  # busy
 
-    def _foreign_task(self, **extra):
-        tid = str(uuid.uuid4())
-        state = A.AsyncTaskState(task_id=tid, pair_name=self.name, message="foreign", status="running",
-                                 started_at=datetime.utcnow(), owner_pid=os.getppid(), **extra)
-        (R.async_dir() / f"{tid}.json").write_text(state.model_dump_json(), encoding="utf-8")
-        self.addCleanup(lambda: [p.unlink(missing_ok=True) for p in R.async_dir().glob(f"{tid}*")])
-        return tid
-
     def test_force_stop_from_another_process(self):
         tid = self._foreign_task(execution="warm")
         out = self.check("force stop", lambda: tool(S.pair_stop)(self.name, force=True), settle=False)
@@ -624,8 +684,15 @@ class Vocabulary(unittest.TestCase):
 
     def test_runtime_protocol(self):
         from claude_squared.codex_appserver import AppServerRuntime
-        for cls in (RT.PairRuntime, AppServerRuntime):
-            for member in set(RT.WARM_RUNTIME_MEMBERS) - {"spec", "started_at", "last_activity", "log_dir", "proc"}:
+        # Derived from the Protocol itself (review 2026-12-30): its methods
+        # and properties, plus ``kind``; the other annotated attributes are
+        # set per instance.
+        members = {k for k, v in vars(RT.WarmRuntime).items()
+                   if not k.startswith("_") and (callable(v) or isinstance(v, property))}
+        members.add("kind")
+        self.assertTrue({"busy", "turn_phase", "steer", "stop", "begin_turn", "close_stdin"} <= members, members)
+        for cls in (RT.PairRuntime, AppServerRuntime, FakeWarmRuntime):
+            for member in members:
                 self.assertTrue(hasattr(cls, member), f"{cls.__name__} lacks {member}")
 
 
@@ -668,6 +735,160 @@ class TolerantDefaults(unittest.TestCase):
     def test_backend_default_needs_an_adapter(self):
         with self.assertRaises(PairError):
             tool(S.pair_settings_set)(backend=KNOWN_UNREGISTERED)
+
+
+class StoredDefaults(_Base):
+    """pair_create with a defaults file this server can't fully use (review
+    2026-12-30, findings 1 and 2), and the ordinary file that must behave as
+    before. Sentinels from _Base: a Claude or Codex fallback is a leak."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = R.pairs_dir() / "defaults.json"
+        self.addCleanup(lambda: self.path.unlink(missing_ok=True))
+        self.new = f"d{uuid.uuid4().hex[:6]}"
+        self.addCleanup(lambda: self.new in R.load().pairs and R.remove_pair(self.new))
+        # The stored backend must have no adapter here (agy has one on this branch).
+        self.stack.enter_context(patch.dict(S._ADAPTERS))
+        S._ADAPTERS.pop(KNOWN_UNREGISTERED, None)
+        FakeAdapter.calls.clear()
+
+    def store(self, **data):
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+
+    def create(self, **kw):
+        return tool(S.pair_create)(self.new, cwd=self.cwd, **kw)
+
+    def test_default_backend_without_adapter_refuses(self):
+        self.store(backend=KNOWN_UNREGISTERED, permission_mode="read-only")
+        with self.assertRaises(UnsupportedForBackend) as cm:
+            self.create(initial_message="brief")
+        self.assertIn(KNOWN_UNREGISTERED, str(cm.exception))
+        self.store(backend=KNOWN_UNREGISTERED, model="gemini-4-neon", permission_mode="workspace")
+        with self.assertRaises(UnsupportedForBackend):
+            self.create()
+        self.assertEqual((self.leaks, FakeAdapter.calls), ([], []))
+        self.assertNotIn(self.new, R.load().pairs)
+        # An explicit backend still wins over the stored one.
+        self.assertIn("Created", self.create(backend=FAKE, model="fake-model"))
+        self.assertEqual(R.get_pair(self.new).backend, FAKE)
+
+    def test_unknown_default_backend_refuses(self):
+        self.store(backend="fourthback")
+        with self.assertRaises(PairError) as cm:
+            self.create()
+        self.assertNotIsInstance(cm.exception, UnsupportedForBackend)
+        self.assertIn("default backend", str(cm.exception))
+        self.assertEqual(self.leaks, [])
+
+    def test_backend_precedence(self):
+        d = ST.PairDefaults(backend=KNOWN_UNREGISTERED)
+        self.assertEqual(S._create_backend(None, None, d), KNOWN_UNREGISTERED)
+        self.assertEqual(S._create_backend("codex", None, d), "codex")
+        self.assertEqual(S._create_backend(None, "sol", d), "codex")
+        self.assertEqual(S._create_backend(None, "opus", d), "claude")
+        # Ordinary files: as before the seam.
+        self.assertEqual(S._create_backend(None, None, ST.PairDefaults()), "claude")
+        self.assertEqual(S._create_backend(None, None, ST.PairDefaults(backend="codex")), "codex")
+        self.assertEqual(S._create_backend(None, None, ST.PairDefaults(model="sol")), "codex")
+        self.assertEqual(S._create_backend(None, None, ST.PairDefaults(model="opus")), "claude")
+
+    def test_invalid_default_permission_refuses_until_the_call_names_one(self):
+        extra = str(Path(HOME.name) / "extra")
+        Path(extra).mkdir(exist_ok=True)
+        self.store(permission_mode="locked-down", extra_dirs=[extra], codex_runtime="appserver",
+                   future_key={"secret-ish": "value"})
+        with self.assertRaises(PairError) as cm:
+            self.create(backend=FAKE, model="fake-model")
+        self.assertIn("permission_mode", str(cm.exception))
+        self.assertNotIn("create", FakeAdapter.calls)
+        self.assertNotIn(self.new, R.load().pairs)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["permission_mode"], "locked-down")
+        # Listed by name, raw value not printed.
+        text = self.check("pair_settings_get", lambda: tool(S.pair_settings_get)(), expect=OK)
+        self.assertIn("ignored (invalid here, kept in the file; shown as unset above): permission_mode", text)
+        self.assertIn("unknown keys (a newer server's?, kept in the file): future_key", text)
+        self.assertNotIn("locked-down", text)
+        self.assertNotIn("secret-ish", text)
+        data = json.loads(tool(S.pair_settings_get)(verbose=True))
+        self.assertEqual((data["ignored_defaults"], data["unknown_default_keys"]), (["permission_mode"], ["future_key"]))
+        self.assertNotIn("locked-down", json.dumps(data))
+        # A valid level on the call resolves it.
+        self.assertIn("Created", self.create(backend=FAKE, model="fake-model", permission_mode="read-only"))
+        self.assertEqual(R.get_pair(self.new).permission_mode, "read-only")
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["permission_mode"], "locked-down")
+
+    def test_one_defaults_read_per_create(self):
+        # Review 2026-12-30: the backend and the settings were read from the
+        # file separately, so a write in between mixed two configurations.
+        self.store(permission_mode="read-only")
+        choose = S._create_backend
+
+        def choose_then_rewrite(*args):
+            be = choose(*args)
+            self.store(permission_mode="workspace")  # another writer, between the old reads
+            return be
+        with patch.object(S, "_create_backend", choose_then_rewrite):
+            self.assertIn("Created", self.create(backend=FAKE, model="fake-model"))
+        self.assertEqual(R.get_pair(self.new).permission_mode, "read-only")
+
+    def test_ordinary_defaults_unchanged(self):
+        extra = str(Path(HOME.name) / "extra")
+        Path(extra).mkdir(exist_ok=True)
+        self.store(permission_mode="workspace", extra_dirs=[extra], effort="high", persistent=True)
+        d = ST.load_defaults()
+        self.assertEqual((d.ignored_fields(), d.unknown_keys()), ([], []))
+        self.assertIn("Created", self.create(backend=FAKE, model="fake-model"))
+        spec = R.get_pair(self.new)
+        self.assertEqual((spec.permission_mode, spec.persistent), ("workspace", True))
+        self.assertIn(extra, [str(Path(p)) for p in spec.extra_dirs])
+        text = tool(S.pair_settings_get)()
+        self.assertNotIn("ignored (", text)
+        self.assertNotIn("unknown keys", text)
+        self.assertEqual(self.leaks, [])
+
+
+class CodexRuntimeRepair(unittest.TestCase):
+    """Review 2026-12-30, finding 4: pair_update repairs an invalid stored
+    Codex runtime (the writer hook no longer validates the old one)."""
+
+    def test_update_replaces_invalid_runtime(self):
+        name = f"x{uuid.uuid4().hex[:6]}"
+        R.add_pair(PairSpec(name=name, backend="codex", session_id=str(uuid.uuid4()), model="gpt-5.5",
+                            effort="high", permission_mode="workspace", cwd=str(Path(HOME.name)),
+                            backend_options={"runtime": "future"}))
+        self.addCleanup(lambda: name in R.load().pairs and R.remove_pair(name))
+        with patch.object(subprocess.Popen, "__init__", side_effect=AssertionError("no subprocess")):
+            tool(S.pair_update)(name, backend_options={"runtime": "exec"})
+        self.assertEqual(R.get_pair(name).backend_options.get("runtime"), "exec")
+
+
+class _CountingRuntime:
+    """Just enough of a dead Claude runtime for pair_stop's branch choice."""
+
+    kind = "claude"
+
+    def __init__(self):
+        self.alive_polls = 0
+
+    def is_alive(self):
+        self.alive_polls += 1
+        return False
+
+
+class ClaudeStopPollsOnce(unittest.TestCase):
+    def test_liveness_polled_once(self):
+        # Review 2026-12-30, finding 7: the third-backend branch polled first.
+        name = f"s{uuid.uuid4().hex[:6]}"
+        R.add_pair(PairSpec(name=name, backend="claude", session_id=str(uuid.uuid4()), model="opus",
+                            effort="high", permission_mode="workspace", cwd=str(Path(HOME.name))))
+        self.addCleanup(lambda: name in R.load().pairs and R.remove_pair(name))
+        rt, reg = _CountingRuntime(), RT.registry()
+        with reg._lock:
+            reg._runtimes[name] = rt
+        self.addCleanup(lambda: reg._runtimes.pop(name, None))
+        tool(S.pair_stop)(name)
+        self.assertEqual(rt.alive_polls, 1)
 
 
 class RegistryRoundTrip(unittest.TestCase):

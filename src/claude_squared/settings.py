@@ -124,6 +124,18 @@ class PairDefaults(BaseModel):
     # keeps the code it loaded until restarted. Server-wide, read per check.
     auto_update: bool | None = None
 
+    def ignored_fields(self) -> list[str]:
+        """Known settings whose stored value this process could not use (kept
+        in the file, treated as unset). pair_create refuses when one of them
+        would otherwise have decided ``backend`` or ``permission_mode``
+        (review 2026-12-30): unset there means Claude / ``auto``, which a
+        newer or restrictive value never asked for."""
+        return sorted(k for k in self._preserved if k in type(self).model_fields)
+
+    def unknown_keys(self) -> list[str]:
+        """Keys this process does not know (a newer server's), kept in the file."""
+        return sorted(k for k in self._preserved if k not in type(self).model_fields)
+
     @field_validator("interim_triage")
     @classmethod
     def _check_interim_triage(cls, v: str | None) -> str | None:

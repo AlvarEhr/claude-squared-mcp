@@ -25,16 +25,22 @@ class BackendCapabilities:
     flag defaults to False: a new adapter fails closed.
 
     steer: a follow-up can join a running turn (``pair_send_async``).
-    soft_stop: ``pair_stop`` can cancel a turn and keep the process.
     fork / rewind: ``pair_fork`` / ``pair_rewind_points`` + ``pair_rewind``.
-    handoff_source / handoff_target: ``pair_handoff`` from / to this backend.
+    handoff_source: ``pair_handoff`` from this backend.
     connectors: per-pair ``mcp_whitelist``.
     api_billing: ``pair_billing(billing="api")``.
     invoke: ``pair_invoke`` (a slash command or skill as a turn).
     native_context: ``pair_context`` reads the backend's own figure.
-    shutdown_survival: a running turn outlives its MCP server.
     warm_runtime: turns run in a long-lived process registered with the
-        runtime registry (``runtime.WarmRuntime``)."""
+        runtime registry (``runtime.WarmRuntime``).
+
+    Informational only — nothing dispatches on these yet, so setting one
+    grants no behavior (review 2026-12-30); a server that starts relying on
+    one must add the check:
+    soft_stop: ``pair_stop`` can cancel a turn and keep the process.
+    handoff_target: ``pair_handoff`` to this backend (the handoff code
+        still names Codex as the only target).
+    shutdown_survival: a running turn outlives its MCP server."""
 
     steer: bool = False
     soft_stop: bool = False

@@ -1090,9 +1090,44 @@ def _prepare_exclusive_writer(spec: PairSpec, should_stop=None, timeout=None) ->
     """Before this process writes the pair's conversation outside a warm
     runtime it owns: the adapter's hand-over hook (Codex: retire an
     app-server runtime another MCP process holds on the thread; a no-op by
-    default). A backend with no adapter here has nothing to hand over."""
-    if spec.backend in _ADAPTERS:
-        _adapter_class(spec).prepare_exclusive_writer(spec, should_stop, timeout)
+    default). A backend with no adapter here has nothing to hand over.
+
+    The registered class, not ``_adapter_class``: that validates the stored
+    ``backend_options.runtime``, so an invalid one (a downgrade, a newer
+    option) made ``pair_update`` refuse the very update that repairs it
+    (review 2026-12-30). Both Codex adapters share this hook."""
+    cls = _ADAPTERS.get(spec.backend)
+    if cls is not None:
+        cls.prepare_exclusive_writer(spec, should_stop, timeout)
+
+
+def _create_backend(backend: str | None, model: str | None, defaults: settings_mod.PairDefaults) -> str:
+    """pair_create's backend: explicit > inferred from the per-call model >
+    defaults > claude. May name a backend with no adapter here; the caller
+    refuses it."""
+    if backend is not None:
+        be = str(backend).strip().lower()
+        be = _BACKEND_ALIASES.get(be, be)
+        if be not in models_mod.BACKENDS:
+            raise PairError(f"backend must be one of {list(models_mod.BACKENDS)} (got {backend!r})")
+    elif model is not None and model != "match-parent":
+        # An explicit model names its backend (either way) before any default.
+        be = infer_backend(model)
+    elif defaults.backend:
+        # A default backend this server has no adapter for (set by a newer
+        # server) is refused by the caller: never Claude in its place (review
+        # 2026-12-30). An explicit backend or model still wins above.
+        be = defaults.backend
+    elif "backend" in defaults.ignored_fields():
+        # Kept in the file but not a backend this server knows: refuse too.
+        raise PairError("the default backend in pair_settings is not one this MCP server knows "
+                        "(written by a newer claude-squared?). Pass backend= or model=, update "
+                        "and restart the server, or set pair_settings_set(backend=...).")
+    elif model is None and defaults.model and infer_backend(defaults.model) == "codex":
+        be = "codex"
+    else:
+        be = "claude"
+    return be
 
 
 def _require_rewind(spec: PairSpec, tool: str) -> None:
@@ -1332,24 +1367,11 @@ def pair_create(
         parent_model: Explicit hint for ``model="match-parent"`` (skips detection).
         verbose: If True, return full JSON instead of one-line summary.
     """
-    # Backend: explicit > inferred from the per-call model > defaults > claude.
+    # One read of defaults.json for the whole create: the backend and the
+    # permissions/dirs it gets must come from the same file contents
+    # (review 2026-12-30: a change between two reads mixed them).
     _defaults = settings_mod.load_defaults()
-    if backend is not None:
-        be = str(backend).strip().lower()
-        be = _BACKEND_ALIASES.get(be, be)
-        if be not in models_mod.BACKENDS:
-            raise PairError(f"backend must be one of {list(models_mod.BACKENDS)} (got {backend!r})")
-    elif model is not None and model != "match-parent":
-        # An explicit model names its backend (either way) before any default.
-        be = infer_backend(model)
-    elif _defaults.backend and _defaults.backend in _ADAPTERS:
-        # A default backend this server has no adapter for (set by a newer
-        # server) counts as unset here.
-        be = _defaults.backend
-    elif model is None and _defaults.model and infer_backend(_defaults.model) == "codex":
-        be = "codex"
-    else:
-        be = "claude"
+    be = _create_backend(backend, model, _defaults)
     if be not in _ADAPTERS:
         raise _no_adapter(be, "pair_create")
     _agy_notes: list[str] = []
@@ -1393,6 +1415,7 @@ def pair_create(
     # surface in the response — agent always sees what model/effort actually got
     # applied, even when defaults silently filled in or when coercion fired.
     resolved, transparency_msgs = _resolve_pair_create_args(
+        defaults=_defaults,
         model=model,
         effort=effort,
         permission_mode=permission_mode,
@@ -1728,6 +1751,15 @@ def pair_forget(name: str, archive: bool = True) -> str:
                 return _forget_pair(name, archive) + warning
         except FileLockTimeout:
             raise PairError(f"Pair '{name}' is busy; pair_stop it before forgetting.")
+    spec = reg_mod.get_pair(name)
+    if spec.backend not in _ADAPTERS:
+        # This server can't see or stop that backend's work, and checking
+        # its tasks raced a queued send and a re-registration (review
+        # 2026-12-30): forget it where the backend runs. pair_list and
+        # pair_info still show it here.
+        raise UnsupportedForBackend("pair_forget", spec.backend, name,
+                                    f"this MCP server can't run {spec.backend} pairs, so forget it "
+                                    f"from a session whose server supports them")
     return _forget_pair(name, archive)
 
 
@@ -1777,11 +1809,7 @@ def _forget_pair(name: str, archive: bool) -> str:
     if archive:
         ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
         try:
-            if spec.backend in _ADAPTERS:
-                archived, archive_note = _archive_transcript(_adapter_for(spec), spec, f"{name}-{ts}")
-            else:
-                archive_failed = (f"transcript not archived: this MCP server has no adapter for the "
-                                  f"{spec.backend} backend")
+            archived, archive_note = _archive_transcript(_adapter_for(spec), spec, f"{name}-{ts}")
         except OSError as e:
             # The pair is already out of the registry: finish the cleanup
             # below and report the copy instead of failing half-way.
@@ -3075,6 +3103,7 @@ def _resolve_pair_create_args(
     parent_model: str | None = None,
     backend: str = "claude",
     context_window: str | None = None,
+    defaults: settings_mod.PairDefaults | None = None,
 ) -> tuple[dict, list[str]]:
     """Resolve per-call args + defaults file + hardcoded fallback into a
     concrete dict of values to pass to PairSpec. Returns ``(resolved_dict,
@@ -3091,7 +3120,8 @@ def _resolve_pair_create_args(
     rejected on Codex. Permission and context_window are normalized to the
     neutral vocabulary with a note when an alias was used.
     """
-    defaults = settings_mod.load_defaults()
+    if defaults is None:  # pair_create passes the copy it chose the backend from
+        defaults = settings_mod.load_defaults()
     messages: list[str] = []
 
     def _layered(per_call, default_val, fallback):
@@ -3110,6 +3140,13 @@ def _resolve_pair_create_args(
         default_model = None
     resolved_model = _layered(model, default_model, _HARDCODED_DEFAULTS["model"] if backend == "claude" else None)
     resolved_effort = _layered(effort, defaults.effort, _HARDCODED_DEFAULTS["effort"])
+    if permission_mode is None and "permission_mode" in defaults.ignored_fields():
+        # The stored level is invalid here (a newer or mistyped spelling):
+        # falling back to ``auto`` could widen what the user chose, so refuse
+        # until the call names a level (review 2026-12-30). The file keeps it.
+        raise PairError("the default permission_mode in pair_settings is not a level this MCP "
+                        "server accepts. Pass permission_mode= on this call, or fix it with "
+                        "pair_settings_set(permission_mode=...).")
     resolved_perm = _layered(
         permission_mode, defaults.permission_mode, _HARDCODED_DEFAULTS["permission_mode"]
     )
@@ -5206,6 +5243,8 @@ def pair_tool_detail(
     """
     spec = reg_mod.get_pair(name)
     log_dir = reg_mod.logs_dir() / name
+    if spec.backend not in _ADAPTERS:
+        raise _no_adapter(spec.backend, "pair_tool_detail", name)
     if spec.backend not in ("claude", "codex", "antigravity"):
         # [T-N] lookups read Claude JSONL, Codex tool items or agy's records.
         raise UnsupportedForBackend("pair_tool_detail", spec.backend, name, "no tool-detail reader for it yet")
@@ -5544,6 +5583,8 @@ def pair_settings_get(verbose: bool = False) -> str:
     if verbose:
         return json.dumps({
             "writable_defaults": defaults.model_dump(),
+            "ignored_defaults": defaults.ignored_fields(),
+            "unknown_default_keys": defaults.unknown_keys(),
             "hardcoded_fallbacks": _HARDCODED_DEFAULTS,
             "paths": paths,
             "env_knobs": env_knobs,
@@ -5582,6 +5623,13 @@ def pair_settings_get(verbose: bool = False) -> str:
     pending = self_update.status_line()
     if pending:
         lines.append(f"      this server: {pending}")
+    # Names only: the raw values are kept in the file, not echoed here.
+    if defaults.ignored_fields():
+        lines.append(f"    ignored (invalid here, kept in the file; shown as unset above): "
+                     f"{', '.join(defaults.ignored_fields())}")
+    if defaults.unknown_keys():
+        lines.append(f"    unknown keys (a newer server's?, kept in the file): "
+                     f"{', '.join(defaults.unknown_keys())}")
     lines.append("")
     lines.append("  File paths:")
     for k, v in paths.items():
@@ -7003,6 +7051,12 @@ def pair_stop(
         return _recover_appserver(name, recover_appserver)
     # Sanity
     spec = reg_mod.get_pair(name)
+    if hard and spec.backend not in _ADAPTERS:
+        # Before the cancellation ladder: the rotation needs the adapter, and
+        # refusing after the .cancel files were written reported a refusal
+        # for work already interrupted (review 2026-12-30). A plain stop
+        # still works without one (the owner's worker polls those files).
+        raise _no_adapter(spec.backend, "pair_stop(hard=True)", name)
 
     actions: list[str] = []
     foreign_implicit = False
@@ -7090,8 +7144,11 @@ def pair_stop(
                     outcome = codex_adapter_mod.stop_detached(detached)
                     if outcome:
                         actions.append(f"{outcome} detached codex child PID {detached.child_pid}")
-        elif (runtime_obj is not None and runtime_obj.is_alive()
-              and spec.backend != "claude"):
+        elif (spec.backend != "claude" and runtime_obj is not None
+              and runtime_obj.is_alive()):
+            # Backend first: a Claude stop polls liveness once, in its own
+            # branch below, so a process exiting in between cannot switch
+            # branches (review 2026-12-30).
             # Another backend's warm runtime (runtime.WarmRuntime). Its soft
             # stop is the task cancellation requested above (its worker polls
             # the .cancel file, as the app-server's does); force kills its
