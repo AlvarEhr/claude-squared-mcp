@@ -335,7 +335,7 @@ class _Base(unittest.TestCase):
             ("cli wait", OK, OK, lambda: CLI._cmd_wait([n, "--timeout", "1"])),
             ("cli stop", OK, OK, lambda: CLI._cmd_stop([n])),
             ("cli notifications", OK, OK, lambda: CLI._cmd_notifications([])),
-            ("pair_forget", OK, OK, lambda: tool(S.pair_forget)(n)),
+            ("pair_forget", OK, REFUSE, lambda: tool(S.pair_forget)(n)),
         ]
 
 
@@ -430,26 +430,18 @@ class KnownBackendWithoutAdapter(_Base):
             tool(S.pair_create)(f"c{uuid.uuid4().hex[:6]}", backend=KNOWN_UNREGISTERED, model="x", cwd=self.cwd)
         self.assertIn(KNOWN_UNREGISTERED, str(cm.exception))
 
-    def test_forget_refuses_while_another_server_runs_it(self):
-        # Review 2026-12-30, finding 3: the name stays taken while a server
-        # with the adapter may still be editing files under it.
-        for extra in ({"execution": "warm"}, {"queued": True}):
-            with self.subTest(**{k: str(v) for k, v in extra.items()}):
-                tid = self._foreign_task(**extra)
-                with self.assertRaises(PairError) as cm:
-                    tool(S.pair_forget)(self.name)
-                self.assertNotIsInstance(cm.exception, UnsupportedForBackend)
-                self.assertIn(tid, str(cm.exception))
-                self.assertIn(self.name, R.load().pairs)
-                self.assertFalse((R.async_dir() / f"{tid}.cancel").exists())
-                (R.async_dir() / f"{tid}.json").unlink()
-
-    def test_forget_after_the_owner_died(self):
-        dead = next(pid for pid in range(4_000_001, 4_100_000, 7) if not A._is_pid_alive(pid))
-        self._foreign_task(execution="warm", owner_pid=dead)
-        out = self.check("pair_forget", lambda: tool(S.pair_forget)(self.name), settle=False, expect=OK)
-        self.assertNotIn(self.name, R.load().pairs)
-        self.assertIn("not archived", out)
+    def test_forget_refused_but_list_and_info_work(self):
+        # Review 2026-12-30: forgetting here raced a send being queued and a
+        # re-registration, so it refuses outright, before touching anything.
+        tid = self._foreign_task(execution="warm")
+        with self.assertRaises(UnsupportedForBackend) as cm:
+            tool(S.pair_forget)(self.name)
+        self.assertIn(f"can't run {KNOWN_UNREGISTERED} pairs", str(cm.exception))
+        self.assertIn(self.name, R.load().pairs)
+        self.assertFalse((R.async_dir() / f"{tid}.cancel").exists())
+        self.assertIn(self.name, self.check("pair_list", lambda: tool(S.pair_list)(), settle=False, expect=OK))
+        self.assertIn(self.name, self.check("pair_info", lambda: tool(S.pair_info)(self.name), settle=False,
+                                            expect=OK))
 
     def test_hard_stop_refuses_before_cancelling(self):
         # Review 2026-12-30, finding 5: the refusal used to come after the
@@ -817,6 +809,20 @@ class StoredDefaults(_Base):
         self.assertIn("Created", self.create(backend=FAKE, model="fake-model", permission_mode="read-only"))
         self.assertEqual(R.get_pair(self.new).permission_mode, "read-only")
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["permission_mode"], "locked-down")
+
+    def test_one_defaults_read_per_create(self):
+        # Review 2026-12-30: the backend and the settings were read from the
+        # file separately, so a write in between mixed two configurations.
+        self.store(permission_mode="read-only")
+        choose = S._create_backend
+
+        def choose_then_rewrite(*args):
+            be = choose(*args)
+            self.store(permission_mode="workspace")  # another writer, between the old reads
+            return be
+        with patch.object(S, "_create_backend", choose_then_rewrite):
+            self.assertIn("Created", self.create(backend=FAKE, model="fake-model"))
+        self.assertEqual(R.get_pair(self.new).permission_mode, "read-only")
 
     def test_ordinary_defaults_unchanged(self):
         extra = str(Path(HOME.name) / "extra")

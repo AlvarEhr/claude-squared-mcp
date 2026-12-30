@@ -1361,7 +1361,11 @@ def pair_create(
         parent_model: Explicit hint for ``model="match-parent"`` (skips detection).
         verbose: If True, return full JSON instead of one-line summary.
     """
-    be = _create_backend(backend, model, settings_mod.load_defaults())
+    # One read of defaults.json for the whole create: the backend and the
+    # permissions/dirs it gets must come from the same file contents
+    # (review 2026-12-30: a change between two reads mixed them).
+    _defaults = settings_mod.load_defaults()
+    be = _create_backend(backend, model, _defaults)
     if be not in _ADAPTERS:
         raise _no_adapter(be, "pair_create")
     if model is not None and be != infer_backend(model) and model != "match-parent" \
@@ -1395,6 +1399,7 @@ def pair_create(
     # surface in the response — agent always sees what model/effort actually got
     # applied, even when defaults silently filled in or when coercion fired.
     resolved, transparency_msgs = _resolve_pair_create_args(
+        defaults=_defaults,
         model=model,
         effort=effort,
         permission_mode=permission_mode,
@@ -1729,27 +1734,15 @@ def pair_forget(name: str, archive: bool = True) -> str:
                 return _forget_pair(name, archive) + warning
         except FileLockTimeout:
             raise PairError(f"Pair '{name}' is busy; pair_stop it before forgetting.")
-    if reg_mod.get_pair(name).backend not in _ADAPTERS:
-        # No adapter here, so nothing local can stop its work: another MCP
-        # server may still be running a turn under this name, and forgetting
-        # would free the name while it edits files (review 2026-12-30).
-        try:
-            with _with_pair_lock(name):
-                spec = reg_mod.get_pair(name)  # re-read under the lock
-                if spec.backend in _ADAPTERS:
-                    raise PairError(f"Pair '{name}' was re-registered while waiting; retry pair_forget.")
-                # A task whose owner died is not running anywhere: no block.
-                live = [tid for tid in async_tasks.list_running_task_ids_for_pair(name)
-                        if (st := async_tasks.load_task(tid)) is not None
-                        and st.status == "running" and async_tasks.owner_alive(st)]
-                if live:
-                    raise PairError(
-                        f"Pair '{name}' has a running or queued task ({', '.join(live)}) on "
-                        f"another MCP server; stop it from a server with the {spec.backend} "
-                        f"adapter before forgetting.")
-                return _forget_pair(name, archive)
-        except FileLockTimeout:
-            raise PairError(f"Pair '{name}' is busy; pair_stop it before forgetting.")
+    spec = reg_mod.get_pair(name)
+    if spec.backend not in _ADAPTERS:
+        # This server can't see or stop that backend's work, and checking
+        # its tasks raced a queued send and a re-registration (review
+        # 2026-12-30): forget it where the backend runs. pair_list and
+        # pair_info still show it here.
+        raise UnsupportedForBackend("pair_forget", spec.backend, name,
+                                    f"this MCP server can't run {spec.backend} pairs, so forget it "
+                                    f"from a session whose server supports them")
     return _forget_pair(name, archive)
 
 
@@ -1799,11 +1792,7 @@ def _forget_pair(name: str, archive: bool) -> str:
     if archive:
         ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
         try:
-            if spec.backend in _ADAPTERS:
-                archived, archive_note = _archive_transcript(_adapter_for(spec), spec, f"{name}-{ts}")
-            else:
-                archive_failed = (f"transcript not archived: this MCP server has no adapter for the "
-                                  f"{spec.backend} backend")
+            archived, archive_note = _archive_transcript(_adapter_for(spec), spec, f"{name}-{ts}")
         except OSError as e:
             # The pair is already out of the registry: finish the cleanup
             # below and report the copy instead of failing half-way.
@@ -3089,6 +3078,7 @@ def _resolve_pair_create_args(
     parent_model: str | None = None,
     backend: str = "claude",
     context_window: str | None = None,
+    defaults: settings_mod.PairDefaults | None = None,
 ) -> tuple[dict, list[str]]:
     """Resolve per-call args + defaults file + hardcoded fallback into a
     concrete dict of values to pass to PairSpec. Returns ``(resolved_dict,
@@ -3105,7 +3095,8 @@ def _resolve_pair_create_args(
     rejected on Codex. Permission and context_window are normalized to the
     neutral vocabulary with a note when an alias was used.
     """
-    defaults = settings_mod.load_defaults()
+    if defaults is None:  # pair_create passes the copy it chose the backend from
+        defaults = settings_mod.load_defaults()
     messages: list[str] = []
 
     def _layered(per_call, default_val, fallback):
