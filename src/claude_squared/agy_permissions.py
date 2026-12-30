@@ -69,26 +69,44 @@ def describe(tool_call: dict) -> tuple[str, str | None]:
     return name, target[:200] if isinstance(target, str) else None
 
 
+def _arguments(tool_call: dict, keys) -> dict:
+    """The authoritative arguments: ``rawInput``, a dict. Live frames
+    (agy 1.6.6) repeat them as ``args``; when present it must be a dict
+    that agrees on every key the policy reads. Else PathRejected."""
+    raw = tool_call.get("rawInput")
+    if not isinstance(raw, dict):
+        raise PathRejected("missing or malformed arguments")
+    if "args" in tool_call:
+        args = tool_call["args"]
+        if not isinstance(args, dict) or any(args.get(k) != raw.get(k) for k in keys):
+            raise PathRejected("arguments and args disagree")
+    return raw
+
+
 def _target(tool_call: dict) -> str:
-    """The one canonical file a path tool names, or PathRejected."""
-    candidates = []
-    for key in ("rawInput", "args"):
-        source = tool_call.get(key)
-        if isinstance(source, dict):
-            for k in PATH_KEYS:
-                if k in source:
-                    if not isinstance(source[k], str):
-                        raise PathRejected(f"malformed {k}")
-                    candidates.append(source[k])
+    """The one canonical file a path tool names, or PathRejected. Exactly
+    one path argument, a non-empty string; ``locations`` and diff content,
+    when present, must name the same file."""
+    raw = _arguments(tool_call, PATH_KEYS)
+    named = [k for k in PATH_KEYS if k in raw]
+    if len(named) != 1:
+        raise PathRejected("no target path" if not named else "more than one path argument")
+    if not isinstance(raw[named[0]], str) or not raw[named[0]].strip():
+        raise PathRejected(f"malformed {named[0]}")
+    candidates = [raw[named[0]]]
     locations = tool_call.get("locations") or []
-    if not isinstance(locations, list):
+    content = tool_call.get("content") or []
+    if not isinstance(locations, list) or not isinstance(content, list):
         raise PathRejected("malformed locations")
     for loc in locations:
         if not isinstance(loc, dict) or not isinstance(loc.get("path"), str):
             raise PathRejected("malformed locations")
         candidates.append(loc["path"])
-    if not candidates:
-        raise PathRejected("no target path")
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "diff":
+            if not isinstance(item.get("path"), str):
+                raise PathRejected("malformed diff content")
+            candidates.append(item["path"])
     found = {canonical(c) for c in candidates}
     if len(found) > 1:
         raise PathRejected("locations and arguments name different files")
@@ -174,7 +192,11 @@ def decide(facts: Facts, tool_call: dict) -> Decision:
     if name == "call_mcp_tool":
         return verdict(False, f"MCP tools are denied at {level}")
     if name == "run_command":
-        return verdict(*_command(facts, tool_call.get("rawInput")))
+        try:
+            raw = _arguments(tool_call, ("CommandLine", "BypassSandbox"))
+        except PathRejected as e:
+            return verdict(False, f"malformed command arguments ({e})")
+        return verdict(*_command(facts, raw))
     if is_credential(path, facts.home, facts.appdata):
         return verdict(False, "credential location")
     if name in EDIT_TOOLS and level != "workspace":

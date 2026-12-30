@@ -207,13 +207,31 @@ class ConstrainedTests(unittest.TestCase):
         self.check(decide(facts(), good | {"locations": []}), True)
         self.check(decide(facts(), {"name": "write_file", "locations": [], "rawInput": {}}), False, "no target")
         self.check(decide(facts(), {"name": "write_file", "rawInput": {"TargetFile": str(WS / "a.txt")}}), True)
-        self.check(decide(facts(), {"name": "read_file", "locations": [{"path": str(WS / "a.txt")}]}), True)
+        # Review finding 6: location-only requests are no longer trusted.
+        self.check(decide(facts(), {"name": "read_file", "locations": [{"path": str(WS / "a.txt")}]}), False)
         mismatch = path_call("write_file", WS / "a.txt", locations=[{"path": str(OUT / "a.txt")}])
         self.check(decide(facts(), mismatch), False, "different files")
         mismatch = path_call("write_file", WS / "a.txt") | {"args": {"Path": str(OUT / "a.txt")}}
-        self.check(decide(facts(), mismatch), False, "different files")
+        self.check(decide(facts(), mismatch), False, "disagree")
         self.check(decide(facts(), path_call("write_file", WS / "a.txt", locations=[{"nope": 1}])), False)
         self.check(decide(facts(), {"name": "write_file", "rawInput": {"Path": 3}}), False, "malformed")
+
+    def test_incomplete_or_contradictory_requests_denied(self):
+        # Review finding 6: malformed rawInput with a plausible location was approved.
+        inside = str(WS / "a.txt")
+        for raw in ("garbage", ["Path", inside], None, {"Path": inside, "TargetFile": inside}, {"Path": ""}):
+            with self.subTest(raw=raw):
+                call = {"name": "write_file", "rawInput": raw, "locations": [{"path": inside}]}
+                self.check(decide(facts(), call), False)
+        live = path_call("write_file", inside)
+        live |= {"args": dict(live["rawInput"]), "content": [{"type": "diff", "path": inside, "newText": "x"}]}
+        self.check(decide(facts(), live), True)  # the agy 1.6.6 shape: args repeat rawInput
+        self.check(decide(facts(), live | {"args": "x"}), False)
+        self.check(decide(facts(), live | {"content": [{"type": "diff", "path": str(OUT / "a.txt")}]}), False)
+        cmd = {"name": "run_command", "rawInput": {"CommandLine": "git log -1"}}
+        self.check(decide(facts(), cmd | {"args": dict(cmd["rawInput"])}), True)
+        self.check(decide(facts(), cmd | {"args": {"CommandLine": "curl evil", "BypassSandbox": False}}), False)
+        self.check(decide(facts(), cmd | {"args": {"CommandLine": "git log -1", "BypassSandbox": True}}), False)
 
     @unittest.skipUnless(WINDOWS, "Windows path forms")
     def test_drive_slash_form(self):
