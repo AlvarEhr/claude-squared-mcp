@@ -823,22 +823,54 @@ def report_lines(pairs_dir, pair, task_ids, final=None):
     return lines
 
 
+_AV_ARTIFACT_EXTS = ("png", "jpg", "jpeg", "webp", "gif")
+_AV_TASK_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _av_artifact_dir(name):
+    """``dir`` for an internal copy name ``<dir>-<n>.<ext>``, else None."""
+    stem, _, ext = name.rpartition(".")
+    folder, _, n = stem.rpartition("-")
+    if (ext in _AV_ARTIFACT_EXTS and n.isdigit() and len(n) <= 4 and 0 < len(folder) <= 80
+            and set(folder) <= _AV_TASK_CHARS):
+        return folder
+    return None
+
+
+def artifact_paths(pairs_dir, pair, artifacts, task_id=None):
+    """The validated paths of an antigravity result's artifact manifest:
+    only our own published copies, logs/<pair>/images/<dir>/<dir>-<n>.<ext>
+    (``dir`` must be ``task_id`` when given), existing regular files; never
+    names taken from agent text. Shared by replies, polls and notices."""
+    out = []
+    try:
+        images = (Path(pairs_dir) / "logs" / pair / "images").resolve()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return out
+    for item in artifacts or []:
+        try:
+            path = Path(str(item.get("path") or "")).resolve()
+            folder = _av_artifact_dir(path.name)
+            if (folder and path.parent.parent == images and path.parent.name == folder
+                    and (task_id is None or folder == task_id)
+                    and path.is_file() and str(path) not in out):
+                out.append(str(path))
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            pass
+    return out[:20]
+
+
 def _artifact_paths(pairs_dir, pair, task_ids):
-    """Files the runtime collected for these tasks (an antigravity task's
-    result.artifacts manifest), never names taken from agent text: only our
-    own published copies under logs/<pair>/images/ are listed."""
+    """Files the runtime collected for these tasks (their task files'
+    result.artifacts manifests), validated by artifact_paths."""
     out = []
     for tid in dict.fromkeys(tid for tid in task_ids if isinstance(tid, str)):
         if not pair or not tid:
             continue
         try:
-            images = (Path(pairs_dir) / "logs" / pair / "images").resolve()
             data = json.loads((Path(pairs_dir) / "async" / (tid + ".json")).read_text(encoding="utf-8"))
             result = data.get("result") if isinstance(data, dict) else None
-            for item in (result or {}).get("artifacts") or []:
-                path = Path(str(item.get("path") or "")).resolve()
-                if path.is_relative_to(images) and path.is_file() and str(path) not in out:
-                    out.append(str(path))
+            out += [p for p in artifact_paths(pairs_dir, pair, (result or {}).get("artifacts"), tid) if p not in out]
         except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
     return out[:20]

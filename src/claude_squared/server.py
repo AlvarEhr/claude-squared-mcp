@@ -461,6 +461,10 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
         footer_parts.append(f"log {short_log}:{r.log_line_start}-{r.log_line_end}")
     if r.subagent_logs:
         footer_parts.append(f"+{len(r.subagent_logs)} sub-agent log{'s' if len(r.subagent_logs) != 1 else ''}")
+    if r.artifacts:  # antigravity only: the runtime's own validated copies
+        files = activity_mod.artifact_paths(reg_mod.pairs_dir(), r.name, r.artifacts)
+        if files:
+            lines.append("Generated files: " + ", ".join(files))
     lines.append(f"\n[{r.name}: " + ", ".join(footer_parts) + "]")
     # v0.11.0 model-handling signals — surfaced prominently so a silent model
     # swap or a safety block is obvious rather than buried.
@@ -3737,7 +3741,7 @@ def _drop_absent_link_fields(data: dict) -> dict:
             data.pop(key, None)
     result = data.get("result")
     if isinstance(result, dict):
-        for key in ("background_launch_ids", "earlier_responses"):
+        for key in ("background_launch_ids", "earlier_responses", "artifacts"):
             if result.get(key) is None:
                 result.pop(key, None)
     return data

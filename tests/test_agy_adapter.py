@@ -130,6 +130,28 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("Files: ") for line in lines), lines)
         self.assertIn(state.result.artifacts[0]["path"], lines[-1])
 
+    def test_image_paths_in_send_and_poll_replies(self):
+        # Review finding 12: the path was only in the report and notices.
+        self.create()
+        long = "IMAGE REPLY:" + "word " * 300 + "<summary>drew it</summary>"
+        sync = call("send", self.name, long)
+        self.assertIn("Generated files: ", sync)
+        tid = task_id(call("send_async", self.name, long))
+        state = self.wait(tid)
+        path = state.result.artifacts[0]["path"]
+        for kwargs in ({}, {"summary": True}):
+            with self.subTest(**kwargs):
+                self.assertIn(path, call("poll", tid, **kwargs))
+        # Only our own copies, by layout and name: a forged manifest entry is dropped.
+        forged = self.cwd / "x.png"
+        forged.write_bytes(b"x")
+        self.assertEqual(activity.artifact_paths(registry.pairs_dir(), self.name, [{"path": str(forged)}]), [])
+        self.assertEqual(activity.artifact_paths(registry.pairs_dir(), self.name, state.result.artifacts, "other"), [])
+        # Review finding 19: other backends' verbose results gain no artifacts key.
+        from claude_squared.models import SendResult
+        plain = SendResult(name="c", response="r", session_id="s", model_used="m", duration_ms=1)
+        self.assertNotIn("artifacts", server._drop_absent_link_fields({"result": plain.model_dump(mode="json")})["result"])
+
     def test_steer_and_soft_stop_through_server(self):
         self.create()
         tid = task_id(call("send_async", self.name, "REPLY:first SLOW:6"))
