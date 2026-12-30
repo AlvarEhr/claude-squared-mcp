@@ -47,6 +47,11 @@ MODE = {"read-only": "default", "plan": "plan", "workspace": "default", "auto": 
 APPEND = ("A manager session drives you through claude-squared and reads your replies. Keep reports "
           "concise; end a substantial report with a <summary> block. A refused tool call ends your "
           "turn: don't try to work around a refusal; say what you needed instead.")
+# Google's image model answers 503 intermittently (12 of 25 calls on
+# 2026-12-30, both models, any level) and has its own allowance (429).
+IMAGE_RETRY = ("If image generation fails with HTTP 503 or \"no capacity\", wait a few seconds and try again, "
+               "up to 3 more times. On HTTP 429 or an exhausted quota, don't retry. Either way, give the exact "
+               "error and any reset time in your reply.")
 LEVEL_RULES = {
     "read-only": "You are read-only: don't edit files. Commands run in a sandbox that blocks writes and "
                  "network; reads outside the workspace are refused.",
@@ -764,7 +769,7 @@ def command_refusal(commands, message) -> str | None:
 
 
 def preamble_text(spec, level: str, profile: str | None) -> str:
-    parts = [f"You are pair '{spec.name}'.", f"Permission level: {level}. {LEVEL_RULES[level]}"]
+    parts = [f"You are pair '{spec.name}'.", f"Permission level: {level}. {LEVEL_RULES[level]}", IMAGE_RETRY]
     if spec.purpose:
         parts.append(f"Purpose: {spec.purpose}")
     if profile:

@@ -133,6 +133,22 @@ An image that appeared between turns, or during a turn that follows a stopped
 or failed one, is reported as being of unknown origin, apart from the task's
 own files.
 
+**When image generation fails.** Two different errors come from Google's image
+model, on any agy model and at any level:
+
+- **HTTP 503, "no capacity available"**: intermittent (12 of 25 image calls on
+  one day, with successes seconds apart). A retry usually works, so the
+  pair's instructions tell it to wait a few seconds and try up to 3 more
+  times. If it still fails, resend later.
+- **HTTP 429, "you have exhausted your capacity on this model"**: the image
+  model has its own allowance, separate from the plan's Gemini limits and not
+  shown by `agy usage` (which can still show most of the 5-hour limit left).
+  The error says when it resets; nothing helps before then. The pair doesn't
+  retry it.
+
+Either way the pair is told to quote the exact error and any reset time in
+its reply.
+
 ## Operating notes
 
 - **One writer per conversation.** Two agy processes resuming one

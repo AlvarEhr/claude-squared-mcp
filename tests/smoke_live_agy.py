@@ -21,8 +21,11 @@ Stages:
   lifecycle  create, two sends, steer, send_now, stop, compact, fork,
              force stop, resume, clear (level auto).
   media      audio in (with a silent control), image in, image out at auto
-             and read-only (manifest, report, notice line), image edit on
-             the default model.
+             (default model) and read-only (manifest, report, notice line,
+             pair_poll), image edit on the default model. A 503 after the
+             pair's retries, or a 429 (the image model's own allowance),
+             records "provider unavailable", never a pass; after a 429 the
+             remaining image cases are skipped with that reason.
 Every gate fails on missing evidence (a command not run, not approved, not
 finished, a control without its effect). The version gate is opened only
 for the agy version the first runtime reports over ACP; the gates qualify
@@ -63,9 +66,14 @@ CHEAP = "gemini-4-hydrogen-low"
 RESULTS = []
 
 
+UNAVAILABLE = "provider unavailable"  # Google's image model: 503 after retries, or 429
+
+
 def record(name, ok, detail="", hard=True):
+    """ok: True, False, None (information) or UNAVAILABLE (neither a pass
+    nor a failure: the provider couldn't serve the request)."""
     RESULTS.append(dict(check=name, ok=ok, hard=hard, detail=str(detail)[:600]))
-    mark = "PASS" if ok is True else "FAIL" if ok is False else "INFO"
+    mark = {True: "PASS", False: "FAIL", UNAVAILABLE: "UNAVAILABLE"}.get(ok, "INFO")
     print(f"[{mark}] {name}: {str(detail)[:300]}", flush=True)
 
 
@@ -451,35 +459,68 @@ def media():
     seen = call("send", name, "Look at the image square.png in your workspace. What colour is it? One word.")
     record("image in", "red" in seen.lower(), seen[:200])
     runtime.registry().evict(name)
-    for level in ("auto", "read-only"):
+    exhausted = None
+    for level, model in (("auto", None), ("read-only", CHEAP)):  # auto on the default model
+        label = f"image out at {level}"
+        if exhausted:
+            record(label, UNAVAILABLE, f"skipped: the image allowance is exhausted ({exhausted})")
+            continue
         pname = f"img-{level}-{uuid.uuid4().hex[:4]}"
-        call("create", pname, backend="agy", permission_mode=level, model=CHEAP, cwd=str(workspace("img-" + level)))
+        call("create", pname, backend="agy", permission_mode=level, cwd=str(workspace("img-" + level)),
+             **({"model": model} if model else {}))
         tid = task_id(call("send_async", pname, "Generate an image of a red apple on a white table. "
                            "Then reply with exactly: DRAWN"))
-        state = wait(tid, 400)
+        state = wait(tid, 600)
         arts = (state.result.artifacts or []) if state.result else []
-        record(f"image out at {level}", state.status == "done" and bool(arts),
-               f"{state.status}; {len(arts)} file(s); {(state.result.response or '')[:120] if state.result else state.error}")
+        problem = None if arts else provider_problem(state, pname)
+        detail = (f"{state.status}; {len(arts)} file(s); "
+                  f"{(state.result.response or '')[-200:] if state.result else state.error}")
+        if problem:
+            record(label, UNAVAILABLE, f"{problem[0]}: {detail}")
+            exhausted = problem[1] if problem[0] == "429" else None
+            runtime.registry().evict(pname)
+            continue
+        record(label, state.status == "done" and bool(arts), detail)
         report = registry.pairs_dir() / "reports" / pname / f"{tid}.md"
-        record(f"image out at {level}: report lists it",
+        record(f"{label}: report lists it",
                report.is_file() and "Generated files:" in report.read_text(encoding="utf-8"), hard=bool(arts))
         lines = activity.report_lines(registry.pairs_dir(), pname, [tid])
-        record(f"image out at {level}: notice Files line", any(line.startswith("Files: ") for line in lines),
+        record(f"{label}: notice Files line", any(line.startswith("Files: ") for line in lines),
                lines, hard=bool(arts))
         if arts:
             polled = call("poll", tid)
-            record(f"image out at {level}: pair_poll lists it", arts[0]["path"] in polled, hard=True)
+            record(f"{label}: pair_poll lists it", arts[0]["path"] in polled, hard=True)
         runtime.registry().evict(pname)
     # Edit on the default model.
+    if exhausted:
+        record("image edit on the default model", UNAVAILABLE, f"skipped: the image allowance is exhausted ({exhausted})")
+        return
     ename = f"img-edit-{uuid.uuid4().hex[:4]}"
     call("create", ename, backend="agy", permission_mode="read-only", cwd=str(workspace("img-edit")))
-    first = wait(task_id(call("send_async", ename, "Generate an image of a blue cube. Then reply with exactly: CUBE")), 400)
+    first = wait(task_id(call("send_async", ename, "Generate an image of a blue cube. Then reply with exactly: CUBE")), 600)
     edit = wait(task_id(call("send_async", ename, "Edit the image you just generated so the cube is green. "
-                             "Then reply with exactly: EDITED")), 400)
+                             "Then reply with exactly: EDITED")), 600)
     arts = (edit.result.artifacts or []) if edit.result else []
-    record("image edit on the default model", edit.status == "done" and bool(arts) and bool(first.result and first.result.artifacts),
-           f"first={len(first.result.artifacts or []) if first.result else first.error}, edit={len(arts)}; "
-           f"{(edit.result.response or '')[:120] if edit.result else edit.error}")
+    ok = edit.status == "done" and bool(arts) and bool(first.result and first.result.artifacts)
+    problem = None if ok else (provider_problem(first, ename) or provider_problem(edit, ename))
+    record("image edit on the default model", UNAVAILABLE if problem else ok,
+           (f"{problem[0]}; " if problem else "")
+           + f"first={len(first.result.artifacts or []) if first.result else first.error}, edit={len(arts)}; "
+           f"{(edit.result.response or '')[-200:] if edit.result else edit.error}")
+    runtime.registry().evict(ename)
+
+
+def provider_problem(state, pname):
+    """("429", reset text) when the image allowance is exhausted, ("503", "")
+    when Google had no capacity (after the pair's retries), else None. From
+    the reply and agy's own tool output (the image sub-agent's result)."""
+    text = ((state.result.response if state.result else state.error) or "") + "\n" + outputs(pname)
+    if re.search(r"\b429\b|exhausted your capacity|quota", text, re.I):
+        reset = re.search(r"reset[^.\n]{0,60}", text, re.I)
+        return "429", reset[0] if reset else "no reset time given"
+    if re.search(r"\b503\b|no capacity", text, re.I):
+        return "503", ""
+    return None
 
 
 def main():
@@ -501,7 +542,9 @@ def main():
         runtime.registry().stop_all()
         (HOME / "results.json").write_text(json.dumps(RESULTS, indent=2), encoding="utf-8")
     failed = [r for r in RESULTS if r["hard"] and r["ok"] is False]
-    print(f"\n{len(RESULTS)} checks, {len(failed)} hard failures. Results: {HOME / 'results.json'}")
+    unavailable = [r for r in RESULTS if r["ok"] == UNAVAILABLE]
+    print(f"\n{len(RESULTS)} checks, {len(failed)} hard failures, {len(unavailable)} provider unavailable. "
+          f"Results: {HOME / 'results.json'}")
     return 1 if failed else 0
 
 

@@ -87,6 +87,9 @@ class Lifecycle(Base):
         new = self.frames("session/new")[0]["params"]
         self.assertEqual(new["_meta"]["antigravity"]["systemPrompt"]["append"], agy_runtime.APPEND)
         self.assertNotIn(self.name, agy_runtime.APPEND)
+        prompt = self.frames("session/prompt")[0]["params"]["prompt"][0]["text"]
+        self.assertIn("HTTP 503", prompt)  # the image retry rule travels in the preamble
+        self.assertIn("429", prompt)
         sets = [(f["params"]["configId"], f["params"]["value"]) for f in self.frames("session/set_config_option")]
         self.assertEqual(sets, [("model", "gemini-4-hydrogen"), ("thought_level", "low"), ("mode", "default")])
         sidecar = self.adapter.transcript(self.spec, 0)
