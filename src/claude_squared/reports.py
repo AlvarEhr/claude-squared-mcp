@@ -47,7 +47,12 @@ def earlier_reply_lines(r: SendResult) -> list[str]:
 
 def write_report(state: AsyncTaskState, lead=(), tail=()) -> tuple[Path, int]:
     result = state.result
-    reply = "\n".join([*lead, *earlier_reply_lines(result), result.response, *tail])
+    # Antigravity: the runtime's artifact manifest, never names from agent text.
+    files = [f"- {a.get('path')} ({a.get('kind')}, {a.get('bytes') or 0:,} bytes)"
+             for a in getattr(result, "artifacts", None) or [] if isinstance(a, dict) and a.get("path")]
+    if files:
+        tail = (*tail, "", "Generated files:", *files)
+    reply ="\n".join([*lead, *earlier_reply_lines(result), result.response, *tail])
     root = registry.pairs_dir() / "reports"
     target = root / state.pair_name / (state.task_id + ".md")
     if not target.resolve().is_relative_to(root.resolve()):

@@ -49,7 +49,7 @@ class Base(unittest.TestCase):
                              model="gemini-4-hydrogen", effort="low", permission_mode=self.level, cwd=str(self.cwd))
         self.reg = runtime.RuntimeRegistry()
         self.log = Path(HOME.name) / f"{self.name}.frames.jsonl"
-        env = patch.dict(os.environ, {"FAKE_AGY_LOG": str(self.log)})
+        env = patch.dict(os.environ, {"FAKE_AGY_LOG": str(self.log), "FAKE_BRAIN": str(AGY_HOME / "brain")})
         for p in (patch.object(runtime, "_REGISTRY", self.reg),
                   patch.object(agy_process, "agy_command", return_value=[sys.executable, "-u", str(FAKE)]),
                   patch.object(AG, "agy_home", return_value=AGY_HOME), env):

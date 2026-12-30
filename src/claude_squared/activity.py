@@ -446,6 +446,10 @@ _AV_COMPACT_MARGIN = 30000
 def compaction_point(window, backend="claude", auto_compact_token_limit=None):
     """Estimated context size at which the CLI auto-compacts, or None (also
     for a backend with no estimate here: no alert rather than Claude's)."""
+    if backend == "antigravity":
+        # agy's auto-compaction point is unknown (compaction is manager-driven):
+        # alert against the real window it reports.
+        return window if isinstance(window, int) and window > 0 else None
     if backend not in ("claude", "codex"):
         return None
     if backend == "codex":
@@ -812,7 +816,32 @@ def report_lines(pairs_dir, pair, task_ids, final=None):
         except (OSError, ValueError, TypeError, RuntimeError):
             pass
     mark = final if len(found) > 1 and any(tid == final for tid, _ in found) else None
-    return [("Report (final): " if tid == mark else "Report: ") + path for tid, path in found]
+    lines = [("Report (final): " if tid == mark else "Report: ") + path for tid, path in found]
+    files = _artifact_paths(pairs_dir, pair, task_ids)
+    if files:
+        lines.append("Files: " + ", ".join(files))
+    return lines
+
+
+def _artifact_paths(pairs_dir, pair, task_ids):
+    """Files the runtime collected for these tasks (an antigravity task's
+    result.artifacts manifest), never names taken from agent text: only our
+    own published copies under logs/<pair>/images/ are listed."""
+    out = []
+    for tid in dict.fromkeys(tid for tid in task_ids if isinstance(tid, str)):
+        if not pair or not tid:
+            continue
+        try:
+            images = (Path(pairs_dir) / "logs" / pair / "images").resolve()
+            data = json.loads((Path(pairs_dir) / "async" / (tid + ".json")).read_text(encoding="utf-8"))
+            result = data.get("result") if isinstance(data, dict) else None
+            for item in (result or {}).get("artifacts") or []:
+                path = Path(str(item.get("path") or "")).resolve()
+                if path.is_relative_to(images) and path.is_file() and str(path) not in out:
+                    out.append(str(path))
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            pass
+    return out[:20]
 
 
 REPLY_EXCERPT_CHARS = 600

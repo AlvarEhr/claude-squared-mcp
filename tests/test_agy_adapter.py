@@ -1,0 +1,165 @@
+"""Antigravity through the MCP server's tool functions, with the fake ACP
+agent (fake_agy_acp.py) as agy: creation rules (D10, aliases, model split,
+disallowed_tools), the disclosures, send/steer/stop/fork/clear, transcript
+and tool detail, and the artifact manifest in reports and notices. Offline;
+all package state in a fresh home; agy's own folder is a temp dir."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+SCRATCH = ROOT / ".test-homes"
+SCRATCH.mkdir(exist_ok=True)
+HOME = tempfile.TemporaryDirectory(dir=SCRATCH, prefix="agyad-", ignore_cleanup_errors=True)
+os.environ.update(CLAUDE_HOME=str(Path(HOME.name) / "claude"), CODEX_HOME=str(Path(HOME.name) / "codex"))
+AGY_HOME = Path(HOME.name) / "agy-home"
+os.environ["FAKE_BRAIN"] = str(AGY_HOME / "brain")
+FAKE = Path(__file__).with_name("fake_agy_acp.py")
+
+from claude_squared import activity, agy_process, async_tasks, registry, runtime, server  # noqa: E402
+from claude_squared.adapters import antigravity as AG  # noqa: E402
+from claude_squared.errors import PairError, UnsupportedForBackend  # noqa: E402
+
+
+def call(name, *args, **kwargs):
+    f = getattr(server, "pair_" + name)
+    f = getattr(f, "fn", f)
+    out = f(*args, **kwargs)
+    return asyncio.run(out) if asyncio.iscoroutine(out) else out
+
+
+def task_id(handle):
+    return re.search(r"Async task: (\S+)", handle)[1]
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.name = "g" + uuid.uuid4().hex[:6]
+        self.cwd = Path(HOME.name) / ("ws-" + self.name)
+        self.cwd.mkdir()
+        self.reg = runtime.RuntimeRegistry()
+        for p in (patch.object(runtime, "_REGISTRY", self.reg),
+                  patch.object(agy_process, "agy_command", return_value=[sys.executable, "-u", str(FAKE)]),
+                  patch.object(AG, "agy_home", return_value=AGY_HOME),
+                  patch.dict(os.environ, {"FAKE_BRAIN": str(AGY_HOME / "brain")})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.reg.stop_all)
+
+    def create(self, level="workspace", **kwargs):
+        reply = call("create", self.name, backend="agy", permission_mode=level, cwd=str(self.cwd),
+                     model=kwargs.pop("model", "gemini-4-hydrogen-low"), **kwargs)
+        self.addCleanup(self._forget, self.name)
+        return reply
+
+    def _forget(self, name):
+        try:
+            registry.remove_pair(name)
+        except Exception:
+            pass
+
+    def wait(self, tid, status="done"):
+        state = async_tasks.wait_for_task(tid, 10)
+        self.assertEqual(state.status, status, state.error)
+        return state
+
+    def test_explicit_level_required_and_aliases(self):
+        with self.assertRaises(PairError) as cm:
+            call("create", self.name, backend="gemini", cwd=str(self.cwd))
+        self.assertIn("explicit permission_mode", str(cm.exception))
+        reply = self.create()
+        spec = registry.get_pair(self.name)
+        self.assertEqual((spec.backend, spec.model, spec.effort), ("antigravity", "gemini-4-hydrogen", "low"))
+        self.assertNotEqual(spec.session_id, "pending-create")
+        self.assertIn("builds and tests that write files fail", reply)
+        self.assertIn(".env files included", reply)
+
+    def test_default_model_and_auto_disclosure(self):
+        reply = call("create", self.name, backend="antigravity", permission_mode="auto", cwd=str(self.cwd))
+        self.addCleanup(self._forget, self.name)
+        spec = registry.get_pair(self.name)
+        self.assertEqual((spec.model, spec.effort), ("gemini-4-neon", "high"))
+        self.assertIn("Antigravity auto can write outside the workspace", reply)
+        self.assertIn("Antigravity auto can write outside the workspace", call("info", self.name))
+
+    def test_update_to_auto_discloses_and_disallowed_rules(self):
+        with self.assertRaises(PairError):
+            self.create(disallowed_tools=["read_file"])
+        self.create(disallowed_tools=["run_command(git push*)"])
+        with self.assertRaises(PairError):
+            call("update", self.name, permission_mode="auto")  # its rule can't be enforced at auto
+        call("update", self.name, disallowed_tools=[])
+        reply = call("update", self.name, permission_mode="auto")
+        self.assertIn("Antigravity auto can write outside the workspace", reply)
+
+    def test_default_backend_refused(self):
+        with self.assertRaises(UnsupportedForBackend):
+            call("settings_set", backend="agy")
+
+    def test_send_transcript_tool_detail(self):
+        self.create()
+        reply = call("send", self.name, "REPLY:hello")
+        self.assertIn("PREAMBLE hello", reply)
+        target = str(self.cwd / "f.txt")
+        call("send", self.name, "PERM:" + json.dumps({"name": "write_file", "kind": "edit", "rawInput": {
+            "Path": target}, "locations": [{"path": target}]}) + "\nREPLY:wrote")
+        transcript = call("transcript", self.name)
+        self.assertIn("hello", transcript)
+        detail = call("tool_detail", self.name, "T-1")
+        self.assertIn("write_file", detail)
+        self.assertIn('"decision": "allow"', detail)
+
+    def test_image_manifest_in_report_and_notice(self):
+        self.create()
+        tid = task_id(call("send_async", self.name, "IMAGE REPLY:drawn"))
+        state = self.wait(tid)
+        self.assertEqual(len(state.result.artifacts), 1)
+        report = registry.pairs_dir() / "reports" / self.name / f"{tid}.md"
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("Generated files:", text)
+        lines = activity.report_lines(registry.pairs_dir(), self.name, [tid])
+        self.assertTrue(any(line.startswith("Files: ") for line in lines), lines)
+        self.assertIn(state.result.artifacts[0]["path"], lines[-1])
+
+    def test_steer_and_soft_stop_through_server(self):
+        self.create()
+        tid = task_id(call("send_async", self.name, "REPLY:first SLOW:6"))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            rt = self.reg.get_or_none(self.name)
+            if rt is not None and rt._current_scope is not None and rt._current_scope.tail is not None:
+                break
+            time.sleep(.05)
+        time.sleep(.3)
+        steered = call("send_async", self.name, "REPLY:second", steer=True)
+        self.assertIn(tid, steered)
+        self.assertEqual(self.wait(tid).result.response, "second")
+        hang = task_id(call("send_async", self.name, "HANG"))
+        time.sleep(1)
+        call("stop", self.name)
+        self.wait(hang, "stopped")
+        self.assertIn("ok", call("send", self.name, "REPLY:ok"))
+
+    def test_fork_gets_its_own_preamble_and_clear(self):
+        self.create()
+        call("send", self.name, "REPLY:one")
+        out = call("fork", self.name, self.name + "-f")
+        self.addCleanup(self._forget, self.name + "-f")
+        self.assertIn(self.name + "-f", out)
+        self.assertIn("PREAMBLE two", call("send", self.name + "-f", "REPLY:two"))
+        old = registry.get_pair(self.name).session_id
+        call("clear", self.name)
+        self.assertNotEqual(registry.get_pair(self.name).session_id, old)
+
+
+if __name__ == "__main__":
+    unittest.main()

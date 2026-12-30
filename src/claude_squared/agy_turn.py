@@ -140,6 +140,7 @@ class Turn:
             self.logged = end
             if content:
                 rt.log("[text] " + runtime._log_preview(content, 2000))
+                rt.sidecar(dict(kind="text", task=self.task_id, text=content))
 
     def injected(self, rt, message, boundary, mid, continuation):
         count, line, stamp = boundary

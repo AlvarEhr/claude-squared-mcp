@@ -69,6 +69,22 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_codex_appserver.py", "-v",
     ]))
+    commands.append(("agy_permissions", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_agy_permissions.py", "-v",
+    ]))
+    commands.append(("agy_media", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_agy_media.py", "-v",
+    ]))
+    commands.append(("agy_runtime", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_agy_runtime.py", "-v",
+    ]))
+    commands.append(("agy_adapter", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_agy_adapter.py", "-v",
+    ]))
     commands.append(("codex_appserver_config", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_codex_appserver_config.py", "-v",

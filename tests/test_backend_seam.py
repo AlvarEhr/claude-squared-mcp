@@ -143,6 +143,11 @@ class _Base(unittest.TestCase):
         self.stack.enter_context(patch.object(M, "BACKENDS", M.BACKENDS + ((FAKE,) if FAKE not in M.BACKENDS else ())))
         if self.registered:
             self.stack.enter_context(patch.dict(S._ADAPTERS, {self.backend: FakeAdapter}))
+        else:
+            # A known backend id this server has no adapter for (antigravity
+            # has one since release 2: take it out for this test).
+            self.stack.enter_context(patch.dict(S._ADAPTERS))
+            S._ADAPTERS.pop(self.backend, None)
         self._install_sentinels()
         self.name = f"p{uuid.uuid4().hex[:6]}"
         self.cwd = str(Path(HOME.name) / "work")
