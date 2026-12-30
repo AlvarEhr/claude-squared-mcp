@@ -81,6 +81,10 @@ def main(argv: list[str] | None = None) -> int:
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_agy_runtime.py", "-v",
     ]))
+    commands.append(("agy_writer", [
+        "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        "-p", "test_agy_writer.py", "-v",
+    ]))
     commands.append(("agy_adapter", [
         "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
         "-p", "test_agy_adapter.py", "-v",
