@@ -52,7 +52,8 @@ def agy_home() -> Path:
 
 def allow_rules_problem() -> str | None:
     """D11: why the constrained levels can't run, or None. Fails closed on a
-    file that can't be read or parsed; a missing file has no rules. The
+    file that can't be read or parsed, or that isn't a JSON object whose
+    permissions.allow (when present) is a list; a missing file has no rules. The
     contents are never logged."""
     path = agy_home() / "settings.json"
     try:
@@ -62,9 +63,13 @@ def allow_rules_problem() -> str | None:
     except OSError:
         return f"agy's settings ({path}) can't be read"
     try:
-        data = json.loads(raw) if raw.strip() else {}
-        allow = (data.get("permissions") or {}).get("allow") if isinstance(data, dict) else None
+        data = json.loads(raw)
+        permissions = data.get("permissions", {})
+        allow = permissions.get("allow", [])
+        if not isinstance(allow, list):
+            raise ValueError("permissions.allow is not a list")
     except (ValueError, AttributeError):
+        # Not a JSON object, or a permissions / allow of the wrong shape.
         return f"agy's settings ({path}) can't be parsed"
     if allow:
         return (f"agy's settings ({path}) have permissions.allow entries, which could approve calls before "
@@ -72,9 +77,11 @@ def allow_rules_problem() -> str | None:
     return None
 
 
-def split_model(model: str | None, effort: str | None) -> tuple[str, str | None, list[str]]:
+def split_model(model: str | None, effort: str | None, inherited: str | None = None
+                ) -> tuple[str, str | None, list[str]]:
     """Base model plus effort; an effort-suffixed slug (gemini-4-neon-high)
-    is split. Effort is agy's thought_level."""
+    is split. Effort is agy's thought_level: an explicit ``effort`` first,
+    then the slug's suffix, then the pair's ``inherited`` effort."""
     notes = []
     m = (model or DEFAULT_MODEL).strip()
     e = (effort or "").strip().lower() or None
@@ -83,6 +90,7 @@ def split_model(model: str | None, effort: str | None) -> tuple[str, str | None,
         if e and e != match[2]:
             notes.append(f"model {m!r} names effort {match[2]!r}; effort={e!r} wins.")
         m, e = match[1], e or match[2]
+    e = e or (inherited or "").strip().lower() or None
     if e is not None and e not in EFFORTS:
         raise PairError(f"agy effort must be one of {list(EFFORTS)} (got {e!r})")
     return m, e or DEFAULT_EFFORT, notes
@@ -120,7 +128,7 @@ def _profile(spec) -> str | None:
 
 def build_config(spec, *, model=None, effort=None, permission_mode=None) -> AgyConfig:
     level = normalize_permission(permission_mode or spec.permission_mode)
-    m, e, _ = split_model(model or spec.model, effort or spec.effort)
+    m, e, _ = split_model(model or spec.model, effort, inherited=spec.effort)
     if level in CONSTRAINED:
         problem = allow_rules_problem()
         if problem:

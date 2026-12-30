@@ -707,6 +707,15 @@ def _fmt_send_result(r: SendResult, tool: str | None = None, notification: str |
                     f"out-of-sandbox file access, unrestricted OR pair_clear+pair_create with a wider "
                     f"cwd/--add-dir; for a persistent narrow allowlist, pair_update(name, allowed_tools=[...]) (applies at the next send)."
                 )
+            elif backend == "antigravity":
+                # allowed_tools only matters at auto on agy; the constrained
+                # levels decide by level and path alone.
+                remedy = (
+                    f"       2. agy ended the turn on the refusal; nothing was retried. With the USER's OK: "
+                    f"pair_update('{r.name}', extra_dirs=[...]) for files outside the workspace, "
+                    f"permission_mode='workspace' for edits inside it, or 'auto' / 'unrestricted', where "
+                    f"agy approves its own actions (see the auto disclosure). Then re-send."
+                )
             else:
                 remedy = (
                     f"       2. Re-send with `override_permission_mode=\"unrestricted\"`, OR widen access "
@@ -4693,7 +4702,9 @@ def pair_update(
         ``pair_clear`` (rotates session) — the Claude CLI keeps a session's
         first appended system prompt. Codex threads created by 0.19+ get their
         instructions re-sent every turn and pick a change up at the next
-        compaction too. ``""`` clears it. ``cwd``/``extra_dirs`` take effect on
+        compaction too. Antigravity pairs carry it in claude-squared's preamble,
+        re-sent with the next ordinary send after a change (no pair_clear).
+        ``""`` clears it. ``cwd``/``extra_dirs`` take effect on
         next spawn after eviction; a Claude ``cwd`` change also moves the session
         JSONL across project dirs (rejected with recovery hint if move fails).
     """
@@ -4796,7 +4807,7 @@ def _update_pair_impl(
                     _refuse_codex_disallowed(cur_spec.backend, cur_spec.disallowed_tools, fields["permission_mode"])
                 if model is not None or effort is not None:
                     _m, _e, _n = agy_adapter_mod.split_model(fields.get("model", cur_spec.model),
-                                                             fields.get("effort", cur_spec.effort))
+                                                             fields.get("effort"), inherited=cur_spec.effort)
                     fields["model"], fields["effort"] = _m, _e
                     transparency_msgs.extend(_n)
                 if fields.get("permission_mode") == "auto" and cur_spec.permission_mode != "auto":
@@ -5008,6 +5019,12 @@ def _update_pair_impl(
                         f"Note: this thread carries its instructions in its first message; "
                         f"pair_clear('{name}') starts a thread with the new value (as developer "
                         f"instructions).")
+            elif pinned_changed and spec.backend == "antigravity":
+                # The hashed preamble is re-sent when it changes (§5): no
+                # conversation rotation needed.
+                pinned_warning = (
+                    "Note: the new system_prompt_append reaches this conversation with the next ordinary "
+                    "send (in claude-squared's preamble); no pair_clear needed.")
             elif pinned_changed:
                 pinned_warning = (
                     f"Note: {', '.join(pinned_changed)} pinned to existing session. "

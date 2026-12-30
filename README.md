@@ -200,7 +200,7 @@ operating rules are in [docs/antigravity.md](docs/antigravity.md).
 
 | Level | Meaning | Claude `--permission-mode` | Codex `exec` | Antigravity (`agy acp`) |
 |---|---|---|---|---|
-| `read-only` | reads only; every write/exec is denied **and reported back to you** | `manual` (`default` on older CLIs) | `-s read-only` | `default` + `--sandbox`; sandboxed `run_command` only |
+| `read-only` | reads only; every write/exec is denied **and reported back to you** (agy: approved commands run in its write- and network-blocking sandbox) | `manual` (`default` on older CLIs) | `-s read-only` | `default` + `--sandbox`; sandboxed `run_command` only |
 | `plan` | Claude's planning workflow (reads + a written plan) | `plan` | `-s read-only` (nearest) | `plan` + `--sandbox` |
 | `workspace` | edits + commands inside cwd/`extra_dirs` without review; outside → denied and reported | `acceptEdits` | `-s workspace-write` | `default` + `--sandbox`; edits inside the workspace, commands can't write |
 | `auto` (default) | in-workspace work auto-approved; escalations judged by the backend's own reviewer | `auto` | `--approve-for-me` (workspace-write sandbox + guardian review) | `auto`: agy decides (disclosed at create) |

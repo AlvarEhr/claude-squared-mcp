@@ -101,6 +101,47 @@ class AdapterTests(unittest.TestCase):
         reply = call("update", self.name, permission_mode="auto")
         self.assertIn("Antigravity auto can write outside the workspace", reply)
 
+    def test_suffix_effort_beats_inherited(self):
+        # Review finding 17: an update to an effort-suffixed model kept the
+        # pair's inherited effort.
+        self.create()
+        call("update", self.name, model="gemini-4-neon-xhigh")
+        spec = registry.get_pair(self.name)
+        self.assertEqual((spec.model, spec.effort), ("gemini-4-neon", "xhigh"))
+        self.assertEqual(AG.build_config(spec, model="gemini-4-hydrogen-medium").effort, "medium")  # per call
+        self.assertEqual(AG.build_config(spec, model="gemini-4-hydrogen-medium", effort="low").effort, "low")
+        self.assertEqual(AG.build_config(spec, model="gemini-4-hydrogen").effort, "xhigh")  # inherited last
+
+    def test_malformed_settings_fail_closed(self):
+        # Review finding 16: [], null, an empty file and wrong shapes passed D11.
+        settings = AGY_HOME / "settings.json"
+        AGY_HOME.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(settings.unlink, missing_ok=True)
+        bad = ["[]", "null", "", "3", '{"permissions": null}', '{"permissions": []}',
+               '{"permissions": {"allow": false}}', '{"permissions": {"allow": "x"}}', '{"permissions": {"allow": null}}']
+        for text in bad:
+            with self.subTest(text=text):
+                settings.write_text(text, encoding="utf-8")
+                self.assertIn("can't be parsed", AG.allow_rules_problem() or "")
+        for text in ("{}", '{"permissions": {}}', '{"permissions": {"allow": []}}'):
+            with self.subTest(text=text):
+                settings.write_text(text, encoding="utf-8")
+                self.assertIsNone(AG.allow_rules_problem())
+
+    def test_agy_guidance(self):
+        # Review finding 20: Claude-specific remedies on agy pairs.
+        self.create()
+        reply = call("update", self.name, system_prompt_append="Be brief.")
+        self.assertIn("no pair_clear needed", reply)
+        self.assertNotIn(f"Run pair_clear('{self.name}')", reply)
+        from claude_squared.models import PermissionDenial, SendResult
+        denied = SendResult(name=self.name, response="r", session_id="s", model_used="m", duration_ms=1,
+                            backend="antigravity", permission_denials=[PermissionDenial(
+                                tool_name="write_file", tool_use_id="1", reason="outside the workspace")])
+        text = server._fmt_send_result(denied, verbose=True)
+        self.assertIn("agy ended the turn on the refusal", text)
+        self.assertNotIn("allowed_tools", text)
+
     def test_default_backend_refused(self):
         with self.assertRaises(UnsupportedForBackend):
             call("settings_set", backend="agy")
