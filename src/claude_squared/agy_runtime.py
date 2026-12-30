@@ -385,7 +385,11 @@ class AgyRuntime(runtime.WarmRuntimeState):
             return STOPPING
         remaining = turn.remaining()
         if turn.timed_out or (remaining is not None and remaining <= 0):
-            turn.timed_out = True  # recorded: the worker reports a timeout, never a success
+            # Recorded while a prompt is unfinished: the worker reports a
+            # timeout, never a success. A follow-up refused after every prompt
+            # has answered must not discard that answer.
+            if any(not f.done() for f in turn.outstanding):
+                turn.timed_out = True
             return TIMED_OUT
         # A grant needs a prompt agy can actually be running: unfinished and
         # at least partly written, not merely queued behind the writer.

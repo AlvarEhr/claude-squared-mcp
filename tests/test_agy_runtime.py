@@ -907,6 +907,24 @@ class RoundThree(Wire):
         self.until(lambda: self.done)
         self.assertIsInstance(self.done.get("error"), CommandTimeout)
 
+    def test_late_steer_keeps_an_answer_that_came_in_time(self):  # O
+        self.agy.sink.release()
+        self.turn.timeout = 60
+        self.worker()
+        gate, parked = self.hold_worker()
+        parked.wait(3)
+        self.reply(1)  # on time
+        self.until(lambda: self.turn.outstanding[0].done())
+        self.turn.remaining = lambda: 0.0  # the deadline passes before the worker looks
+        with self.rt._input_lock:
+            self.assertEqual(self.turn.admit(lambda: self.rt._blocker(self.turn), lambda: self.fail("sent")),
+                             agy_runtime.TIMED_OUT)
+        self.assertFalse(self.turn.timed_out)
+        self.turn.remaining = lambda: 5.0
+        gate.set()
+        self.until(lambda: self.done)
+        self.assertNotIn("error", self.done)
+
 
 class Visibility(Wire):
     def tool(self, kind, key, **body):
