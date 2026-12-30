@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+from itertools import accumulate
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import stat
 import struct
 import tempfile
 import time
+import zlib
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 TASK_RE = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -86,15 +88,21 @@ def _png(d: bytes) -> tuple[int, int]:
     if len(d) < 8 + 25 + 12 or d[12:16] != b"IHDR" or struct.unpack_from(">I", d, 8)[0] != 13:
         raise ValueError("PNG without a valid IHDR")
     w, h = struct.unpack_from(">II", d, 16)
-    pos = 8
+    pos, idat, view = 8, False, memoryview(d)
     while pos + 12 <= len(d):
         length = struct.unpack_from(">I", d, pos)[0]
         end = pos + 12 + length
         if length > 0x7FFFFFFF or end > len(d):
             raise ValueError("PNG chunk runs past the end of the file")
-        if d[pos + 4:pos + 8] == b"IEND":
+        if zlib.crc32(view[pos + 4:end - 4]) != struct.unpack_from(">I", d, end - 4)[0]:
+            raise ValueError("PNG chunk checksum mismatch")
+        tag = d[pos + 4:pos + 8]
+        idat = idat or (tag == b"IDAT" and length > 0)
+        if tag == b"IEND":
             if end != len(d):
                 raise ValueError("PNG has data after IEND")
+            if not idat:
+                raise ValueError("PNG without image data")
             return w, h
         pos = end
     raise ValueError("PNG without IEND")
@@ -103,36 +111,57 @@ def _png(d: bytes) -> tuple[int, int]:
 def _jpeg(d: bytes) -> tuple[int, int]:
     if len(d) < 4 or d[-2:] != b"\xff\xd9":
         raise ValueError("JPEG without EOI")
-    pos = 2
-    while pos < len(d) - 1:
+    pos, dims, scans = 2, None, 0
+    while True:
         if d[pos] != 0xFF:
             raise ValueError("JPEG marker expected")
-        while pos < len(d) - 1 and d[pos + 1] == 0xFF:  # fill bytes
-            pos += 1
         marker = d[pos + 1]
+        if marker == 0xFF:  # fill byte
+            pos += 1
+            continue
+        if marker == 0xD9:
+            break
         if marker == 0x01 or 0xD0 <= marker <= 0xD8:
             pos += 2
             continue
-        if marker in (0xD9, 0xDA):
-            break
         if pos + 4 > len(d):
-            break
+            raise ValueError("JPEG segment runs past the end of the file")
         length = struct.unpack_from(">H", d, pos + 2)[0]
-        if length < 2 or pos + 2 + length > len(d):
+        if length < 2 or pos + 2 + length > len(d) - 2:
             raise ValueError("JPEG segment runs past the end of the file")
         if marker in _JPEG_SOF:
             if length < 7:
                 raise ValueError("JPEG SOF too short")
             h, w = struct.unpack_from(">HH", d, pos + 5)
-            return w, h
+            dims = (w, h)
         pos += 2 + length
-    raise ValueError("JPEG without a SOF marker")
+        if marker == 0xDA:  # entropy-coded data runs to the next non-RST marker
+            if dims is None:
+                raise ValueError("JPEG without a SOF marker")
+            start = pos
+            while True:
+                pos = d.find(b"\xff", pos)  # always found: the file ends in EOI
+                if d[pos + 1] == 0 or 0xD0 <= d[pos + 1] <= 0xD7:
+                    pos += 2
+                    continue
+                break
+            if pos == start:
+                raise ValueError("JPEG scan without image data")
+            scans += 1
+    if dims is None:
+        raise ValueError("JPEG without a SOF marker")
+    if not scans:
+        raise ValueError("JPEG without image data")
+    return dims
+
+
+_WEBP_HEADER = {b"VP8 ": 10, b"VP8L": 5, b"ANMF": 24}  # bitstream chunk: bytes before the image data
 
 
 def _webp(d: bytes) -> tuple[int, int]:
     if len(d) < 20 or struct.unpack_from("<I", d, 4)[0] + 8 != len(d):
         raise ValueError("WebP RIFF length doesn't match the file size")
-    pos = 12
+    pos, data = 12, False
     while pos < len(d):
         if pos + 8 > len(d):
             raise ValueError("WebP chunk header truncated")
@@ -140,7 +169,10 @@ def _webp(d: bytes) -> tuple[int, int]:
         nxt = pos + 8 + size + (size & 1)
         if nxt > len(d):
             raise ValueError("WebP chunk runs past the end of the file")
+        data = data or size > _WEBP_HEADER.get(d[pos:pos + 4], size)
         pos = nxt
+    if not data:
+        raise ValueError("WebP without image data")
     tag, size = d[12:16], struct.unpack_from("<I", d, 16)[0]
     if tag == b"VP8 " and size >= 10 and d[23:26] == b"\x9d\x01\x2a":
         w, h = struct.unpack_from("<HH", d, 26)
@@ -153,21 +185,55 @@ def _webp(d: bytes) -> tuple[int, int]:
     raise ValueError("WebP without VP8/VP8L/VP8X dimensions")
 
 
+def _gif_blocks(d: bytes, pos: int) -> tuple[int, int]:
+    """(position after a run of data sub-blocks and its terminator, data bytes)."""
+    total = 0
+    while d[pos]:
+        total += d[pos]
+        pos += 1 + d[pos]
+    return pos + 1, total
+
+
 def _gif(d: bytes) -> tuple[int, int]:
     if len(d) < 14 or d[-1] != 0x3B:
         raise ValueError("GIF without its trailer")
-    return struct.unpack_from("<HH", d, 6)
+    w, h, flags = struct.unpack_from("<HHB", d, 6)
+    pos = 13 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
+    frames = 0
+    while d[pos] != 0x3B:
+        if d[pos] == 0x21:  # extension: label, then sub-blocks
+            pos = _gif_blocks(d, pos + 2)[0]
+        elif d[pos] == 0x2C:  # image descriptor, local colour table, LZW code size, data
+            flags = d[pos + 9]
+            pos += 10 + (3 << ((flags & 7) + 1) if flags & 0x80 else 0)
+            if not 2 <= d[pos] <= 8:
+                raise ValueError("GIF frame with an invalid LZW code size")
+            pos, size = _gif_blocks(d, pos + 1)
+            if not size:
+                raise ValueError("GIF frame without image data")
+            frames += 1
+        else:
+            raise ValueError("GIF block of unknown type")
+    if pos != len(d) - 1:
+        raise ValueError("GIF has data after its trailer")
+    if not frames:
+        raise ValueError("GIF without image data")
+    return w, h
 
 
 _VALIDATORS = {"png": _png, "jpg": _jpeg, "webp": _webp, "gif": _gif}
 
 
 def validate_image(data: bytes) -> tuple[str, int, int]:
-    """(ext, width, height) for a complete PNG/JPEG/WebP/GIF; ValueError otherwise."""
+    """(ext, width, height) for a structurally complete PNG/JPEG/WebP/GIF that
+    carries image data; ValueError otherwise. The image isn't decoded."""
     ext = _sniff(data[:16])
     if ext is None:
         raise ValueError("not a recognised image")
-    w, h = _VALIDATORS[ext](data)
+    try:
+        w, h = _VALIDATORS[ext](data)
+    except (struct.error, IndexError):
+        raise ValueError(f"{ext.upper()} truncated") from None
     if w <= 0 or h <= 0:
         raise ValueError("image has no dimensions")
     return ext, w, h
@@ -264,6 +330,7 @@ class _Run:
         self.c, self.res, self.task_id, self.attributed, self.deadline = c, res, task_id, attributed, deadline
         self.opened: list[tuple[str, int, os.stat_result]] = []
         self.dest: Path | None = None
+        self.dest_ids: list[tuple] | None = None
         self.shas: set[str] = set()
         self.next_n = 1
         self.total = 0
@@ -378,13 +445,13 @@ class _Run:
             st3, sp = os.fstat(fd), os.lstat(path)
         except OSError:
             st3 = sp = None
-        if (st3 is None or not _plain_file(sp) or _file_id(st3) != _file_id(st1) or _file_id(sp) != _file_id(st1)
-                or st3.st_size != st1.st_size or sp.st_size != st1.st_size):
+        key = (st1.st_size, st1.st_mtime_ns, _file_id(st1))
+        if st3 is None or not _plain_file(sp) or any((s.st_size, s.st_mtime_ns, _file_id(s)) != key for s in (st3, sp)):
             self.note(f"skipped {label}: changed during the copy; copy discarded")
             return True
         try:
             ext, w, h = validate_image(data)
-        except (ValueError, struct.error, IndexError) as e:
+        except ValueError as e:
             self.note(f"skipped {label}: {e}")
             return True
         if w * h > MAX_PIXELS:
@@ -406,49 +473,91 @@ class _Run:
         (self.res.artifacts if self.attributed else self.res.unattributed).append(item)
         return True
 
-    def _prepare_dest(self) -> bool:
+    def _dest_chain(self, create: bool) -> list[tuple] | None:
+        """File ids of pairs_root down to the task folder, or None if one is a
+        link, reparse point or file. A missing level is created (if create)
+        only after its parent checked out."""
         c = self.c
-        dest = c.dest_root / self.task_id
-        try:
-            dest.mkdir(parents=True, exist_ok=True)
-            p = dest
-            while True:
+        ids, rel = [], (c.dest_root / self.task_id).relative_to(c.pairs_root).parts
+        for p in accumulate(rel, lambda a, b: a / b, initial=c.pairs_root):
+            try:
                 st = os.lstat(p)
-                if _is_link(st) or not stat.S_ISDIR(st.st_mode):
-                    self.note("destination folder or one of its parents is a symlink or reparse point; "
-                              "nothing collected")
-                    return False
-                if p == c.pairs_root:
-                    break
-                p = p.parent
+            except FileNotFoundError:
+                if not create:
+                    return None
+                os.mkdir(p)
+                st = os.lstat(p)
+            if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+                return None
+            ids.append(_file_id(st))
+        return ids
+
+    def _prepare_dest(self) -> bool:
+        try:
+            self.dest_ids = self._dest_chain(create=True)
         except OSError as e:
             self.note(f"destination folder unusable ({type(e).__name__}); nothing collected")
             return False
+        if self.dest_ids is None:
+            self.note("destination folder or one of its parents is a symlink, reparse point or file; "
+                      "nothing collected")
+            return False
+        dest = self.c.dest_root / self.task_id
         pat = re.compile(re.escape(self.task_id) + r"-(\d+)\.[a-z]+")
+        budget = MAX_TOTAL_BYTES  # bytes read to hash existing copies; past it, no dedup
+        late = "time limit reached while checking the destination folder; nothing collected"
         with os.scandir(dest) as it:
-            for de in it:
+            for i, de in enumerate(it):
+                if i >= MAX_ENTRIES:
+                    self.note(f"destination folder has more than {MAX_ENTRIES} entries; nothing collected")
+                    return False
+                if self.out_of_time():
+                    self.note(late)
+                    return False
                 m = pat.fullmatch(de.name)
                 if not m:
                     continue
                 self.next_n = max(self.next_n, int(m.group(1)) + 1)
-                try:
-                    st = os.lstat(de.path)
-                    if _plain_file(st) and st.st_size <= MAX_FILE_BYTES:
-                        with open(de.path, "rb") as f:
-                            self.shas.add(hashlib.sha256(f.read(MAX_FILE_BYTES + 1)).hexdigest())
-                except OSError:
-                    pass
+                data = self._read_existing(de.path, budget)
+                if data is not None:
+                    budget -= len(data)
+                    self.shas.add(hashlib.sha256(data).hexdigest())
+        if self.out_of_time():
+            self.note(late)
+            return False
         self.dest = dest
         return True
+
+    def _read_existing(self, path: str, budget: int) -> bytes | None:
+        try:
+            st = os.lstat(path)
+            if not _plain_file(st) or st.st_size > min(budget, MAX_FILE_BYTES):
+                return None
+            fd = os.open(path, _OPEN_FLAGS)
+        except OSError:
+            return None
+        try:
+            fs = os.fstat(fd)
+            if not _plain_file(fs) or _file_id(fs) != _file_id(st):
+                return None
+            return _read_capped(fd, fs.st_size, min(budget, MAX_FILE_BYTES), self.deadline)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
 
     def _publish(self, data: bytes, ext: str) -> Path | None:
         assert self.dest is not None
         final = self.dest / f"{self.task_id}-{self.next_n}.{ext}"
         tmp = None
         try:
+            if self._dest_chain(create=False) != self.dest_ids:
+                return None
             fd, tmp = tempfile.mkstemp(dir=self.dest, prefix=".incoming-", suffix=".part")
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
+            if self._dest_chain(create=False) != self.dest_ids:
+                raise OSError("destination folder changed")
             os.replace(tmp, final)
         except OSError:
             if tmp:

@@ -21,18 +21,20 @@ SID = "0f8e2c4a-1b3d-4e5f-8a9b-0c1d2e3f4a5b"
 OTHER = "11111111-2222-4333-8444-555555555555"
 
 
+def chunk(t, d):
+    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+
 def png(w=1, h=1, seed=0, iend=True):
-    def chunk(t, d):
-        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     raw = b"".join(b"\x00" + bytes((seed + x + y) % 256 for x in range(w)) for y in range(h))
     out = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(raw)))
     return out + chunk(b"IEND", b"") if iend else out
 
 
-def jpeg(w=3, h=2, eoi=True):
+def jpeg(w=3, h=2, eoi=True, scan=b"\x12\x34\x56"):
     sof = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, h, w, 1) + b"\x01\x11\x00"
-    sos = b"\xff\xda" + struct.pack(">HB", 8, 1) + b"\x01\x00\x00\x3f\x00" + b"\x12\x34\x56"
+    sos = b"" if scan is None else b"\xff\xda" + struct.pack(">HB", 8, 1) + b"\x01\x00\x00\x3f\x00" + scan
     return b"\xff\xd8" + b"\xff\xe0\x00\x04ab" + sof + sos + (b"\xff\xd9" if eoi else b"")
 
 
@@ -40,8 +42,8 @@ GIF = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01
        b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
 
 
-def webp(riff_delta=0):
-    data = b"\x2f" + struct.pack("<I", 0) + b"\x00\x00\x00"
+def webp(riff_delta=0, tail=b"\x00\x00\x00"):
+    data = b"\x2f" + struct.pack("<I", 0) + tail
     chunk = b"VP8L" + struct.pack("<I", len(data)) + data + (b"\x00" if len(data) & 1 else b"")
     return b"RIFF" + struct.pack("<I", 4 + len(chunk) + riff_delta) + b"WEBP" + chunk
 
@@ -226,7 +228,7 @@ class CollectorTests(unittest.TestCase):
         r = self.run_once(("x.png", png()))
         self.assertEqual(r.artifacts, [])
         self.assertTrue(any("destination" in n for n in r.notes), r.notes)
-        self.assertEqual(list(real.rglob("*.png")), [])
+        self.assertEqual(list(real.iterdir()), [])  # nothing created through the link
 
     # -- validation ------------------------------------------------------
     def assertRejected(self, data, fragment, name="x.png"):
@@ -252,6 +254,25 @@ class CollectorTests(unittest.TestCase):
 
     def test_gif_without_trailer_rejected(self):
         self.assertRejected(GIF[:-1], "trailer", name="x.gif")
+
+    def test_frameless_gif_rejected(self):
+        self.assertRejected(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;", "image data", name="x.gif")
+        no_lzw = GIF.replace(b"\x02\x02D\x01\x00;", b"\x02\x00;")
+        self.assertRejected(no_lzw, "image data", name="x.gif")
+
+    def test_png_without_idat_or_with_bad_crc_rejected(self):
+        ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+        self.assertRejected(b"\x89PNG\r\n\x1a\n" + ihdr + chunk(b"IEND", b""), "image data")
+        bad = bytearray(png())
+        bad[bad.index(b"IDAT") + 5] ^= 0xFF
+        self.assertRejected(bytes(bad), "checksum")
+
+    def test_jpeg_without_scan_data_rejected(self):
+        self.assertRejected(jpeg(scan=None), "image data", name="x.jpg")
+        self.assertRejected(jpeg(scan=b""), "image data", name="x.jpg")
+
+    def test_webp_without_bitstream_rejected(self):
+        self.assertRejected(webp(tail=b""), "image data", name="x.webp")
 
     def test_validate_image_direct(self):
         self.assertEqual(M.validate_image(png(5, 7)), ("png", 5, 7))
@@ -363,6 +384,90 @@ class CollectorTests(unittest.TestCase):
             r = c.collect(before, "t")
         self.assertEqual(r.artifacts, [])
         self.assertTrue(any("copy discarded" in n for n in r.notes), r.notes)
+
+    def test_same_size_rewrite_during_copy_discarded(self):
+        c = self.coll()
+        before = c.snapshot()
+        path = self.write("x.png", png(2, 2, seed=1))
+        real = M._read_capped
+
+        def read_then_rewrite(*a, **kw):
+            data = real(*a, **kw)
+            st = os.stat(path)
+            with open(path, "r+b") as f:
+                f.write(b"\x00" * len(data))
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+            return data
+
+        with patch.object(M, "_read_capped", read_then_rewrite):
+            r = c.collect(before, "t")
+        self.assertEqual(r.artifacts, [])
+        self.assertTrue(any("copy discarded" in n for n in r.notes), r.notes)
+
+    # -- destination -------------------------------------------------------
+    def test_destination_swapped_before_publish_not_written(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        real = M.validate_image
+        calls = []
+
+        def swap_after_first(data):
+            calls.append(1)
+            if len(calls) == 2:  # the folder is verified by now; redirect it
+                (self.dest / "t").rename(Path(self.tmp.name) / "moved")
+                self._link_dir(outside, self.dest / "t")
+            return real(data)
+
+        with patch.object(M, "validate_image", swap_after_first):
+            r = self.run_once(("a.png", png(1, 1, seed=1)), ("b.png", png(2, 2, seed=2)), task="t")
+        self.assertEqual(len(r.artifacts), 1, r.notes)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def _fill_dest(self, n, task="t"):
+        folder = self.dest / task
+        folder.mkdir(parents=True)
+        for i in range(1, n + 1):
+            (folder / f"{task}-{i}.png").write_bytes(png(1, 1, seed=100 + i))
+        return folder
+
+    def test_destination_dedup_entry_cap(self):
+        self._fill_dest(5)
+        with patch.object(M, "MAX_ENTRIES", 3):
+            r = self.run_once(("x.png", png(2, 2)), task="t")
+        self.assertEqual(r.artifacts, [])
+        self.assertTrue(any("more than 3 entries" in n for n in r.notes), r.notes)
+
+    def test_destination_dedup_byte_budget(self):
+        folder = self._fill_dest(5)
+        size = max(p.stat().st_size for p in folder.iterdir())
+        new = png(2, 2)
+        hashed = []
+        real = hashlib.sha256
+
+        def sha(data=b""):
+            hashed.append(len(data))
+            return real(data)
+
+        with patch.object(M, "MAX_TOTAL_BYTES", 2 * size), patch.object(M.hashlib, "sha256", sha):
+            r = self.run_once(("x.png", new), task="t")
+        self.assertEqual(len(r.artifacts), 1, r.notes)
+        self.assertLessEqual(sum(hashed), 2 * size + len(new))
+
+    def test_destination_dedup_deadline(self):
+        folder = self._fill_dest(5)
+        real_lstat = M.os.lstat
+
+        def slow_lstat(p, *a, **kw):
+            if Path(p).parent == folder and Path(p).name.startswith("t-"):
+                time.sleep(0.25)
+            return real_lstat(p, *a, **kw)
+
+        start = time.monotonic()
+        with patch.object(M.os, "lstat", slow_lstat):
+            r = self.run_once(("x.png", png(2, 2)), task="t", deadline_s=0.6)
+        self.assertEqual(r.artifacts, [])
+        self.assertTrue(any("time limit" in n for n in r.notes), r.notes)
+        self.assertLess(time.monotonic() - start, 1.2)
 
     # -- duplicates and naming ---------------------------------------------
     def test_duplicates_dropped_within_and_across_calls(self):

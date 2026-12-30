@@ -114,8 +114,10 @@ are refused and replies note "untested agy version"; everything else works.
 agy writes generated and edited images into its own conversation folder.
 After each turn, claude-squared copies new images from that folder (the pair's
 own conversation only) into `~/.claude/pairs/logs/<pair>/images/<task>/`. It
-copies only regular files, checks that each is a complete PNG, JPEG, WebP or
-GIF, and caps each file at 25 MB and 50 megapixels. The task result carries
+copies only regular files and caps each at 25 MB and 50 megapixels. It checks
+that each is a structurally complete PNG, JPEG, WebP or GIF that carries image
+data (PNG chunk checksums, a JPEG scan, a GIF frame), but it doesn't decode the
+image, so a file that passes can still fail to display. The task result carries
 them as `artifacts`. Reports list them under "Generated files:", and finish
 notices add a `Files:` line. File names are ours, never the model's. An image
 that appears after a stopped or failed turn is reported as being of unknown
